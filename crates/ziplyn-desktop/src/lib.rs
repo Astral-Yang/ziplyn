@@ -13,6 +13,7 @@ pub mod quick;
 pub mod task;
 pub mod tree;
 mod ui;
+mod updates;
 
 pub use app::ZiplynApp;
 pub use desktop::ZiplynDesktop;

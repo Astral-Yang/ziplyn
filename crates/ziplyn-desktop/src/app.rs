@@ -405,6 +405,7 @@ pub struct ZiplynApp {
     pub(crate) need_open_preview_sheet: bool,
     pub(crate) need_open_settings_sheet: bool,
     pub(crate) integration: Integration,
+    pub(crate) updates: crate::updates::Updates,
 
     pub(crate) grep_query: String,
     pub(crate) grep_case_insensitive: bool,
@@ -487,6 +488,7 @@ impl ZiplynApp {
             need_open_preview_sheet: false,
             need_open_settings_sheet: false,
             integration: Integration::default(),
+            updates: Default::default(),
             grep_query: String::new(),
             grep_case_insensitive: true,
             grep_report: None,
@@ -1110,6 +1112,14 @@ impl ZiplynApp {
 
     pub(crate) fn process_task_events(&mut self) {
         self.integration.update();
+        if let Some(version) = self.updates.poll() {
+            let message = if self.lang == Lang::ZhCn {
+                format!("发现 Ziplyn {version}，可在设置中下载更新")
+            } else {
+                format!("Ziplyn {version} is available in Settings")
+            };
+            self.push_toast(ToastKind::Info, message, None);
+        }
         for ev in self.runner.drain_events() {
             match ev {
                 TaskEvent::Progress { id, progress } => {

@@ -36,7 +36,7 @@ Section: utils
 Priority: optional
 Architecture: ${ARCH}
 Installed-Size: ${INSTALLED_KB}
-Depends: shared-mime-info, hicolor-icon-theme, libc6, libfontconfig1, libdbus-1-3, libxkbcommon0
+Depends: curl, xdg-utils, shared-mime-info, hicolor-icon-theme, libc6, libfontconfig1, libdbus-1-3, libxkbcommon0
 Maintainer: Ziplyn Contributors <noreply@ziplyn.app>
 Homepage: https://github.com/zhitongblog/ziplark
 Description: Native desktop archive manager

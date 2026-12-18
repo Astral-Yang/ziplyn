@@ -241,6 +241,28 @@ pub fn ensure_windows_top_resize(ui: &cpui::Ui<'_>) {
 #[cfg(not(target_os = "windows"))]
 pub fn ensure_windows_top_resize(_ui: &cpui::Ui<'_>) {}
 
+pub(crate) fn open_release_url(url: &str) -> Result<(), String> {
+    #[cfg(windows)]
+    return shell_path(Path::new(url), false);
+    #[cfg(not(windows))]
+    {
+        let program = if cfg!(target_os = "macos") {
+            "/usr/bin/open"
+        } else {
+            "xdg-open"
+        };
+        let status = std::process::Command::new(program)
+            .arg(url)
+            .status()
+            .map_err(|e| e.to_string())?;
+        if status.success() {
+            Ok(())
+        } else {
+            Err(status.to_string())
+        }
+    }
+}
+
 /// Keep runnable formats and shortcuts in the built-in viewer.
 pub(crate) fn requires_internal_preview(entry: &str) -> bool {
     const RUNNABLE: &[&str] = &[

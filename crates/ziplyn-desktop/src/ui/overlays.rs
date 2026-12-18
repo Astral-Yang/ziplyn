@@ -185,6 +185,80 @@ fn render_preview_sheet(app: &mut ZiplynApp, ui: &mut Ui<'_>) {
     }
 }
 
+fn render_updates(app: &mut ZiplynApp, ui: &mut Ui<'_>) {
+    use crate::updates::{Status, CURRENT};
+    let zh = app.lang == Lang::ZhCn;
+    let text = |cn, en| if zh { cn } else { en };
+    let updates = &mut app.updates;
+    let waker = &app.runner.waker;
+    let message = match &updates.status {
+        Status::Idle => text("检查 GitHub 正式版", "Check stable releases on GitHub"),
+        Status::Checking => text("正在检查更新…", "Checking for updates…"),
+        Status::Current => text("已是最新版本", "Up to date"),
+        Status::Unpublished => text("GitHub 暂无正式发布版本", "No stable release on GitHub yet"),
+        Status::RateLimited => text(
+            "GitHub 限制了请求，请稍后重试",
+            "GitHub request limited. Try again later.",
+        ),
+        Status::Failed => text(
+            "检查失败，请检查网络后重试",
+            "Check failed. Check your connection and retry.",
+        ),
+        Status::Available { .. } => text("发现新版本", "Update available"),
+    };
+    ui.column().w_fill().gap(6).children(|ui| {
+        ui.row().w_fill().items_center().gap(6).children(|ui| {
+            ui.text(format!("Ziplyn v{CURRENT}"))
+                .font_medium()
+                .text_sm();
+            ui.spacer();
+            if !matches!(updates.status, Status::Checking)
+                && ui
+                    .button(text("检查更新", "Check for updates"))
+                    .small()
+                    .clicked()
+            {
+                updates.check(waker.clone());
+            }
+        });
+        let detail = match &updates.status {
+            Status::Available { tag, .. } => format!("{message} · {tag}"),
+            _ => message.to_owned(),
+        };
+        ui.text(detail).muted().text_sm();
+        if !matches!(updates.status, Status::Checking) {
+            ui.row().gap(8).children(|ui| {
+                if matches!(
+                    updates.status,
+                    Status::Available {
+                        package: Some(_),
+                        ..
+                    }
+                ) && ui
+                    .button(text("下载更新", "Download update"))
+                    .small()
+                    .primary()
+                    .clicked()
+                {
+                    updates.open(true, waker.clone());
+                }
+                if ui
+                    .button(text("查看 GitHub 发布页", "View GitHub releases"))
+                    .small()
+                    .ghost()
+                    .clicked()
+                {
+                    updates.open(false, waker.clone());
+                }
+            });
+        }
+        if updates.browser_error {
+            ui.text(text("无法打开浏览器", "Could not open the browser"))
+                .text_sm();
+        }
+    });
+}
+
 fn render_settings_sheet(app: &mut ZiplynApp, ui: &mut Ui<'_>) {
     use crate::integration::Action;
     let focused = ui.window_focused();
@@ -235,6 +309,8 @@ fn render_settings_sheet(app: &mut ZiplynApp, ui: &mut Ui<'_>) {
                         ui.select(&mut app.lang, &Lang::OPTIONS);
                     });
 
+                    ui.separator();
+                    render_updates(app, ui);
                     ui.separator();
 
                     ui.column().w_fill().gap(10).children(|ui| {
@@ -483,9 +559,6 @@ fn render_settings_sheet(app: &mut ZiplynApp, ui: &mut Ui<'_>) {
             ui.separator();
             ui.row().w_fill().pt(4).items_center().children(|ui| {
                 ui.column().gap(2).children(|ui| {
-                    ui.text(format!("Ziplyn v{}", env!("ZIPLYN_VERSION")))
-                        .muted()
-                        .text_sm();
                     ui.text("Built on Ziplark core (ziplark-core, MIT) · CPUI (Apache-2.0)")
                         .muted()
                         .text_sm();

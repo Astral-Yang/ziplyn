@@ -11,7 +11,7 @@ on:
         default: "1.0.0"
 
 permissions:
-  contents: write
+  contents: read
 
 jobs:
   meta:
@@ -32,7 +32,7 @@ jobs:
             tag="${GITHUB_REF#refs/tags/}"
             ver="${tag#v}"
           fi
-          [[ "$ver" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "Expected major.minor.patch"; exit 1; }
+          [[ "$ver" =~ ^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]] || { echo "Expected major.minor.patch"; exit 1; }
           echo "tag=$tag" >> "$GITHUB_OUTPUT"
           echo "version=$ver" >> "$GITHUB_OUTPUT"
 
@@ -49,6 +49,8 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y libfontconfig1-dev libdbus-1-dev libxkbcommon-dev libx11-dev libwayland-dev
       - name: Build release binaries
+        env:
+          ZIPLYN_RELEASE_VERSION: ${{ needs.meta.outputs.version }}
         run: cargo build --release -p ziplyn-desktop -p ziplark-cli -p ziplark-mcp
       - name: Package .deb, AppImage/tarball, and CLI+MCP
         run: |
@@ -65,6 +67,7 @@ jobs:
         with:
           name: ziplyn-linux
           path: dist/*
+          if-no-files-found: error
 
   macos:
     needs: meta
@@ -85,6 +88,8 @@ jobs:
         with:
           key: ${{ matrix.target }}
       - name: Build release binaries
+        env:
+          ZIPLYN_RELEASE_VERSION: ${{ needs.meta.outputs.version }}
         run: cargo build --release --target ${{ matrix.target }} -p ziplyn-desktop -p ziplark-cli -p ziplark-mcp
       - name: Verify macOS binary architectures before packaging
         run: |
@@ -105,6 +110,7 @@ jobs:
         with:
           name: ziplyn-macos-${{ matrix.arch }}
           path: dist/*
+          if-no-files-found: error
 
   windows:
     needs: meta
@@ -149,6 +155,8 @@ jobs:
           ./scripts/check-msi.ps1 -Path "dist\Ziplyn-$ver-x64.msi" -Version $ver
           ./scripts/test-msi.ps1 -Path "dist\Ziplyn-$ver-x64.msi"
 
+          # Keep WiX debugging symbols out of public assets.
+          Remove-Item -LiteralPath "dist\Ziplyn-$ver-x64.wixpdb" -ErrorAction SilentlyContinue
           $sums = Get-ChildItem dist -File | Where-Object { $_.Name -ne 'SHA256SUMS-windows.txt' } | ForEach-Object {
             $h = (Get-FileHash $_.FullName -Algorithm SHA256).Hash.ToLower()
             "$h  $($_.Name)"
@@ -158,3 +166,50 @@ jobs:
         with:
           name: ziplyn-windows
           path: dist/*
+          if-no-files-found: error
+
+  publish:
+    name: Publish verified packages to GitHub Releases
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    needs: [meta, linux, macos, windows]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    concurrency:
+      group: release-${{ github.ref }}
+      cancel-in-progress: false
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: ziplyn-*
+          merge-multiple: true
+          path: dist
+      - name: Validate release assets and checksums
+        working-directory: dist
+        env:
+          VERSION: ${{ needs.meta.outputs.version }}
+          TAG: ${{ needs.meta.outputs.tag }}
+        run: |
+          set -euo pipefail
+          for platform in linux macos-arm64 macos-x64 windows; do
+            sha256sum --check --strict "SHA256SUMS-$platform.txt"
+          done
+          for file in \
+            "Ziplyn-$VERSION-x64.msi" \
+            "Ziplyn-$VERSION-windows-x64-portable.zip" \
+            "Ziplyn-$VERSION-macos-arm64.dmg" \
+            "Ziplyn-$VERSION-macos-x64.dmg" \
+            "ziplyn_${VERSION}_amd64.deb" \
+            "ziplyn-cli-$TAG-x86_64-unknown-linux-gnu.tar.gz" \
+            "ziplyn-cli-$TAG-aarch64-apple-darwin.tar.gz" \
+            "ziplyn-cli-$TAG-x86_64-apple-darwin.tar.gz"; do
+            test -s "$file" || { echo "Missing package: $file"; exit 1; }
+          done
+          test -s "Ziplyn-$VERSION-x86_64.AppImage" || test -s "ziplyn-$VERSION-linux-x86_64.tar.gz"
+      - name: Publish release with generated notes
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.meta.outputs.tag }}
+        run: |
+          gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --verify-tag \
+            --title "Ziplyn $TAG" --generate-notes dist/*

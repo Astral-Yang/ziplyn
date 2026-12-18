@@ -25,7 +25,7 @@ function Start-ZiplynTest([string]$arguments){
     } until ($p.MainWindowHandle -and $p.MainWindowTitle -match "Ziplyn")
     return $p
 }
-function Wait-ZiplynControl($p,$name){
+function Wait-ZiplynControl($p,$name,$timeout=10000){
     $timer=[Diagnostics.Stopwatch]::StartNew()
     $filter=New-Object Windows.Automation.PropertyCondition([Windows.Automation.AutomationElement]::NameProperty,$name)
     do {
@@ -36,7 +36,7 @@ function Wait-ZiplynControl($p,$name){
         $item=$window.FindFirst([Windows.Automation.TreeScope]::Descendants,$filter)
         if($item){return $item}
         Start-Sleep -Milliseconds 5
-    } while($timer.ElapsedMilliseconds -lt 10000 -and !$p.HasExited)
+    } while($timer.ElapsedMilliseconds -lt $timeout -and !$p.HasExited)
     $window.FindAll([Windows.Automation.TreeScope]::Descendants,[Windows.Automation.Condition]::TrueCondition) | ForEach-Object {Write-Host $_.Current.Name}
     throw "Missing control: $name, window $($p.MainWindowTitle) ($($p.Id))"
 }
@@ -70,6 +70,21 @@ try {
         $button.Invoke()
         [void](Wait-ZiplynControl $main 'Appearance')
         Write-Host "Settings UIA $($timer.ElapsedMilliseconds) ms"
+        if($i -eq 1){
+            foreach($phase in 'startup','manual'){
+                $check = Wait-ZiplynControl $main 'Check for updates' 16000
+                [void](Wait-ZiplynControl $main 'View GitHub releases')
+                $window=[Windows.Automation.AutomationElement]::FromHandle($main.MainWindowHandle)
+                $labels=$window.FindAll([Windows.Automation.TreeScope]::Descendants,[Windows.Automation.Condition]::TrueCondition) | ForEach-Object {$_.Current.Name}
+                $status=$labels | Where-Object {$_ -match '^(Up to date|Update available|No stable release|GitHub request limited|Check failed)'}
+                if(!$status){throw "Missing $phase update status"}
+                Write-Host "$phase update check - $status"
+                if($phase -eq 'startup'){
+                    $check.GetCurrentPattern([Windows.Automation.InvokePattern]::Pattern).Invoke()
+                    Start-Sleep -Milliseconds 120
+                }
+            }
+        }
         [void](Wait-ZiplynControl $main 'File associations')
         (Wait-ZiplynControl $main 'Close').GetCurrentPattern([Windows.Automation.InvokePattern]::Pattern).Invoke()
         [void](Wait-ZiplynControl $main 'Browse')

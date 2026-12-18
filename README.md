@@ -16,6 +16,12 @@ A fast, lightweight, cross-platform native desktop archive manager built in pure
 
 ---
 
+## Updates and releases
+
+Ziplyn checks [GitHub Releases](https://github.com/Astral-Yang/ziplyn/releases) once at startup and on demand from **Settings → Check for updates**. Only stable releases are considered. The check uses the system curl client and sends no archive paths or contents. Downloads open in your browser. Install the new package after closing Ziplyn. If no matching package is attached, use **View GitHub releases** to inspect the available builds.
+
+Pushing a **vMAJOR.MINOR.PATCH** tag triggers the release workflow. After every platform builds and the SHA-256 checks pass, the workflow publishes the installers, portable builds, CLI/MCP bundles and checksums with generated notes. A manual workflow run only produces Actions artifacts.
+
 ## Acknowledgments
 
 Ziplyn stands on the shoulders of [**Ziplark**](https://github.com/zhitongblog/ziplark) (MIT License, Copyright © 2026 [doaipm](https://doaipm.com)).  

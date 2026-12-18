@@ -4183,6 +4183,7 @@ dependencies = [
  "cpui-test",
  "embed-resource",
  "rustix 1.1.4",
+ "semver",
  "serde_json",
  "tempfile",
  "time",

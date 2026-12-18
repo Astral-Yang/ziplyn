@@ -350,6 +350,9 @@ impl App for ZiplynDesktop {
         for win in win_keys {
             if let Some(state) = self.windows.get_mut(&win) {
                 state.set_waker(waker.clone());
+                if win == Window::MAIN && state.updates.is_idle() {
+                    state.updates.check(Some(waker.clone()));
+                }
                 state.step_background();
                 if let Some(req) = state.take_new_window_request() {
                     new_win_reqs.push(req);
