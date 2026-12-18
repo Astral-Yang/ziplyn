@@ -7,9 +7,10 @@
 //!   extract/create/convert operations finish, focusing & revealing output on click.
 //! - Keeps appearance, language, and in-memory session passwords synchronized across windows.
 
-use crate::app::{DesktopNotice, ZiplynApp};
+use crate::app::{DesktopNotice, ToastKind, ZiplynApp};
 use crate::i18n::Lang;
 use crate::platform::reveal_in_file_manager;
+use crate::preferences::{Preferences, Writer};
 use cpui::{App, AppControl, Appearance, Bitmap, Options, Ui, Window};
 use cpui_desktop::SingleInstance;
 use cpui_notify::{Notification, Notifications};
@@ -83,6 +84,7 @@ pub struct ZiplynDesktop {
     notify_counter: u64,
     notify_targets: HashMap<String, (Window, Option<PathBuf>)>,
     shared_appearance: Appearance,
+    writer: Option<Writer>,
     shared_lang: Lang,
     shared_vault_snapshot: Vec<String>,
 }
@@ -93,7 +95,10 @@ impl ZiplynDesktop {
         let first = iter.next();
         let extra: Vec<PathBuf> = iter.collect();
 
-        let main_app = ZiplynApp::new(first);
+        let mut main_app = ZiplynApp::new(first);
+        let Preferences(lang, appearance) = Preferences::load();
+        main_app.set_lang(lang);
+        main_app.set_appearance(appearance);
         let shared_appearance = main_app.appearance();
         let shared_lang = main_app.lang();
 
@@ -110,6 +115,7 @@ impl ZiplynDesktop {
             notify_counter: 0,
             notify_targets: HashMap::new(),
             shared_appearance,
+            writer: None,
             shared_lang,
             shared_vault_snapshot: Vec::new(),
         }
@@ -137,7 +143,10 @@ impl ZiplynDesktop {
         state.set_lang(self.shared_lang);
         state.sync_session_passwords(&self.shared_vault_snapshot);
         self.windows.insert(win, state);
-        (win, window_options(title))
+        (
+            win,
+            window_options(title).appearance(self.shared_appearance),
+        )
     }
 
     fn open_or_focus_paths(
@@ -228,6 +237,18 @@ impl ZiplynDesktop {
             self.shared_vault_snapshot = src_pws;
         }
 
+        if (app_changed || lang_changed)
+            && self
+                .writer
+                .as_ref()
+                .is_some_and(|w| !w.send(Preferences(self.shared_lang, self.shared_appearance)))
+        {
+            self.windows.get_mut(&source_win).unwrap().push_toast(
+                ToastKind::Error,
+                "Cannot save preferences",
+                None,
+            );
+        }
         if app_changed || lang_changed || vault_changed {
             for (&w, state) in &mut self.windows {
                 if w == source_win {
@@ -250,6 +271,14 @@ impl ZiplynDesktop {
 impl App for ZiplynDesktop {
     fn update(&mut self, app: &mut AppControl<'_>) {
         let waker = app.waker();
+        let writer = self
+            .writer
+            .get_or_insert_with(|| Writer::start(waker.clone()));
+        for error in writer.errors.try_iter() {
+            for state in self.windows.values_mut() {
+                state.push_toast(ToastKind::Error, error.clone(), None);
+            }
+        }
         self.ensure_notifications(waker.clone());
 
         // 1. Open any extra initial CLI archive paths in separate windows.

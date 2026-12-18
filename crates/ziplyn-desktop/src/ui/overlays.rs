@@ -11,7 +11,7 @@ use crate::ui::{
 };
 use cpui::{Appearance, FileDialog, IconName, Ui};
 use ziplark_core::{
-    shell, DiffStatus, HashAlgorithm, DEFAULT_MAX_EXTRACT_BYTES, DEFAULT_MAX_EXTRACT_ENTRIES,
+    DiffStatus, HashAlgorithm, DEFAULT_MAX_EXTRACT_BYTES, DEFAULT_MAX_EXTRACT_ENTRIES,
     DEFAULT_MAX_FILE_BYTES,
 };
 
@@ -186,6 +186,16 @@ fn render_preview_sheet(app: &mut ZiplynApp, ui: &mut Ui<'_>) {
 }
 
 fn render_settings_sheet(app: &mut ZiplynApp, ui: &mut Ui<'_>) {
+    use crate::integration::Action;
+    let focused = ui.window_focused();
+    if ui.is_dialog_open(SHEET_SETTINGS) && focused && !app.integration.focused {
+        app.integration_action(Action::Query);
+    }
+    app.integration.focused = focused;
+    #[cfg(windows)]
+    let mut want_defaults = false;
+    let zh = app.lang == Lang::ZhCn;
+    let busy = app.integration.pending.is_some();
     let lbl_settings = app.t("dlg_settings");
     let lbl_appearance = app.t("lbl_appearance");
     let lbl_language = app.t("lbl_language");
@@ -231,16 +241,31 @@ fn render_settings_sheet(app: &mut ZiplynApp, ui: &mut Ui<'_>) {
 
                 ui.column().w_fill().gap(8).children(|ui| {
                     ui.text(lbl_shell).font_medium().text_sm();
-                    if let Some(st) = &app.shell_status {
+                    if let Some(error) = &app.integration.error {
+                        ui.text(error).text_sm();
+                    }
+                    if busy {
+                        ui.text(if zh { "正在更新…" } else { "Updating…" })
+                            .muted()
+                            .text_sm();
+                    }
+                    if let Some(st) = &app.integration.status {
                         ui.text(st.platform).muted().text_sm();
                         for (item, installed) in &st.details {
                             ui.row().w_fill().items_center().children(|ui| {
-                                ui.text(item).text_sm();
+                                let label = match (item.as_str(), zh) {
+                                    ("compress-zip", true) => "压缩为 ZIP",
+                                    ("extract-here", true) => "解压到此处",
+                                    ("compress-zip", false) => "Compress to ZIP",
+                                    ("extract-here", false) => "Extract here",
+                                    _ => item.as_str(),
+                                };
+                                ui.text(label).text_sm();
                                 ui.spacer();
                                 ui.badge(if *installed { lbl_enabled } else { lbl_off });
                             });
                         }
-                        if st.supported {
+                        if st.supported && !busy {
                             ui.row().gap(8).children(|ui| {
                                 if ui.button(lbl_install).primary().small().clicked() {
                                     want_install_shell = true;
@@ -255,6 +280,56 @@ fn render_settings_sheet(app: &mut ZiplynApp, ui: &mut Ui<'_>) {
 
                 ui.separator();
 
+                #[cfg(windows)]
+                ui.column().w_fill().gap(6).children(|ui| {
+                    ui.text(if zh {
+                        "文件关联"
+                    } else {
+                        "File associations"
+                    })
+                    .font_medium()
+                    .text_sm();
+                    ui.text(if zh {
+                        "在 Windows 中选择 Ziplyn。移动程序后请重新注册。"
+                    } else {
+                        "Choose Ziplyn in Windows. Register again if you move the app."
+                    })
+                    .muted()
+                    .text_sm();
+                    if !busy
+                        && ui
+                            .button(if zh {
+                                "设置默认应用"
+                            } else {
+                                "Set as default"
+                            })
+                            .small()
+                            .primary()
+                            .clicked()
+                    {
+                        want_defaults = true;
+                    }
+                    for row in app.integration.defaults.chunks(3) {
+                        ui.row().w_fill().gap(8).children(|ui| {
+                            for (ext, state) in row {
+                                let mark = match state {
+                                    Some(true) => "✓",
+                                    Some(false) => "–",
+                                    None => "?",
+                                };
+                                ui.badge(format!("{mark} {ext}"));
+                            }
+                        });
+                    }
+                    ui.text(if zh {
+                        "✓ 默认使用 Ziplyn   – 否   ? 未知"
+                    } else {
+                        "✓ Ziplyn default   – No   ? Unknown"
+                    })
+                    .muted()
+                    .text_sm();
+                    ui.separator();
+                });
                 ui.column().w_fill().gap(4).children(|ui| {
                     ui.text(lbl_safety).font_medium().text_sm();
                     ui.text(format!(
@@ -294,22 +369,14 @@ fn render_settings_sheet(app: &mut ZiplynApp, ui: &mut Ui<'_>) {
         });
 
     if want_install_shell {
-        match shell::install() {
-            Ok(()) => {
-                app.refresh_shell_status();
-                app.push_toast(ToastKind::Success, "Context menu enabled", None);
-            }
-            Err(e) => app.push_toast(ToastKind::Error, e.to_string(), None),
-        }
+        app.integration_action(Action::Install);
     }
     if want_uninstall_shell {
-        match shell::uninstall() {
-            Ok(()) => {
-                app.refresh_shell_status();
-                app.push_toast(ToastKind::Info, "Context menu removed", None);
-            }
-            Err(e) => app.push_toast(ToastKind::Error, e.to_string(), None),
-        }
+        app.integration_action(Action::Remove);
+    }
+    #[cfg(windows)]
+    if want_defaults {
+        app.integration_action(Action::Defaults);
     }
     if want_close {
         ui.close_dialog(SHEET_SETTINGS);

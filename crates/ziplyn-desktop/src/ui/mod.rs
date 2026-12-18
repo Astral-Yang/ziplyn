@@ -361,7 +361,7 @@ pub fn render_header(app: &mut ZiplynApp, ui: &mut Ui<'_>) {
     } else if want_vault {
         app.need_open_vault_dialog = true;
     } else if want_settings {
-        app.refresh_shell_status();
+        app.integration_action(crate::integration::Action::Query);
         app.need_open_settings_sheet = true;
     }
 }
@@ -463,15 +463,7 @@ pub fn render_status_bar(app: &mut ZiplynApp, ui: &mut Ui<'_>) {
         .children(|ui| {
             if let Some(task) = &app.active_task {
                 ui.text(&task.label).text_sm().font_medium();
-                let fraction = task.progress.as_ref().and_then(|p| {
-                    if p.bytes_total > 0 {
-                        Some((p.bytes_done as f64 / p.bytes_total as f64).clamp(0.0, 1.0))
-                    } else if p.entries_total > 0 {
-                        Some((p.entries_done as f64 / p.entries_total as f64).clamp(0.0, 1.0))
-                    } else {
-                        None
-                    }
-                });
+                let fraction = task.progress.as_ref().and_then(crate::quick::fraction);
                 ui.progress(fraction).w(160);
 
                 if let Some(p) = &task.progress {

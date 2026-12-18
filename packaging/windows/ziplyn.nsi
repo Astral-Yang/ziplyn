@@ -31,14 +31,6 @@ SetCompressor /SOLID lzma
 !insertmacro MUI_LANGUAGE "English"
 !insertmacro MUI_LANGUAGE "SimpChinese"
 
-!macro REGISTER_EXT EXT
-  WriteRegStr HKCU "Software\Classes\.${EXT}\OpenWithProgids" "Ziplyn.Archive" ""
-!macroend
-
-!macro UNREGISTER_EXT EXT
-  DeleteRegValue HKCU "Software\Classes\.${EXT}\OpenWithProgids" "Ziplyn.Archive"
-!macroend
-
 Section "Ziplyn"
   SetOutPath "$INSTDIR"
   File "${BIN_PATH}"
@@ -50,28 +42,13 @@ Section "Ziplyn"
   CreateShortcut "$SMPROGRAMS\Ziplyn\Ziplyn.lnk" "$INSTDIR\ziplyn.exe"
   CreateShortcut "$SMPROGRAMS\Ziplyn\Uninstall Ziplyn.lnk" "$INSTDIR\Uninstall.exe"
 
-  ; Register ProgID & OpenWithProgids (per-user, no admin required)
-  WriteRegStr HKCU "Software\Classes\Ziplyn.Archive" "" "Ziplyn Archive"
-  WriteRegStr HKCU "Software\Classes\Ziplyn.Archive\DefaultIcon" "" "$INSTDIR\ziplyn.exe,0"
-  WriteRegStr HKCU "Software\Classes\Ziplyn.Archive\shell\open\command" "" '"$INSTDIR\ziplyn.exe" "%1"'
-
-  !insertmacro REGISTER_EXT "zip"
-  !insertmacro REGISTER_EXT "7z"
-  !insertmacro REGISTER_EXT "rar"
-  !insertmacro REGISTER_EXT "tar"
-  !insertmacro REGISTER_EXT "gz"
-  !insertmacro REGISTER_EXT "tgz"
-  !insertmacro REGISTER_EXT "bz2"
-  !insertmacro REGISTER_EXT "xz"
-  !insertmacro REGISTER_EXT "zst"
-  !insertmacro REGISTER_EXT "lz4"
-  !insertmacro REGISTER_EXT "cab"
-  !insertmacro REGISTER_EXT "iso"
-  !insertmacro REGISTER_EXT "deb"
-  !insertmacro REGISTER_EXT "rpm"
-  !insertmacro REGISTER_EXT "cpio"
-  !insertmacro REGISTER_EXT "xar"
-  !insertmacro REGISTER_EXT "pkg"
+  ExecWait '"$INSTDIR\ziplyn.exe" --register' $0
+  IfErrors registrationFailed
+  StrCmp $0 0 registered
+  registrationFailed:
+    MessageBox MB_ICONSTOP "Ziplyn could not register Windows file types." /SD IDOK
+    SetErrorLevel 1
+  registered:
 
   ; Add/Remove Programs metadata
   WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\Ziplyn" "DisplayName" "Ziplyn"
@@ -83,6 +60,13 @@ Section "Ziplyn"
 SectionEnd
 
 Section "Uninstall"
+  ExecWait '"$INSTDIR\ziplyn.exe" --unregister' $0
+  IfErrors failed
+  StrCmp $0 0 cleaned
+  failed:
+    SetErrorLevel 1
+    Abort "Cannot remove Ziplyn integration."
+  cleaned:
   Delete "$INSTDIR\ziplyn.exe"
   Delete "$INSTDIR\LICENSE"
   Delete "$INSTDIR\NOTICE"
@@ -94,24 +78,5 @@ Section "Uninstall"
   Delete "$SMPROGRAMS\Ziplyn\Uninstall Ziplyn.lnk"
   RMDir "$SMPROGRAMS\Ziplyn"
 
-  !insertmacro UNREGISTER_EXT "zip"
-  !insertmacro UNREGISTER_EXT "7z"
-  !insertmacro UNREGISTER_EXT "rar"
-  !insertmacro UNREGISTER_EXT "tar"
-  !insertmacro UNREGISTER_EXT "gz"
-  !insertmacro UNREGISTER_EXT "tgz"
-  !insertmacro UNREGISTER_EXT "bz2"
-  !insertmacro UNREGISTER_EXT "xz"
-  !insertmacro UNREGISTER_EXT "zst"
-  !insertmacro UNREGISTER_EXT "lz4"
-  !insertmacro UNREGISTER_EXT "cab"
-  !insertmacro UNREGISTER_EXT "iso"
-  !insertmacro UNREGISTER_EXT "deb"
-  !insertmacro UNREGISTER_EXT "rpm"
-  !insertmacro UNREGISTER_EXT "cpio"
-  !insertmacro UNREGISTER_EXT "xar"
-  !insertmacro UNREGISTER_EXT "pkg"
-
-  DeleteRegKey HKCU "Software\Classes\Ziplyn.Archive"
   DeleteRegKey HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\Ziplyn"
 SectionEnd

@@ -446,6 +446,13 @@ pub fn create(
         volumes: Vec::new(),
     };
 
+    let bytes_total: u64 = files
+        .iter()
+        .filter(|f| matches!(f.kind, InputKind::File))
+        .filter_map(|f| std::fs::metadata(&f.path).ok().map(|m| m.len()))
+        .sum();
+    let mut chunk = vec![0u8; 64 * 1024];
+
     for (idx, input) in files.iter().enumerate() {
         match input.kind {
             InputKind::EmptyDir => {
@@ -473,9 +480,25 @@ pub fn create(
                 let o = entry_options(opts, Some(&meta), None)?;
                 zipw.start_file(input.rel.as_str(), o).map_err(map_zip_err)?;
                 let mut f = File::open(&input.path)?;
-                let n = io::copy(&mut f, &mut zipw)?;
+                loop {
+                    let n = f.read(&mut chunk)?;
+                    if n == 0 {
+                        break;
+                    }
+                    zipw.write_all(&chunk[..n])?;
+                    report.bytes_in += n as u64;
+                    crate::formats::report(
+                        progress,
+                        Progress {
+                            current_path: input.rel.clone(),
+                            entries_done: idx as u64,
+                            entries_total: total,
+                            bytes_done: report.bytes_in,
+                            bytes_total,
+                        },
+                    )?;
+                }
                 report.entries_added += 1;
-                report.bytes_in += n;
             }
         }
         crate::formats::report(
@@ -485,7 +508,7 @@ pub fn create(
                 entries_done: idx as u64 + 1,
                 entries_total: total,
                 bytes_done: report.bytes_in,
-                bytes_total: 0,
+                bytes_total,
             },
         )?;
     }

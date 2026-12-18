@@ -3,6 +3,7 @@
 
 use crate::format::fmt_bytes;
 use crate::i18n::Lang;
+use crate::integration::Integration;
 use crate::platform::{reveal_in_file_manager, SessionVault};
 use crate::preview::{NestedTempDir, PreviewData, StagedDragDir};
 use crate::task::{
@@ -13,7 +14,6 @@ use crate::ui;
 use cpui::{App, AppControl, Appearance, FileDialog, FileDialogOutcome, Key, Shortcut, Ui};
 use std::collections::{HashSet, VecDeque};
 use std::path::PathBuf;
-use ziplark_core::shell::{self, ShellStatus};
 use ziplark_core::{
     detect, ArchiveInfo, DiffReport, Format, GrepReport, HashAlgorithm, HashReport, Level,
 };
@@ -366,7 +366,7 @@ pub struct ZiplynApp {
     pub(crate) preview: Option<PreviewData>,
     pub(crate) need_open_preview_sheet: bool,
     pub(crate) need_open_settings_sheet: bool,
-    pub(crate) shell_status: Option<ShellStatus>,
+    pub(crate) integration: Integration,
 
     pub(crate) grep_query: String,
     pub(crate) grep_case_insensitive: bool,
@@ -443,7 +443,7 @@ impl ZiplynApp {
             preview: None,
             need_open_preview_sheet: false,
             need_open_settings_sheet: false,
-            shell_status: None,
+            integration: Integration::default(),
             grep_query: String::new(),
             grep_case_insensitive: true,
             grep_report: None,
@@ -984,22 +984,9 @@ impl ZiplynApp {
                 .is_some_and(|a| a.info.format.can_modify() && a.info.volumes.len() <= 1)
     }
 
-    pub(crate) fn refresh_shell_status(&mut self) {
-        self.shell_status = Some(if crate::platform::is_sandboxed() {
-            ShellStatus {
-                supported: false,
-                installed: false,
-                platform: "macOS (App Sandbox)",
-                details: Vec::new(),
-            }
-        } else {
-            shell::status().unwrap_or(ShellStatus {
-                supported: false,
-                installed: false,
-                platform: "Unavailable",
-                details: Vec::new(),
-            })
-        });
+    pub(crate) fn integration_action(&mut self, action: crate::integration::Action) {
+        self.integration
+            .start(action, self.lang, self.runner.waker.clone());
     }
 
     pub(crate) fn reveal_last_output(&mut self) {
@@ -1013,6 +1000,7 @@ impl ZiplynApp {
     // ────────── Event processing & password auto-retry ──────────
 
     pub(crate) fn process_task_events(&mut self) {
+        self.integration.update();
         for ev in self.runner.drain_events() {
             match ev {
                 TaskEvent::Progress { id, progress } => {
@@ -1307,6 +1295,7 @@ impl ZiplynApp {
                     self.pending_save_password = None;
                     self.handle_task_failure(kind, error);
                 }
+                TaskEvent::QuickDone { .. } => {}
             }
         }
     }

@@ -23,7 +23,7 @@ use ziplark_core::{
 };
 
 /// Minimum interval between forwarded progress events.
-const PROGRESS_INTERVAL: Duration = Duration::from_millis(50);
+pub(crate) const PROGRESS_INTERVAL: Duration = Duration::from_millis(50);
 
 /// High-level category of a running background task.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -198,6 +198,9 @@ pub enum TaskEvent {
         staged: StagedDragDir,
         signature: Vec<String>,
     },
+    QuickDone {
+        output: PathBuf,
+    },
     Cancelled {
         id: u64,
         kind: TaskKind,
@@ -233,7 +236,7 @@ pub struct TaskRunner {
     next_id: u64,
     tx: Sender<TaskEvent>,
     rx: Receiver<TaskEvent>,
-    waker: Option<Waker>,
+    pub(crate) waker: Option<Waker>,
 }
 
 impl Default for TaskRunner {
@@ -265,7 +268,7 @@ impl TaskRunner {
         events
     }
 
-    fn alloc_task(
+    pub(crate) fn alloc_task(
         &mut self,
         kind: TaskKind,
         label: impl Into<String>,
@@ -1097,7 +1100,7 @@ fn clean_encoding(s: Option<String>) -> Option<String> {
     s.filter(|e| !e.is_empty() && !e.eq_ignore_ascii_case("auto"))
 }
 
-fn send_and_wake(tx: &Sender<TaskEvent>, waker: &Option<Waker>, event: TaskEvent) {
+pub(crate) fn send_and_wake(tx: &Sender<TaskEvent>, waker: &Option<Waker>, event: TaskEvent) {
     let _ = tx.send(event);
     if let Some(w) = waker {
         w.wake();

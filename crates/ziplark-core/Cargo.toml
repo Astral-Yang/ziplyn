@@ -71,10 +71,12 @@ libc = "0.2"
 windows-sys = { version = "0.59", features = [
     "Win32_Globalization",
     "Win32_System_SystemInformation",
+    "Win32_UI_Shell",
     # GlobalMemoryStatusEx returns a Foundation::BOOL, and Win32_System_*
     # features do not pull Foundation in by themselves.
     "Win32_Foundation",
 ] }
+winreg = "0.55"
 
 [features]
 default = []
