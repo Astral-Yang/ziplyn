@@ -63,6 +63,11 @@ pub fn reveal_in_file_manager(path: &Path) -> Result<(), String> {
 
 #[cfg(target_os = "windows")]
 fn reveal_impl(path: &Path) -> Result<(), String> {
+    shell_path(path, !path.is_dir())
+}
+
+#[cfg(windows)]
+fn shell_path(path: &Path, select_in_explorer: bool) -> Result<(), String> {
     use std::os::windows::ffi::OsStrExt;
     use windows_sys::Win32::System::Com::{
         CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE,
@@ -84,7 +89,7 @@ fn reveal_impl(path: &Path) -> Result<(), String> {
         );
         let need_uninit = hr_init >= 0;
 
-        let res = if path.is_dir() {
+        let res = if !select_in_explorer {
             let verb: Vec<u16> = "open\0".encode_utf16().collect();
             let code = ShellExecuteW(
                 std::ptr::null_mut(),
@@ -236,8 +241,113 @@ pub fn ensure_windows_top_resize(ui: &cpui::Ui<'_>) {
 #[cfg(not(target_os = "windows"))]
 pub fn ensure_windows_top_resize(_ui: &cpui::Ui<'_>) {}
 
+/// Keep runnable formats and shortcuts in the built-in viewer.
+pub(crate) fn requires_internal_preview(entry: &str) -> bool {
+    const RUNNABLE: &[&str] = &[
+        "exe",
+        "com",
+        "bat",
+        "cmd",
+        "msi",
+        "msp",
+        "msix",
+        "appx",
+        "scr",
+        "pif",
+        "dll",
+        "cpl",
+        "msc",
+        "reg",
+        "hta",
+        "inf",
+        "lnk",
+        "url",
+        "scf",
+        "website",
+        "js",
+        "jse",
+        "vbs",
+        "vbe",
+        "wsf",
+        "wsh",
+        "ps1",
+        "psm1",
+        "psd1",
+        "sh",
+        "bash",
+        "zsh",
+        "fish",
+        "py",
+        "pyw",
+        "rb",
+        "pl",
+        "desktop",
+        "appimage",
+        "app",
+        "command",
+        "workflow",
+        "scpt",
+        "webloc",
+        "jar",
+        "application",
+        "appref-ms",
+        "gadget",
+        "settingcontent-ms",
+        "search-ms",
+        "library-ms",
+        "sct",
+    ];
+    let name = entry
+        .rsplit(['/', '\\'])
+        .next()
+        .unwrap_or_default()
+        .trim_end_matches([' ', '.']);
+    let ext = name.rsplit('.').next().unwrap_or_default();
+    RUNNABLE
+        .iter()
+        .any(|candidate| ext.eq_ignore_ascii_case(candidate))
+}
+
+#[cfg(windows)]
+pub(crate) fn open_document(path: &Path) -> std::io::Result<()> {
+    shell_path(path, false).map_err(std::io::Error::other)
+}
+
+#[cfg(not(windows))]
+pub(crate) fn open_document(path: &Path) -> std::io::Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    // An archive may carry execute bits even on a file named like a document.
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
+    let opener = if cfg!(target_os = "macos") {
+        "/usr/bin/open"
+    } else {
+        "xdg-open"
+    };
+    let status = std::process::Command::new(opener).arg(path).status()?;
+    if !status.success() {
+        return Err(std::io::Error::other(format!("{opener} failed ({status})")));
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn runnable_entries_stay_in_the_internal_viewer() {
+        for name in [
+            "a/b.Ps1",
+            "report.pdf.LNK",
+            "test.ExE. ",
+            "file.desktop",
+            "a.cmd",
+        ] {
+            assert!(super::requires_internal_preview(name), "{name}");
+        }
+        for name in ["dir/test.txt", "照片.png", "a.exe.pdf", "draft.docx"] {
+            assert!(!super::requires_internal_preview(name), "{name}");
+        }
+    }
+
     use super::*;
 
     #[test]

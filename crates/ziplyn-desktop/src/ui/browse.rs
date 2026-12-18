@@ -731,7 +731,7 @@ fn render_file_pane(app: &mut ZiplynApp, ui: &mut Ui<'_>) {
         if is_nested_archive_path(&entry_path) {
             app.start_open_nested(entry_path);
         } else {
-            app.start_preview(entry_path);
+            app.start_open_file(entry_path);
         }
     } else if want_grep_now {
         let q = app.search_query.trim().to_string();

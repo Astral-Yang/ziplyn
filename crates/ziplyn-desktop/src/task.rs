@@ -41,6 +41,7 @@ pub enum TaskKind {
     Grep,
     Diff,
     Hash,
+    OpenFile,
     Preview,
     StageDragOut,
 }
@@ -65,6 +66,8 @@ impl TaskKind {
             (TaskKind::Grep, crate::i18n::Lang::En) => "Searching contents…",
             (TaskKind::Diff, crate::i18n::Lang::En) => "Comparing archives…",
             (TaskKind::Hash, crate::i18n::Lang::En) => "Computing checksums…",
+            (TaskKind::OpenFile, crate::i18n::Lang::En) => "Opening file…",
+            (TaskKind::OpenFile, crate::i18n::Lang::ZhCn) => "正在打开文件…",
             (TaskKind::Preview, crate::i18n::Lang::En) => "Loading preview…",
             (TaskKind::StageDragOut, crate::i18n::Lang::En) => "Preparing files for drag-out…",
             (TaskKind::Open, crate::i18n::Lang::ZhCn) => "正在打开压缩包…",
@@ -207,6 +210,10 @@ pub enum TaskEvent {
     Hashed {
         id: u64,
         report: HashReport,
+    },
+    FileOpened {
+        id: u64,
+        session: NestedTempDir,
     },
     Previewed {
         id: u64,
@@ -1051,6 +1058,56 @@ impl TaskRunner {
             send_and_wake(&tx, &waker, event);
         });
 
+        task
+    }
+
+    pub(crate) fn spawn_open_file(
+        &mut self,
+        archive: PathBuf,
+        entry: String,
+        password: Option<String>,
+        encoding: Option<String>,
+    ) -> ActiveTask {
+        let kind = TaskKind::OpenFile;
+        let (task, cancel, tx, waker) = self.alloc_task(kind, kind.default_label());
+        let id = task.id;
+        thread::spawn(move || {
+            let mut last_sent: Option<Instant> = None;
+            let mut progress = |p| {
+                if cancel.load(Ordering::Relaxed) {
+                    return false;
+                }
+                if last_sent.is_none_or(|t| t.elapsed() >= PROGRESS_INTERVAL) {
+                    last_sent = Some(Instant::now());
+                    send_and_wake(&tx, &waker, TaskEvent::Progress { id, progress: p });
+                }
+                true
+            };
+            let result = NestedTempDir::extract_entry(
+                &archive,
+                &entry,
+                password,
+                encoding,
+                Some(&mut progress),
+            )
+            .and_then(|session| {
+                if cancel.load(Ordering::Relaxed) {
+                    return Err(Error::Cancelled);
+                }
+                crate::platform::open_document(session.file_path())?;
+                Ok(session)
+            });
+            let event = match result {
+                Ok(session) => TaskEvent::FileOpened { id, session },
+                Err(Error::Cancelled) => TaskEvent::Cancelled { id, kind },
+                Err(error) => TaskEvent::Failed {
+                    id,
+                    kind,
+                    error: TaskError::from_core(error),
+                },
+            };
+            send_and_wake(&tx, &waker, event);
+        });
         task
     }
 

@@ -160,12 +160,12 @@ pub fn format_hex_dump(bytes: &[u8], limit: usize) -> String {
     lines.join("\n")
 }
 
-/// RAII temporary directory holding an extracted nested archive.
+/// Private single-entry extraction for nested browsing or an external viewer.
 /// Automatically removes the directory and its contents on `Drop` so no
 /// temporary files leak across navigation or app exit.
 #[derive(Debug)]
 pub struct NestedTempDir {
-    dir: PathBuf,
+    dir: tempfile::TempDir,
     extracted_file: PathBuf,
 }
 
@@ -178,17 +178,25 @@ impl NestedTempDir {
         encoding: Option<String>,
         progress: Option<ProgressFn<'_>>,
     ) -> Result<Self> {
-        let nanos = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_nanos())
-            .unwrap_or(0);
-        let dir =
-            std::env::temp_dir().join(format!("ziplyn-nested-{}-{nanos}", std::process::id()));
-        std::fs::create_dir_all(&dir)?;
-
+        let rel = entry.replace('\\', "/");
+        if rel.is_empty()
+            || rel.contains(':')
+            || rel.starts_with('/')
+            || rel.split('/').any(|part| part == "..")
+        {
+            return Err(Error::other("Invalid archive entry path"));
+        }
+        let mut builder = tempfile::Builder::new();
+        builder.prefix("ziplyn-open-");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            builder.permissions(std::fs::Permissions::from_mode(0o700));
+        }
+        let dir = builder.tempdir()?;
         let opts = ExtractOptions {
             password: password.filter(|p| !p.is_empty()),
-            dest: dir.clone(),
+            dest: dir.path().to_path_buf(),
             overwrite: true,
             include: vec![entry.to_string()],
             match_mode: MatchMode::Exact,
@@ -197,18 +205,17 @@ impl NestedTempDir {
             encoding: encoding.filter(|e| !e.is_empty() && !e.eq_ignore_ascii_case("auto")),
             limits: ExtractLimits::default(),
         };
-        if let Err(e) = core_extract(archive, &opts, progress) {
-            let _ = std::fs::remove_dir_all(&dir);
-            return Err(e);
-        }
-
-        let rel = entry.replace('\\', "/");
-        let rel = rel.trim_start_matches("./").trim_start_matches('/');
-        let extracted_file = dir.join(rel);
-        if !extracted_file.is_file() {
-            let _ = std::fs::remove_dir_all(&dir);
+        let report = core_extract(archive, &opts, progress)?;
+        let extracted_file = dir.path().join(rel);
+        if report.files_written != 1
+            || !extracted_file.is_file()
+            || !extracted_file
+                .canonicalize()?
+                .starts_with(dir.path().canonicalize()?)
+            || extracted_file.symlink_metadata()?.is_symlink()
+        {
             return Err(Error::other(format!(
-                "nested archive entry could not be extracted: {entry}"
+                "Could not extract a single file: {entry}"
             )));
         }
 
@@ -223,13 +230,7 @@ impl NestedTempDir {
     }
 
     pub fn temp_dir(&self) -> &Path {
-        &self.dir
-    }
-}
-
-impl Drop for NestedTempDir {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.dir);
+        self.dir.path()
     }
 }
 
@@ -325,6 +326,37 @@ mod tests {
         let dump = format_hex_dump(b"Hi\x00\xff!", 64);
         assert!(dump.contains("48 69 00 ff 21"));
         assert!(dump.contains("|Hi..|") || dump.contains("|Hi..!|"));
+    }
+
+    #[test]
+    fn opening_a_document_extracts_only_the_exact_entry_into_a_private_copy() {
+        let tmp = tempfile::tempdir().unwrap();
+        let zip = tmp.path().join("source.zip");
+        let mut writer = zip::ZipWriter::new(std::fs::File::create(&zip).unwrap());
+        let entry = "folder/文件 & note.txt";
+        for name in [entry, "folder/文件 & note.txt.bak", "another/file.txt"] {
+            writer
+                .start_file(name, zip::write::SimpleFileOptions::default())
+                .unwrap();
+            writer.write_all(name.as_bytes()).unwrap();
+        }
+        writer.finish().unwrap();
+        let extract = |name| NestedTempDir::extract_entry(&zip, name, None, None, None);
+        let first = extract(entry).unwrap();
+        let second = extract(entry).unwrap();
+        assert_ne!(first.temp_dir(), second.temp_dir());
+        assert_eq!(std::fs::read_to_string(first.file_path()).unwrap(), entry);
+        assert!(!first.temp_dir().join("folder/文件 & note.txt.bak").exists());
+        assert!(!first.temp_dir().join("another").exists());
+        for bad in [
+            "../outside",
+            "/absolute",
+            "C:\\outside",
+            "missing.txt",
+            "folder/",
+        ] {
+            assert!(extract(bad).is_err(), "{bad}");
+        }
     }
 
     #[test]

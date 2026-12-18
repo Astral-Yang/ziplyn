@@ -265,6 +265,11 @@ pub enum PasswordRetry {
         path: PathBuf,
         encoding: Option<String>,
     },
+    OpenFile {
+        path: PathBuf,
+        entry: String,
+        encoding: Option<String>,
+    },
     Preview {
         path: PathBuf,
         entry: String,
@@ -395,6 +400,7 @@ pub struct ZiplynApp {
     pub(crate) pending_save_password: Option<String>,
 
     // Feature panel states (Sheets & Dialogs)
+    opened_files: Vec<NestedTempDir>,
     pub(crate) preview: Option<PreviewData>,
     pub(crate) need_open_preview_sheet: bool,
     pub(crate) need_open_settings_sheet: bool,
@@ -476,6 +482,7 @@ impl ZiplynApp {
             vault_show_plain: false,
             vault_tried_current: HashSet::new(),
             pending_save_password: None,
+            opened_files: Vec::new(),
             preview: None,
             need_open_preview_sheet: false,
             need_open_settings_sheet: false,
@@ -871,6 +878,28 @@ impl ZiplynApp {
             encoding: encoding.clone(),
         });
         self.active_task = Some(self.runner.spawn_verify(path, password, encoding));
+    }
+
+    pub fn start_open_file(&mut self, entry: String) {
+        if crate::platform::requires_internal_preview(&entry) {
+            self.start_preview(entry);
+            return;
+        }
+        if self.active_task.is_some() {
+            return;
+        }
+        let Some(arc) = &self.archive else {
+            return;
+        };
+        let path = arc.info.path.clone();
+        let password = arc.password.clone();
+        let encoding = arc.encoding.as_core_param();
+        self.last_retry_context = Some(PasswordRetry::OpenFile {
+            path: path.clone(),
+            entry: entry.clone(),
+            encoding: encoding.clone(),
+        });
+        self.active_task = Some(self.runner.spawn_open_file(path, entry, password, encoding));
     }
 
     pub fn start_preview(&mut self, entry: String) {
@@ -1388,6 +1417,17 @@ impl ZiplynApp {
                     self.hash_report = Some(report);
                     self.need_open_hash_dialog = true;
                 }
+                TaskEvent::FileOpened { id, session } => {
+                    if self.active_task.as_ref().is_some_and(|t| t.id == id) {
+                        self.active_task = None;
+                    }
+                    if let Some(pw) = self.pending_save_password.take() {
+                        self.vault.add(&pw);
+                    }
+                    self.vault_tried_current.clear();
+                    // Shell dispatch returns before the external reader has loaded the file.
+                    self.opened_files.push(session);
+                }
                 TaskEvent::Previewed { id, data } => {
                     if self.active_task.as_ref().is_some_and(|t| t.id == id) {
                         self.active_task = None;
@@ -1580,6 +1620,19 @@ impl ZiplynApp {
                     encoding: encoding.clone(),
                 });
                 self.active_task = Some(self.runner.spawn_verify(path, Some(pw), encoding));
+            }
+            PasswordRetry::OpenFile {
+                path,
+                entry,
+                encoding,
+            } => {
+                self.last_retry_context = Some(PasswordRetry::OpenFile {
+                    path: path.clone(),
+                    entry: entry.clone(),
+                    encoding: encoding.clone(),
+                });
+                self.active_task =
+                    Some(self.runner.spawn_open_file(path, entry, Some(pw), encoding));
             }
             PasswordRetry::Preview {
                 path,
