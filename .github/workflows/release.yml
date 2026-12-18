@@ -38,7 +38,7 @@ jobs:
     name: package linux (deb + AppImage + CLI/MCP)
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - name: Install Linux CPUI build deps
@@ -58,7 +58,7 @@ jobs:
           cp target/release/ziplark target/release/ziplark-mcp README.md LICENSE NOTICE THIRD_PARTY_LICENSES.md "$cli_dir/"
           tar czf "dist/${cli_dir}.tar.gz" "$cli_dir"
           (cd dist && sha256sum * > SHA256SUMS-linux.txt)
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v6
         with:
           name: ziplyn-linux
           path: dist/*
@@ -74,7 +74,7 @@ jobs:
           - { target: aarch64-apple-darwin, arch: arm64 }
           - { target: x86_64-apple-darwin, arch: x64 }
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: ${{ matrix.target }}
@@ -93,7 +93,7 @@ jobs:
           cp "target/${{ matrix.target }}/release/ziplark" "target/${{ matrix.target }}/release/ziplark-mcp" README.md LICENSE NOTICE THIRD_PARTY_LICENSES.md "$cli_dir/"
           tar czf "dist/${cli_dir}.tar.gz" "$cli_dir"
           (cd dist && shasum -a 256 * > "SHA256SUMS-macos-${{ matrix.arch }}.txt")
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v6
         with:
           name: ziplyn-macos-${{ matrix.arch }}
           path: dist/*
@@ -103,7 +103,7 @@ jobs:
     name: package windows (MSI + NSIS + portable zip)
     runs-on: windows-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: x86_64-pc-windows-msvc
@@ -139,7 +139,7 @@ jobs:
             $h = (Get-FileHash $_.FullName -Algorithm SHA256).Hash.ToLower()
             "$h  $($_.Name)"
           } | Out-File -Encoding ascii dist\SHA256SUMS-windows.txt
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v6
         with:
           name: ziplyn-windows
           path: dist/*
