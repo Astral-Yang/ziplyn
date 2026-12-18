@@ -151,6 +151,91 @@ pub fn is_sandboxed() -> bool {
     std::env::var_os("APP_SANDBOX_CONTAINER_ID").is_some()
 }
 
+/// On Windows, ensure the top edge and top corners of a frameless (`decorations = false`)
+/// resizable window return `HTTOP` / `HTTOPLEFT` / `HTTOPRIGHT` when not maximized.
+///
+/// CPUI's `frame.rs` already keeps the native left/right/bottom sizing frame, shadow,
+/// rounded corners, and maximized work-area bounds, while `caption.rs` handles
+/// `HTMAXBUTTON` (Snap Layouts). This tiny subclass completes 8-direction resizing
+/// without interfering with maximized Fitts's-law hits or Snap Layouts.
+#[cfg(target_os = "windows")]
+pub fn ensure_windows_top_resize(ui: &cpui::Ui<'_>) {
+    use cpui::raw_window_handle::{HasWindowHandle, RawWindowHandle};
+    use std::cell::RefCell;
+    use std::collections::HashSet;
+    use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
+    use windows_sys::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass};
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        GetSystemMetrics, GetWindowRect, IsZoomed, HTCLIENT, HTTOP, HTTOPLEFT, HTTOPRIGHT,
+        SM_CXPADDEDBORDER, SM_CYSIZEFRAME, WM_NCDESTROY, WM_NCHITTEST,
+    };
+
+    const SUBCLASS_ID: usize = 0x7A70_6C6E;
+
+    thread_local! {
+        static INSTALLED: RefCell<HashSet<usize>> = RefCell::new(HashSet::new());
+    }
+
+    unsafe extern "system" fn top_resize_proc(
+        hwnd: HWND,
+        message: u32,
+        wparam: WPARAM,
+        lparam: LPARAM,
+        _: usize,
+        _: usize,
+    ) -> LRESULT {
+        if message == WM_NCDESTROY {
+            INSTALLED.with(|s| s.borrow_mut().remove(&(hwnd as usize)));
+            unsafe { RemoveWindowSubclass(hwnd, Some(top_resize_proc), SUBCLASS_ID) };
+            return unsafe { DefSubclassProc(hwnd, message, wparam, lparam) };
+        }
+        let hit = unsafe { DefSubclassProc(hwnd, message, wparam, lparam) };
+        if message == WM_NCHITTEST && hit == HTCLIENT as LRESULT && unsafe { IsZoomed(hwnd) } == 0 {
+            let x = i32::from(lparam as i16);
+            let y = i32::from((lparam >> 16) as i16);
+            let mut r = RECT {
+                left: 0,
+                top: 0,
+                right: 0,
+                bottom: 0,
+            };
+            if unsafe { GetWindowRect(hwnd, &mut r) } != 0 {
+                let top_h = unsafe {
+                    GetSystemMetrics(SM_CYSIZEFRAME) + GetSystemMetrics(SM_CXPADDEDBORDER)
+                }
+                .clamp(5, 10);
+                let corner_w = (top_h * 2).max(12);
+                if y >= r.top && y < r.top + top_h {
+                    if x < r.left + corner_w {
+                        return HTTOPLEFT as LRESULT;
+                    } else if x >= r.right - corner_w {
+                        return HTTOPRIGHT as LRESULT;
+                    } else {
+                        return HTTOP as LRESULT;
+                    }
+                }
+            }
+        }
+        hit
+    }
+
+    let Ok(handle) = ui.window_handle() else {
+        return;
+    };
+    let RawWindowHandle::Win32(win32) = handle.as_raw() else {
+        return;
+    };
+    let hwnd = win32.hwnd.get() as HWND;
+    let key = hwnd as usize;
+    let already = INSTALLED.with(|s| s.borrow().contains(&key));
+    if !already && unsafe { SetWindowSubclass(hwnd, Some(top_resize_proc), SUBCLASS_ID, 0) } != 0 {
+        INSTALLED.with(|s| s.borrow_mut().insert(key));
+    }
+}
+
+#[cfg(not(target_os = "windows"))]
+pub fn ensure_windows_top_resize(_ui: &cpui::Ui<'_>) {}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -25,6 +25,9 @@ pub fn render_create_workspace(app: &mut ZiplynApp, ui: &mut Ui<'_>) {
     let lbl_create_cta = app.t("btn_create_archive");
     let ph_pw_opt = app.t("ph_pw_optional");
     let ph_pw_rep = app.t("ph_pw_repeat");
+    let tip_remove = app.t("tip_remove");
+    let level_opts = CreateLevel::options(app.lang);
+    let split_opts = SplitPreset::options(app.lang);
 
     let mut want_add_files = false;
     let mut want_add_folder = false;
@@ -118,7 +121,7 @@ pub fn render_create_workspace(app: &mut ZiplynApp, ui: &mut Ui<'_>) {
                                 .small()
                                 .icon_only()
                                 .disabled(busy)
-                                .tooltip("Remove")
+                                .tooltip(tip_remove)
                                 .clicked()
                             {
                                 remove_idx = Some(i);
@@ -146,12 +149,12 @@ pub fn render_create_workspace(app: &mut ZiplynApp, ui: &mut Ui<'_>) {
 
                 ui.column().w_fill().gap(4).children(|ui| {
                     ui.text(lbl_level).muted().text_sm();
-                    ui.select(&mut app.create.level, &CreateLevel::OPTIONS);
+                    ui.select(&mut app.create.level, &level_opts);
                 });
 
                 ui.column().w_fill().gap(4).children(|ui| {
                     ui.text(lbl_split).muted().text_sm();
-                    ui.select(&mut app.create.split, &SplitPreset::OPTIONS);
+                    ui.select(&mut app.create.split, &split_opts);
                 });
 
                 if app.create.format.supports_password() {
@@ -201,19 +204,19 @@ pub fn render_create_workspace(app: &mut ZiplynApp, ui: &mut Ui<'_>) {
     if want_add_files {
         ui.show_file_dialog(
             FILE_DLG_CREATE_FILES,
-            FileDialog::open_files().title("Add files to archive"),
+            FileDialog::open_files().title(app.t("fdlg_add_files")),
         );
     } else if want_add_folder {
         ui.show_file_dialog(
             FILE_DLG_CREATE_FOLDER,
-            FileDialog::open_folder().title("Add folder to archive"),
+            FileDialog::open_folder().title(app.t("fdlg_add_folder")),
         );
     } else if want_save {
         let default_name = format!("archive.{}", app.create.format.default_extension());
         ui.show_file_dialog(
             FILE_DLG_CREATE_SAVE,
             FileDialog::save_file()
-                .title("Save archive as…")
+                .title(app.t("fdlg_save_archive"))
                 .file_name(default_name),
         );
     }

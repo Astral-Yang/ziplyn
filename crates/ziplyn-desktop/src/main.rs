@@ -4,7 +4,7 @@
 
 use cpui_desktop::{Acquired, SingleInstance};
 use std::path::PathBuf;
-use ziplyn_desktop::desktop::{resolve_launch_paths, window_options, ZiplynDesktop, APP_ID};
+use ziplyn_desktop::desktop::{main_window_options, resolve_launch_paths, ZiplynDesktop, APP_ID};
 use ziplyn_desktop::quick;
 
 fn initial_archives_from_args() -> Vec<PathBuf> {
@@ -57,7 +57,7 @@ fn main() -> Result<(), cpui::Error> {
     let desktop = ZiplynDesktop::new(initial, single_instance);
     let appearance = desktop.window_app(cpui::Window::MAIN).unwrap().appearance();
     cpui::run(
-        window_options(initial_title).appearance(appearance),
+        main_window_options(initial_title).appearance(appearance),
         desktop,
     )
 }

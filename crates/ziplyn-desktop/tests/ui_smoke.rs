@@ -353,7 +353,9 @@ fn drag_out_staging_extracts_selected_entries_and_cleans_up_on_close() {
 
     harness.app.select_all_visible();
     harness.frame();
-    assert!(harness.find(Role::Button, "Prepare drag").is_some());
+    assert!(harness
+        .find(Role::Label, "Drag selected rows to export")
+        .is_some());
 
     harness.app.start_stage_drag_out();
     pump_until(&mut harness, |a| {
@@ -368,7 +370,15 @@ fn drag_out_staging_extracts_selected_entries_and_cleans_up_on_close() {
         "drag payload"
     );
     let stage_root = staged_files[0].parent().unwrap().to_path_buf();
-    assert!(harness.find(Role::Button, "Drag out (1)").is_some());
+
+    // Dropping the window's own staged drag-out files back into the same window must be ignored
+    // (must NOT prompt to add them back into the archive).
+    harness.app.handle_dropped_files(staged_files.clone());
+    harness.frame();
+    assert!(
+        harness.find(Role::Button, "Add").is_none(),
+        "self-dropped drag-out files must not trigger add-to-archive dialog"
+    );
 
     // Closing the archive drops StagedDragDir and deletes the temp dir immediately.
     harness.app.close_archive();
@@ -431,4 +441,178 @@ fn single_instance_forwards_archive_arguments_to_running_instance() {
     assert_eq!(received.len(), 1);
     assert_eq!(received[0].args().len(), 1);
     assert_eq!(received[0].args()[0].to_string_lossy(), "sample.zip");
+}
+
+#[test]
+fn sidebar_tree_and_settings_layout() {
+    use cpui::{Appearance, Theme};
+    use cpui_test::Setup;
+
+    let dir = make_temp_dir("sidebar_settings");
+    let archive = dir.join("nested.zip");
+    make_zip(
+        &archive,
+        &[
+            ("zip/docs/readme.txt", b"hello docs"),
+            ("zip/src/main.rs", b"fn main() {}"),
+            ("zip/src/ui/mod.rs", b"pub fn render() {}"),
+        ],
+    );
+
+    let mut app = ZiplynApp::new(None);
+    app.set_lang(Lang::ZhCn);
+    app.set_appearance(Appearance::Dark);
+    let mut harness = Harness::with(Setup::new().size(960, 680).theme(Theme::dark()), app);
+    harness.app.open_archive_path(archive);
+    pump_until(&mut harness, |a| a.has_archive() && !a.is_busy());
+    harness.frame();
+
+    // 1. Sidebar defaults to level-1 folders only ('zip' visible, nested 'docs'/'src'/'ui' collapsed).
+    let find_sidebar_label_x = |h: &Harness<ZiplynApp>, target: &str| -> Option<f64> {
+        h.all(Role::Label)
+            .into_iter()
+            .filter(|e| e.name() == Some(target))
+            .filter_map(|e| e.node.bounds().map(|b| b.x0))
+            .find(|&x| x < 220.0)
+    };
+    let zip_x = find_sidebar_label_x(&harness, "zip").expect("level-1 folder 'zip' in sidebar");
+    assert!(
+        zip_x < 80.0,
+        "sidebar root folder should be left-aligned, got x={zip_x}"
+    );
+    assert!(
+        find_sidebar_label_x(&harness, "docs").is_none(),
+        "nested folder 'docs' should start collapsed in sidebar"
+    );
+    assert!(
+        find_sidebar_label_x(&harness, "src").is_none(),
+        "nested folder 'src' should start collapsed in sidebar"
+    );
+
+    // 2. Verify encoding selector height matches the adjacent grep button (both Size::Small).
+    let grep_btn = harness
+        .find(Role::Button, "搜索压缩包内文本内容")
+        .expect("grep trigger button");
+    let enc_sel = harness
+        .all(Role::ComboBox)
+        .into_iter()
+        .next()
+        .expect("encoding selector");
+    let grep_h = grep_btn.node.bounds().unwrap().height();
+    let enc_h = enc_sel.node.bounds().unwrap().height();
+    assert!(
+        (grep_h - enc_h).abs() <= 1.0,
+        "encoding selector height ({enc_h}) should match grep button height ({grep_h})"
+    );
+
+    if let Ok(out_dir) = std::env::var("ZIPLYN_DUMP_SHOTS") {
+        dump_snapshot_bmp(
+            harness.snapshot(),
+            &PathBuf::from(&out_dir).join("sidebar-lvl1.bmp"),
+        );
+    }
+
+    // 3. Open Grep dialog: verify full layout fits inside dialog and hint text is centered.
+    harness.click(Role::Button, "搜索压缩包内文本内容");
+    for _ in 0..8 {
+        harness.frame();
+        thread::sleep(Duration::from_millis(15));
+    }
+    let search_btn = harness
+        .find(Role::Button, "搜索")
+        .expect("grep search button visible");
+    let close_btn = harness
+        .find(Role::Button, "关闭")
+        .expect("grep close button visible");
+    assert!(
+        search_btn.node.bounds().unwrap().x1 < 960.0,
+        "grep search button must fit inside dialog"
+    );
+    assert!(
+        close_btn.node.bounds().unwrap().y1 < 680.0,
+        "grep close button must fit inside dialog"
+    );
+    if let Ok(out_dir) = std::env::var("ZIPLYN_DUMP_SHOTS") {
+        dump_snapshot_bmp(
+            harness.snapshot(),
+            &PathBuf::from(&out_dir).join("grep-empty.bmp"),
+        );
+    }
+    harness.click(Role::Button, "关闭");
+    for _ in 0..8 {
+        harness.frame();
+        thread::sleep(Duration::from_millis(15));
+    }
+
+    // Open Settings sheet and verify Safety Limits is gone and File associations controls exist.
+    harness.click(Role::Button, "设置");
+    for _ in 0..10 {
+        harness.frame();
+        thread::sleep(Duration::from_millis(20));
+    }
+
+    assert!(
+        harness.find(Role::Label, "安全资源上限").is_none(),
+        "Safety Limits section should be removed from Settings"
+    );
+    assert!(
+        harness.find(Role::Label, "Safety Limits").is_none(),
+        "Safety Limits section should be removed from Settings"
+    );
+
+    #[cfg(windows)]
+    {
+        assert!(harness.find(Role::Label, "文件关联").is_some());
+        assert!(harness.find(Role::Button, "常用格式").is_some());
+        assert!(harness.find(Role::Button, "应用关联").is_some());
+        assert!(harness.find(Role::Button, "系统默认应用…").is_some());
+    }
+
+    if let Ok(out_dir) = std::env::var("ZIPLYN_DUMP_SHOTS") {
+        dump_snapshot_bmp(
+            harness.snapshot(),
+            &PathBuf::from(&out_dir).join("settings.bmp"),
+        );
+    }
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+fn dump_snapshot_bmp(snap: &cpui::Snapshot, path: &std::path::Path) {
+    let w = snap.width;
+    let h = snap.height;
+    let row_bytes = (w * 3).div_ceil(4) * 4;
+    let pixel_bytes = row_bytes * h;
+    let file_size = 54 + pixel_bytes;
+    let mut buf = Vec::with_capacity(file_size as usize);
+    buf.extend_from_slice(b"BM");
+    buf.extend_from_slice(&file_size.to_le_bytes());
+    buf.extend_from_slice(&0u32.to_le_bytes());
+    buf.extend_from_slice(&54u32.to_le_bytes());
+    buf.extend_from_slice(&40u32.to_le_bytes());
+    buf.extend_from_slice(&(w as i32).to_le_bytes());
+    buf.extend_from_slice(&(-(h as i32)).to_le_bytes()); // top-down
+    buf.extend_from_slice(&1u16.to_le_bytes());
+    buf.extend_from_slice(&24u16.to_le_bytes());
+    buf.extend_from_slice(&0u32.to_le_bytes());
+    buf.extend_from_slice(&pixel_bytes.to_le_bytes());
+    buf.extend_from_slice(&2835u32.to_le_bytes());
+    buf.extend_from_slice(&2835u32.to_le_bytes());
+    buf.extend_from_slice(&0u32.to_le_bytes());
+    buf.extend_from_slice(&0u32.to_le_bytes());
+    for y in 0..h {
+        let row_start = (y * w) as usize;
+        for x in 0..w as usize {
+            let px = snap.pixels[row_start + x];
+            buf.push(px as u8); // B
+            buf.push((px >> 8) as u8); // G
+            buf.push((px >> 16) as u8); // R
+        }
+        let pad = (row_bytes - w * 3) as usize;
+        buf.extend(std::iter::repeat_n(0u8, pad));
+    }
+    if let Some(parent) = path.parent() {
+        let _ = fs::create_dir_all(parent);
+    }
+    let _ = fs::write(path, buf);
 }

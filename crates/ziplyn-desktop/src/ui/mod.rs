@@ -14,6 +14,8 @@ pub mod overlays;
 
 use crate::app::{WorkspaceMode, ZiplynApp};
 use crate::format::{fmt_bytes, short_path};
+#[cfg(target_os = "windows")]
+use cpui::Color;
 use cpui::{FileDialog, IconName, Ui};
 
 pub const ARCHIVE_FILTER_EXTS: &[&str] = &[
@@ -66,9 +68,26 @@ pub fn any_modal_open(ui: &Ui<'_>) -> bool {
     .any(|k| ui.is_dialog_open(k))
 }
 
-/// Compact native top toolbar: segmented mode switcher, primary archive actions,
-/// overflow menu for power tools, and subtle Vault/Settings icons.
+/// Compact unified top bar / integrated title bar:
+/// - Windows: single-row 42px integrated title bar (`decorations = false`, CPUI DWM sizing frame,
+///   draggable empty space, native double-click maximize/restore, Snap Layouts via `maximize_button()`,
+///   Windows-style Minimize / Maximize-Restore / red-hover Close controls).
+/// - macOS: single-row integrated title bar (`integrated_title_bar = true`) padded clear of native
+///   traffic lights via `ui.title_bar_insets()`.
+/// - Linux: keeps native WM decorations and removes duplicate brand logo/title from the toolbar.
 pub fn render_header(app: &mut ZiplynApp, ui: &mut Ui<'_>) {
+    crate::platform::ensure_windows_top_resize(ui);
+
+    // Keep OS window title (taskbar / WM title bar) synced without redundant platform calls.
+    let desired_title = match &app.archive {
+        Some(arc) => format!("{} — Ziplyn", arc.display_name),
+        None => "Ziplyn".to_string(),
+    };
+    if app.last_window_title != desired_title {
+        app.last_window_title = desired_title.clone();
+        ui.set_title(&desired_title);
+    }
+
     let t = ui.theme();
     let busy = app.active_task.is_some();
     let has_archive = app.archive.is_some();
@@ -76,6 +95,7 @@ pub fn render_header(app: &mut ZiplynApp, ui: &mut Ui<'_>) {
     let selected_count = app.archive.as_ref().map_or(0, |a| a.tree.selected_count());
     let has_parent = !app.archive_stack.is_empty();
     let vault_count = app.vault.len();
+    let compact = ui.window_size().0 < 780.0;
 
     let lbl_browse = app.t("mode_browse");
     let lbl_create = app.t("mode_create");
@@ -94,6 +114,8 @@ pub fn render_header(app: &mut ZiplynApp, ui: &mut Ui<'_>) {
     let lbl_rename = app.t("btn_rename");
     let lbl_remove = app.t("btn_remove");
     let lbl_close = app.t("btn_close");
+    let lbl_vault = app.t("dlg_vault");
+    let lbl_settings = app.t("dlg_settings");
 
     let mut want_parent = false;
     let mut want_open = false;
@@ -112,183 +134,226 @@ pub fn render_header(app: &mut ZiplynApp, ui: &mut Ui<'_>) {
     let mut want_vault = false;
     let mut want_settings = false;
 
-    ui.row()
-        .w_fill()
-        .px(12)
-        .py(8)
-        .gap(8)
-        .bg(t.surface)
-        .items_center()
-        .children(|ui| {
-            ui.row().gap(6).items_center().children(|ui| {
-                if let Some(logo) = crate::desktop::app_icon_bitmap() {
-                    ui.image(logo).alt("Ziplyn").size(20, 20);
-                } else {
-                    ui.icon(IconName::Archive).size(18);
-                }
-                ui.text("Ziplyn").font_semibold();
-            });
+    let bar_row = {
+        #[cfg(target_os = "windows")]
+        {
+            ui.row()
+                .w_fill()
+                .h(42)
+                .pl(12)
+                .pr(6)
+                .gap(6)
+                .bg(t.surface)
+                .items_center()
+                .drag_window()
+        }
+        #[cfg(target_os = "macos")]
+        {
+            let insets = ui.title_bar_insets();
+            ui.row()
+                .w_fill()
+                .h(insets.height.max(42.0))
+                .pl(insets.left.max(12.0))
+                .pr(insets.right.max(12.0))
+                .gap(6)
+                .bg(t.surface)
+                .items_center()
+                .drag_window()
+        }
+        #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+        {
+            ui.row()
+                .w_fill()
+                .h(42)
+                .px(12)
+                .gap(6)
+                .bg(t.surface)
+                .items_center()
+        }
+    };
 
-            ui.segmented(&mut app.mode).small().children(|g| {
-                g.item(WorkspaceMode::Browse, lbl_browse);
-                g.item(WorkspaceMode::Create, lbl_create);
-            });
-
-            if app.mode == WorkspaceMode::Browse
-                && has_parent
-                && ui
-                    .button(lbl_parent)
-                    .icon(IconName::ChevronLeft)
-                    .ghost()
-                    .small()
-                    .disabled(busy)
-                    .clicked()
-            {
-                want_parent = true;
+    bar_row.children(|ui| {
+        // Show brand icon + name inside the integrated title bar (Windows / macOS).
+        // On Linux (native WM title bar), omit it to avoid duplicating the WM title bar brand.
+        #[cfg(any(target_os = "windows", target_os = "macos"))]
+        ui.row().gap(6).pr(4).items_center().children(|ui| {
+            if let Some(logo) = crate::desktop::app_icon_bitmap() {
+                ui.image(logo).alt("Ziplyn").size(20, 20);
+            } else {
+                ui.icon(IconName::Archive).size(18);
             }
+            ui.text("Ziplyn").font_semibold();
+        });
 
-            ui.spacer();
+        ui.segmented(&mut app.mode).small().children(|g| {
+            g.item(WorkspaceMode::Browse, lbl_browse);
+            g.item(WorkspaceMode::Create, lbl_create);
+        });
 
-            if app.mode == WorkspaceMode::Browse && has_archive {
-                if ui
-                    .button(lbl_extract)
-                    .icon(IconName::Download)
-                    .primary()
-                    .small()
-                    .disabled(busy)
-                    .clicked()
-                {
-                    want_extract_all = true;
-                }
-                if ui
+        if app.mode == WorkspaceMode::Browse
+            && has_parent
+            && ui
+                .button(lbl_parent)
+                .icon(IconName::ChevronLeft)
+                .ghost()
+                .small()
+                .disabled(busy)
+                .clicked()
+        {
+            want_parent = true;
+        }
+
+        ui.spacer();
+
+        if app.mode == WorkspaceMode::Browse && has_archive {
+            if ui
+                .button(lbl_extract)
+                .icon(IconName::Download)
+                .primary()
+                .small()
+                .disabled(busy)
+                .clicked()
+            {
+                want_extract_all = true;
+            }
+            if !compact
+                && ui
                     .button(lbl_extract_here)
                     .outline()
                     .small()
                     .disabled(busy)
                     .clicked()
+            {
+                want_extract_here = true;
+            }
+
+            let more_trigger = ui
+                .button(lbl_actions)
+                .icon(IconName::More)
+                .outline()
+                .small()
+                .disabled(busy)
+                .response();
+
+            ui.dropdown_menu(&more_trigger).children(|ui| {
+                if compact
+                    && ui
+                        .menu_item(lbl_extract_here)
+                        .icon(IconName::Download)
+                        .clicked()
                 {
                     want_extract_here = true;
                 }
+                if ui
+                    .menu_item(lbl_verify)
+                    .icon(IconName::ShieldCheck)
+                    .clicked()
+                {
+                    want_verify = true;
+                }
+                if ui.menu_item(lbl_grep).icon(IconName::FileSearch).clicked() {
+                    want_grep_open = true;
+                }
+                if ui.menu_item(lbl_diff).icon(IconName::FileDiff).clicked() {
+                    want_diff = true;
+                }
+                if ui.menu_item(lbl_hash).icon(IconName::Checklist).clicked() {
+                    want_hash = true;
+                }
+                if ui
+                    .menu_item(lbl_convert)
+                    .icon(IconName::ArrowLeftRight)
+                    .clicked()
+                {
+                    want_convert = true;
+                }
 
-                let more_trigger = ui
-                    .button(lbl_actions)
-                    .icon(IconName::More)
-                    .outline()
-                    .small()
-                    .disabled(busy)
-                    .response();
-
-                ui.dropdown_menu(&more_trigger).children(|ui| {
-                    if ui
-                        .menu_item(lbl_verify)
-                        .icon(IconName::ShieldCheck)
-                        .clicked()
-                    {
-                        want_verify = true;
-                    }
-                    if ui.menu_item(lbl_grep).icon(IconName::FileSearch).clicked() {
-                        want_grep_open = true;
-                    }
-                    if ui.menu_item(lbl_diff).icon(IconName::FileDiff).clicked() {
-                        want_diff = true;
-                    }
-                    if ui.menu_item(lbl_hash).icon(IconName::Checklist).clicked() {
-                        want_hash = true;
-                    }
-                    if ui
-                        .menu_item(lbl_convert)
-                        .icon(IconName::ArrowLeftRight)
-                        .clicked()
-                    {
-                        want_convert = true;
-                    }
-
-                    if can_modify {
-                        ui.menu_separator();
-                        if ui
-                            .menu_item(lbl_add_files)
-                            .icon(IconName::FilePlus)
-                            .clicked()
-                        {
-                            want_add_files = true;
-                        }
-                        if ui
-                            .menu_item(lbl_rename)
-                            .icon(IconName::Edit)
-                            .disabled(selected_count != 1)
-                            .clicked()
-                        {
-                            want_rename = true;
-                        }
-                        if ui
-                            .menu_item(lbl_remove)
-                            .icon(IconName::Trash)
-                            .danger()
-                            .disabled(selected_count == 0)
-                            .clicked()
-                        {
-                            want_remove = true;
-                        }
-                    }
-
+                if can_modify {
                     ui.menu_separator();
-                    if ui.menu_item(lbl_open).icon(IconName::FolderOpen).clicked() {
-                        want_open = true;
+                    if ui
+                        .menu_item(lbl_add_files)
+                        .icon(IconName::FilePlus)
+                        .clicked()
+                    {
+                        want_add_files = true;
                     }
-                    if ui.menu_item(lbl_new_window).icon(IconName::Plus).clicked() {
-                        want_new_window = true;
+                    if ui
+                        .menu_item(lbl_rename)
+                        .icon(IconName::Edit)
+                        .disabled(selected_count != 1)
+                        .clicked()
+                    {
+                        want_rename = true;
                     }
-                    if ui.menu_item(lbl_close).icon(IconName::Close).clicked() {
-                        want_close = true;
+                    if ui
+                        .menu_item(lbl_remove)
+                        .icon(IconName::Trash)
+                        .danger()
+                        .disabled(selected_count == 0)
+                        .clicked()
+                    {
+                        want_remove = true;
                     }
-                });
-            } else if app.mode == WorkspaceMode::Browse
-                && ui
-                    .button(lbl_open)
-                    .icon(IconName::FolderOpen)
-                    .outline()
-                    .small()
-                    .disabled(busy)
-                    .clicked()
-            {
-                want_open = true;
-            }
+                }
 
-            let lbl_vault = app.t("dlg_vault");
-            let lbl_settings = app.t("dlg_settings");
+                ui.menu_separator();
+                if ui.menu_item(lbl_open).icon(IconName::FolderOpen).clicked() {
+                    want_open = true;
+                }
+                if ui.menu_item(lbl_new_window).icon(IconName::Plus).clicked() {
+                    want_new_window = true;
+                }
+                if ui.menu_item(lbl_close).icon(IconName::Close).clicked() {
+                    want_close = true;
+                }
+            });
+        } else if app.mode == WorkspaceMode::Browse
+            && ui
+                .button(lbl_open)
+                .icon(IconName::FolderOpen)
+                .outline()
+                .small()
+                .disabled(busy)
+                .clicked()
+        {
+            want_open = true;
+        }
 
-            let vault_clicked = if vault_count > 0 {
-                ui.button(format!("{vault_count}"))
-                    .icon(IconName::Key)
-                    .ghost()
-                    .small()
-                    .tooltip(lbl_vault)
-                    .clicked()
-            } else {
-                ui.button(lbl_vault)
-                    .icon(IconName::Key)
-                    .ghost()
-                    .small()
-                    .icon_only()
-                    .tooltip(lbl_vault)
-                    .clicked()
-            };
-            if vault_clicked {
-                want_vault = true;
-            }
-
-            if ui
-                .button(lbl_settings)
-                .icon(IconName::Gear)
+        let vault_clicked = if vault_count > 0 {
+            ui.button(format!("{vault_count}"))
+                .icon(IconName::Key)
+                .ghost()
+                .small()
+                .tooltip(lbl_vault)
+                .clicked()
+        } else {
+            ui.button(lbl_vault)
+                .icon(IconName::Key)
                 .ghost()
                 .small()
                 .icon_only()
-                .tooltip(lbl_settings)
+                .tooltip(lbl_vault)
                 .clicked()
-            {
-                want_settings = true;
-            }
-        });
+        };
+        if vault_clicked {
+            want_vault = true;
+        }
+
+        if ui
+            .button(lbl_settings)
+            .icon(IconName::Gear)
+            .ghost()
+            .small()
+            .icon_only()
+            .tooltip(lbl_settings)
+            .clicked()
+        {
+            want_settings = true;
+        }
+
+        #[cfg(target_os = "windows")]
+        render_windows_caption_controls(app, ui);
+    });
     ui.separator();
 
     if want_parent {
@@ -299,13 +364,13 @@ pub fn render_header(app: &mut ZiplynApp, ui: &mut Ui<'_>) {
         ui.show_file_dialog(
             FILE_DLG_OPEN,
             FileDialog::open_file()
-                .title("Open archive")
-                .filter("Archives", ARCHIVE_FILTER_EXTS),
+                .title(app.t("fdlg_open_archive"))
+                .filter(app.t("filter_archives"), ARCHIVE_FILTER_EXTS),
         );
     } else if want_extract_all {
         ui.show_file_dialog(
             FILE_DLG_EXTRACT_ALL,
-            FileDialog::open_folder().title("Extract archive to…"),
+            FileDialog::open_folder().title(app.t("fdlg_extract_to")),
         );
     } else if want_extract_here {
         app.start_extract_here(false);
@@ -317,8 +382,8 @@ pub fn render_header(app: &mut ZiplynApp, ui: &mut Ui<'_>) {
         ui.show_file_dialog(
             FILE_DLG_DIFF,
             FileDialog::open_file()
-                .title("Choose archive to compare against")
-                .filter("Archives", ARCHIVE_FILTER_EXTS),
+                .title(app.t("fdlg_diff_choose"))
+                .filter(app.t("filter_archives"), ARCHIVE_FILTER_EXTS),
         );
     } else if want_hash {
         let algo = app.hash_algo;
@@ -332,13 +397,13 @@ pub fn render_header(app: &mut ZiplynApp, ui: &mut Ui<'_>) {
         ui.show_file_dialog(
             FILE_DLG_CONVERT,
             FileDialog::save_file()
-                .title("Convert archive to…")
+                .title(app.t("fdlg_convert_save"))
                 .file_name(default_name),
         );
     } else if want_add_files {
         ui.show_file_dialog(
             FILE_DLG_ADD,
-            FileDialog::open_files().title("Add files to archive"),
+            FileDialog::open_files().title(app.t("fdlg_add_files")),
         );
     } else if want_rename {
         if let Some(arc) = &app.archive {
@@ -364,6 +429,85 @@ pub fn render_header(app: &mut ZiplynApp, ui: &mut Ui<'_>) {
         app.integration_action(crate::integration::Action::Query);
         app.need_open_settings_sheet = true;
     }
+}
+
+/// Windows caption controls (`Minimize`, `Maximize`/`Restore`, `Close`) placed at the right
+/// end of the integrated title bar, separated by a subtle vertical hairline divider.
+///
+/// Uses CPUI's `.maximize_button()` so Windows 11 Snap Layouts (`HTMAXBUTTON`) activates
+/// natively when hovering over the maximize/restore control.
+#[cfg(target_os = "windows")]
+fn render_windows_caption_controls(app: &mut ZiplynApp, ui: &mut Ui<'_>) {
+    let lbl_min = app.t("win_minimize");
+    let maximized = ui.window_maximized();
+    let lbl_max = if maximized {
+        app.t("win_restore")
+    } else {
+        app.t("win_maximize")
+    };
+    let lbl_close = app.t("win_close");
+
+    ui.row()
+        .h(18)
+        .px(2)
+        .items_center()
+        .children(|ui| ui.vertical_separator());
+
+    ui.row().gap(2).items_center().children(|ui| {
+        if ui
+            .button(lbl_min)
+            .icon(IconName::Minus)
+            .ghost()
+            .small()
+            .icon_only()
+            .tooltip(lbl_min)
+            .clicked()
+        {
+            ui.minimize_window();
+        }
+
+        if ui
+            .button(lbl_max)
+            .icon(if maximized {
+                IconName::WindowRestore
+            } else {
+                IconName::WindowMaximize
+            })
+            .ghost()
+            .small()
+            .icon_only()
+            .tooltip(lbl_max)
+            .maximize_button()
+            .clicked()
+        {
+            ui.set_window_maximized(!maximized);
+        }
+
+        let (was_hovered, was_pressed) = app.win_close_hot;
+        let mut close_theme = ui.theme();
+        close_theme.muted = if was_pressed {
+            Color::hex(0x9E2015)
+        } else {
+            Color::hex(0xC42B1C)
+        };
+        if was_hovered || was_pressed {
+            close_theme.foreground = Color::hex(0xFFFFFF);
+        }
+
+        let close_resp = ui.with_theme(close_theme, |ui| {
+            ui.button(lbl_close)
+                .icon(IconName::Close)
+                .ghost()
+                .small()
+                .icon_only()
+                .tooltip(lbl_close)
+                .response()
+        });
+        app.win_close_hot = (close_resp.hovered(), close_resp.pressed());
+        if close_resp.clicked() {
+            ui.request_close();
+        }
+    });
 }
 
 /// Minimalist welcome canvas when no archive is open.
@@ -432,8 +576,8 @@ pub fn render_empty_workspace(app: &mut ZiplynApp, ui: &mut Ui<'_>) {
         ui.show_file_dialog(
             FILE_DLG_OPEN,
             FileDialog::open_file()
-                .title("Open archive")
-                .filter("Archives", ARCHIVE_FILTER_EXTS),
+                .title(app.t("fdlg_open_archive"))
+                .filter(app.t("filter_archives"), ARCHIVE_FILTER_EXTS),
         );
     }
     if create_clicked {
@@ -462,7 +606,7 @@ pub fn render_status_bar(app: &mut ZiplynApp, ui: &mut Ui<'_>) {
         .bg(t.surface)
         .children(|ui| {
             if let Some(task) = &app.active_task {
-                ui.text(&task.label).text_sm().font_medium();
+                ui.text(task.kind.label(app.lang)).text_sm().font_medium();
                 let fraction = task.progress.as_ref().and_then(crate::quick::fraction);
                 ui.progress(fraction).w(160);
 

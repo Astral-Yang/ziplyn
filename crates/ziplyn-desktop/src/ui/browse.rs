@@ -6,7 +6,7 @@ use crate::format::{entry_icon, fmt_bytes, fmt_entry_size, fmt_timestamp};
 use crate::preview::is_nested_archive_path;
 use crate::tree::{SortColumn, SortOrder};
 use crate::ui::{FILE_DLG_EXTRACT_SEL, FILE_DLG_SALVAGE};
-use cpui::{Align, DragEnd, DragOut, FileDialog, IconName, Ui};
+use cpui::{Align, CursorIcon, DragEnd, DragOut, FileDialog, IconName, Ui};
 
 pub fn render_browse_workspace(app: &mut ZiplynApp, ui: &mut Ui<'_>) {
     if app.sidebar_open {
@@ -50,27 +50,52 @@ fn render_sidebar(app: &mut ZiplynApp, ui: &mut Ui<'_>) {
     let volumes = arc.info.volumes.len();
 
     let mut new_scope: Option<Option<u32>> = None;
+    let mut toggle_sidebar_dir: Option<u32> = None;
+
+    let active_bg = t.background.mix(t.accent, 0.14);
+    let hover_bg = t.surface.mix(t.foreground, 0.06);
 
     ui.column().fill().bg(t.surface).children(|ui| {
-        // Folder section header + "All Files" root entry
-        ui.column().w_fill().p(10).gap(6).children(|ui| {
-            ui.text(lbl_folders).muted().text_sm().font_medium();
-            let all_btn = ui.button(lbl_all).icon(IconName::Folders).w_fill().small();
-            let all_clicked = if scope.is_none() {
-                all_btn.outline().clicked()
-            } else {
-                all_btn.ghost().clicked()
-            };
-            if all_clicked {
-                new_scope = Some(None);
-            }
-        });
+        // Folder section header + left-aligned "All Files" tree root
+        ui.column()
+            .w_fill()
+            .px(10)
+            .pt(10)
+            .pb(4)
+            .gap(6)
+            .children(|ui| {
+                ui.text(lbl_folders).muted().text_sm().font_medium();
 
-        // Virtualized folder navigation list (handles even archives with thousands of dirs!)
+                let is_all_active = scope.is_none();
+                let (_, all_resp) = ui
+                    .row()
+                    .w_fill()
+                    .h(28)
+                    .px(8)
+                    .gap(6)
+                    .rounded(t.radius)
+                    .bg(if is_all_active { active_bg } else { t.surface })
+                    .hover(|s| s.bg(if is_all_active { active_bg } else { hover_bg }))
+                    .items_center()
+                    .children_with_response(|ui| {
+                        ui.icon(IconName::Folders).size(15);
+                        let lbl = ui.text(lbl_all).text_sm().truncate();
+                        if is_all_active {
+                            lbl.font_medium();
+                        }
+                    });
+                if all_resp.hovered() {
+                    ui.set_cursor(CursorIcon::Pointer);
+                }
+                if all_resp.clicked() {
+                    new_scope = Some(None);
+                }
+            });
+
+        // Virtualized left-aligned folder tree (handles even archives with thousands of dirs!)
         let tree_ref = &arc.tree;
         let dir_nodes = tree_ref.dir_nodes();
         if dir_count > 0 {
-            let active_bg = t.background.mix(t.accent, 0.14);
             ui.list(dir_nodes.len())
                 .row_height(26)
                 .fill()
@@ -78,33 +103,79 @@ fn render_sidebar(app: &mut ZiplynApp, ui: &mut Ui<'_>) {
                     let idx = dir_nodes[i];
                     let node = tree_ref.node(idx);
                     let is_active = scope == Some(idx);
-                    let indent = (node.depth as f32 * 12.0).min(96.0);
+                    let has_children = tree_ref.has_child_dirs(idx);
+                    let is_expanded = tree_ref.is_sidebar_expanded(idx);
+                    let depth = (node.depth as usize).min(8);
 
-                    ui.row()
-                        .fill()
-                        .px(10)
-                        .gap(4)
-                        .bg(if is_active { active_bg } else { t.surface })
-                        .items_center()
-                        .children(|ui| {
-                            if indent > 0.0 {
-                                ui.row().w(indent).h(1).children(|_| {});
-                            }
-                            if ui
-                                .button(&node.name)
-                                .icon(if is_active {
+                    ui.row().fill().px(6).items_center().children(|ui| {
+                        let (_, row_resp) = ui
+                            .row()
+                            .fill()
+                            .px(6)
+                            .gap(4)
+                            .rounded(t.radius)
+                            .bg(if is_active { active_bg } else { t.surface })
+                            .hover(|s| s.bg(if is_active { active_bg } else { hover_bg }))
+                            .items_center()
+                            .children_with_response(|ui| {
+                                // Tree hierarchy guide lines + indentation
+                                for _ in 0..depth {
+                                    ui.row().w(14).h_fill().pl(6).items_center().children(|ui| {
+                                        ui.row().w(1).h_fill().bg(t.border).children(|_| {});
+                                    });
+                                }
+
+                                // Expand/collapse chevron for parent dirs; fixed spacer for leaves
+                                if has_children {
+                                    let (_, chev_resp) = ui
+                                        .row()
+                                        .w(16)
+                                        .h(18)
+                                        .rounded(t.radius)
+                                        .hover(|s| s.bg(t.muted))
+                                        .items_center()
+                                        .justify_center()
+                                        .children_with_response(|ui| {
+                                            ui.icon(if is_expanded {
+                                                IconName::ChevronDown
+                                            } else {
+                                                IconName::ChevronRight
+                                            })
+                                            .size(12);
+                                        });
+                                    if chev_resp.hovered() {
+                                        ui.set_cursor(CursorIcon::Pointer);
+                                    }
+                                    if chev_resp.clicked() {
+                                        toggle_sidebar_dir = Some(idx);
+                                    }
+                                } else {
+                                    ui.row().w(16).h(1).children(|_| {});
+                                }
+
+                                ui.icon(if is_active || (has_children && is_expanded) {
                                     IconName::FolderOpen
                                 } else {
                                     IconName::Folder
                                 })
-                                .ghost()
-                                .small()
-                                .w_fill()
-                                .clicked()
-                            {
-                                new_scope = Some(Some(idx));
-                            }
-                        });
+                                .size(14);
+
+                                let name_el = ui.text(&node.name).text_sm().truncate();
+                                if is_active {
+                                    name_el.font_medium();
+                                }
+                            });
+
+                        if row_resp.hovered() {
+                            ui.set_cursor(CursorIcon::Pointer);
+                        }
+                        if row_resp.clicked() && toggle_sidebar_dir != Some(idx) {
+                            new_scope = Some(Some(idx));
+                        }
+                        if row_resp.double_clicked() && has_children {
+                            toggle_sidebar_dir = Some(idx);
+                        }
+                    });
                 });
         } else {
             ui.spacer();
@@ -142,6 +213,9 @@ fn render_sidebar(app: &mut ZiplynApp, ui: &mut Ui<'_>) {
         });
     });
 
+    if let Some(dir_idx) = toggle_sidebar_dir {
+        arc.tree.toggle_sidebar_expand(dir_idx);
+    }
     if let Some(target_scope) = new_scope {
         arc.tree.set_scope_dir(target_scope);
     }
@@ -156,8 +230,6 @@ fn render_file_pane(app: &mut ZiplynApp, ui: &mut Ui<'_>) {
     let col_modified = app.t("col_modified");
     let col_size = app.t("col_size");
     let lbl_extract_sel = app.t("btn_extract_sel");
-    let lbl_stage_drag = app.t("btn_stage_drag");
-    let lbl_drag_out = app.t("btn_drag_out");
     let lbl_rename = app.t("btn_rename");
     let lbl_remove = app.t("btn_remove");
     let lbl_clear = app.t("btn_clear");
@@ -165,7 +237,12 @@ fn render_file_pane(app: &mut ZiplynApp, ui: &mut Ui<'_>) {
     let tip_sidebar = app.t("tip_toggle_sidebar");
     let tip_grep = app.t("tip_grep_now");
     let tip_drag_arc = app.t("tip_drag_archive");
+    let tip_expand = app.t("tip_expand_collapse");
     let lbl_extract_readable = app.t("btn_extract_readable");
+    let lbl_empty_filter = app.t("empty_filter");
+    let lbl_empty_folder = app.t("empty_folder");
+    let enc_options = EncodingChoice::options(app.lang);
+    let zh = app.lang == crate::i18n::Lang::ZhCn;
 
     let mut want_toggle_sidebar = false;
     let mut want_clear_scope = false;
@@ -173,8 +250,11 @@ fn render_file_pane(app: &mut ZiplynApp, ui: &mut Ui<'_>) {
     let mut want_grep_now = false;
     let mut want_salvage = false;
     let mut want_extract_sel = false;
-    let mut want_stage_drag = false;
     let mut drag_dropped_notice = false;
+    let mut direct_drag_result: Option<(
+        Vec<String>,
+        ziplark_core::Result<crate::preview::StagedDragDir>,
+    )> = None;
     let mut want_rename = false;
     let mut want_remove = false;
     let mut want_clear_sel = false;
@@ -184,13 +264,15 @@ fn render_file_pane(app: &mut ZiplynApp, ui: &mut Ui<'_>) {
     let mut set_select_all: Option<bool> = None;
     let mut activate_file: Option<String> = None;
 
-    let staged_files: Option<Vec<std::path::PathBuf>> = app.staged_drag_files().map(|s| s.to_vec());
+    let cached_drag_stage = app.drag_stage_snapshot();
 
     let Some(arc) = &mut app.archive else {
         return;
     };
 
     let archive_path = arc.info.path.clone();
+    let archive_password = arc.password.clone();
+    let archive_encoding = arc.encoding.as_core_param();
     let mut encoding = arc.encoding;
     let display_name = arc.display_name.clone();
     let scope_path = arc
@@ -269,7 +351,7 @@ fn render_file_pane(app: &mut ZiplynApp, ui: &mut Ui<'_>) {
                     want_grep_now = true;
                 }
 
-                if ui.select(&mut encoding, &EncodingChoice::OPTIONS).changed() {
+                if ui.select(&mut encoding, &enc_options).small().changed() {
                     want_reopen_encoding = Some(encoding);
                 }
             });
@@ -290,8 +372,12 @@ fn render_file_pane(app: &mut ZiplynApp, ui: &mut Ui<'_>) {
                 .bg(t.background.mix(t.warning, 0.14))
                 .children(|ui| {
                     ui.icon(IconName::Alert).size(15);
-                    ui.text(format!("Incomplete volume set: missing {missing_name}"))
-                        .text_sm();
+                    ui.text(if zh {
+                        format!("分卷压缩包不完整：缺少 {missing_name}")
+                    } else {
+                        format!("Incomplete volume set: missing {missing_name}")
+                    })
+                    .text_sm();
                     ui.spacer();
                     if ui
                         .button(lbl_extract_readable)
@@ -337,30 +423,13 @@ fn render_file_pane(app: &mut ZiplynApp, ui: &mut Ui<'_>) {
                     {
                         want_extract_sel = true;
                     }
-                    if let Some(files) = &staged_files {
-                        let drag_btn = ui
-                            .button(format!("{lbl_drag_out} ({})", files.len()))
-                            .icon(IconName::Upload)
-                            .outline()
-                            .small()
-                            .tooltip("Drag onto a folder or app to copy extracted files")
-                            .response();
-                        if ui.drag_out(&drag_btn, || DragOut::files(files.clone()))
-                            == Some(DragEnd::Dropped)
-                        {
-                            drag_dropped_notice = true;
-                        }
-                    } else if ui
-                        .button(lbl_stage_drag)
-                        .icon(IconName::Upload)
-                        .outline()
-                        .small()
-                        .disabled(busy)
-                        .tooltip("Extract selected items to temporary staging for drag-out")
-                        .clicked()
-                    {
-                        want_stage_drag = true;
-                    }
+                    ui.text(if zh {
+                        "直接拖出选中项即可导出"
+                    } else {
+                        "Drag selected rows to export"
+                    })
+                    .muted()
+                    .text_sm();
                     if can_modify
                         && selected_count == 1
                         && ui
@@ -454,8 +523,9 @@ fn render_file_pane(app: &mut ZiplynApp, ui: &mut Ui<'_>) {
             });
         ui.separator();
 
-        // 5. High-density virtualized entry list (`Ui::list`)
+        // 5. High-density virtualized entry list (`Ui::list`) with direct row drag-out
         let stripe = t.background.mix(t.foreground, 0.025);
+        let row_hover = t.background.mix(t.foreground, 0.06);
         let selected_bg = t.background.mix(t.accent, 0.14);
         let tree_ref = &arc.tree;
         let rows = tree_ref.visible_rows();
@@ -470,9 +540,9 @@ fn render_file_pane(app: &mut ZiplynApp, ui: &mut Ui<'_>) {
                 .justify_center()
                 .children(|ui| {
                     ui.text(if tree_ref.is_filtering() {
-                        "No entries match the current filter."
+                        lbl_empty_filter
                     } else {
-                        "This folder is empty."
+                        lbl_empty_folder
                     })
                     .muted()
                     .text_sm();
@@ -493,13 +563,15 @@ fn render_file_pane(app: &mut ZiplynApp, ui: &mut Ui<'_>) {
                 let rel_depth = node.depth.saturating_sub(base_depth);
                 let indent = (rel_depth as f32 * 16.0).min(200.0);
 
-                ui.row()
+                let (_, row_resp) = ui
+                    .row()
                     .fill()
                     .px(12)
                     .gap(6)
                     .bg(bg)
+                    .hover(|s| s.bg(if is_sel { selected_bg } else { row_hover }))
                     .items_center()
-                    .children(|ui| {
+                    .children_with_response(|ui| {
                         let mut checked = is_sel;
                         if ui
                             .checkbox(&mut checked, "")
@@ -525,7 +597,7 @@ fn render_file_pane(app: &mut ZiplynApp, ui: &mut Ui<'_>) {
                                 .ghost()
                                 .small()
                                 .icon_only()
-                                .tooltip("Expand / collapse")
+                                .tooltip(tip_expand)
                                 .clicked()
                             {
                                 toggle_expand_idx = Some(node_idx);
@@ -537,12 +609,7 @@ fn render_file_pane(app: &mut ZiplynApp, ui: &mut Ui<'_>) {
                         ui.icon(entry_icon(&node.name, node.is_dir, is_exp))
                             .size(15);
 
-                        let name_resp = ui.text(&node.name).text_sm().response();
-                        if node.is_dir && name_resp.clicked() {
-                            toggle_expand_idx = Some(node_idx);
-                        } else if !node.is_dir && name_resp.double_clicked() && !busy {
-                            activate_file = Some(node.path.clone());
-                        }
+                        ui.text(&node.name).text_sm().truncate();
 
                         if node.encrypted {
                             ui.icon(IconName::Lock).size(12);
@@ -568,6 +635,49 @@ fn render_file_pane(app: &mut ZiplynApp, ui: &mut Ui<'_>) {
                             .w(88)
                             .text_align(Align::End);
                     });
+
+                if !busy {
+                    let drag_end = ui.drag_out(&row_resp, || {
+                        let entries = if is_sel && selected_count > 1 {
+                            tree_ref.selected_paths()
+                        } else {
+                            vec![node.path.clone()]
+                        };
+                        if let Some((sig, files)) = &cached_drag_stage {
+                            if *sig == entries {
+                                return DragOut::files(files.clone());
+                            }
+                        }
+                        match crate::preview::StagedDragDir::extract_entries(
+                            &archive_path,
+                            &entries,
+                            archive_password.clone(),
+                            archive_encoding.clone(),
+                            None,
+                        ) {
+                            Ok(staged) => {
+                                let files = staged.files().to_vec();
+                                direct_drag_result = Some((entries, Ok(staged)));
+                                DragOut::files(files)
+                            }
+                            Err(err) => {
+                                direct_drag_result = Some((entries, Err(err)));
+                                DragOut::default()
+                            }
+                        }
+                    });
+                    if drag_end == Some(DragEnd::Dropped) {
+                        drag_dropped_notice = true;
+                    }
+                }
+
+                if row_resp.double_clicked() && !busy {
+                    if node.is_dir {
+                        toggle_expand_idx = Some(node_idx);
+                    } else {
+                        activate_file = Some(node.path.clone());
+                    }
+                }
             });
         }
     });
@@ -598,8 +708,12 @@ fn render_file_pane(app: &mut ZiplynApp, ui: &mut Ui<'_>) {
     if selection_changed {
         app.drag_stage = None;
     }
-    if drag_dropped_notice {
-        app.push_toast(ToastKind::Success, "Exported files via drag-out", None);
+    if let Some((entries, res)) = direct_drag_result {
+        app.finish_direct_drag_out(entries, res);
+    }
+    if drag_dropped_notice && !app.take_ignored_self_drop() {
+        let msg = app.t("toast_drag_exported").to_string();
+        app.push_toast(ToastKind::Success, msg, None);
     }
 
     // Apply deferred app-level actions
@@ -629,15 +743,13 @@ fn render_file_pane(app: &mut ZiplynApp, ui: &mut Ui<'_>) {
     } else if want_salvage {
         ui.show_file_dialog(
             FILE_DLG_SALVAGE,
-            FileDialog::open_folder().title("Extract readable files to…"),
+            FileDialog::open_folder().title(app.t("fdlg_extract_readable")),
         );
     } else if want_extract_sel {
         ui.show_file_dialog(
             FILE_DLG_EXTRACT_SEL,
-            FileDialog::open_folder().title("Extract selected entries to…"),
+            FileDialog::open_folder().title(app.t("fdlg_extract_sel")),
         );
-    } else if want_stage_drag {
-        app.start_stage_drag_out();
     } else if want_rename {
         if let Some(arc) = &app.archive {
             if let Some(first) = arc.tree.selected_paths().into_iter().next() {

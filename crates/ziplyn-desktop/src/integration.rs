@@ -1,23 +1,48 @@
 use crate::i18n::Lang;
+#[cfg(windows)]
+use std::collections::BTreeSet;
 use std::sync::mpsc::{self, Receiver};
+#[cfg(windows)]
+use ziplark_core::shell::windows::ApplyAssociationsReport;
 use ziplark_core::shell::{self, ShellStatus};
-#[derive(Clone, Copy)]
+
+#[derive(Clone)]
 pub(crate) enum Action {
     Query,
     Install,
     Remove,
     #[cfg(windows)]
-    Defaults,
+    ApplyAssociations(Vec<&'static str>),
+    #[cfg(windows)]
+    OpenSystemDefaults,
 }
 
 #[derive(Default)]
 pub(crate) struct Integration {
     pub status: Option<ShellStatus>,
-    pub pending: Option<Receiver<Self>>,
+    pub pending: Option<Receiver<WorkerResult>>,
     pub error: Option<String>,
     pub focused: bool,
     #[cfg(windows)]
     pub defaults: Vec<(&'static str, Option<bool>)>,
+    #[cfg(windows)]
+    pub selected_exts: BTreeSet<&'static str>,
+    #[cfg(windows)]
+    pub selection_initialized: bool,
+    #[cfg(windows)]
+    pub assoc_report: Option<ApplyAssociationsReport>,
+}
+
+#[derive(Default)]
+pub(crate) struct WorkerResult {
+    status: Option<ShellStatus>,
+    error: Option<String>,
+    #[cfg(windows)]
+    defaults: Vec<(&'static str, Option<bool>)>,
+    #[cfg(windows)]
+    registered: Vec<&'static str>,
+    #[cfg(windows)]
+    assoc_report: Option<ApplyAssociationsReport>,
 }
 
 impl Integration {
@@ -28,8 +53,12 @@ impl Integration {
         let (tx, rx) = mpsc::channel();
         self.pending = Some(rx);
         self.error = None;
+        #[cfg(windows)]
+        if matches!(action, Action::ApplyAssociations(_)) {
+            self.assoc_report = None;
+        }
         std::thread::spawn(move || {
-            let mut result = Self::default();
+            let mut result = WorkerResult::default();
             if crate::platform::is_sandboxed() {
                 result.status = Some(ShellStatus {
                     supported: false,
@@ -49,7 +78,17 @@ impl Integration {
                     }
                     Action::Remove => shell::uninstall(),
                     #[cfg(windows)]
-                    Action::Defaults => shell::windows::register().and_then(|_| open_defaults()),
+                    Action::ApplyAssociations(exts) => {
+                        match shell::windows::apply_associations(&exts) {
+                            Ok(rep) => {
+                                result.assoc_report = Some(rep);
+                                Ok(())
+                            }
+                            Err(e) => Err(e),
+                        }
+                    }
+                    #[cfg(windows)]
+                    Action::OpenSystemDefaults => open_defaults(),
                 };
                 result.error = op.err().map(|e| e.to_string());
                 match shell::status() {
@@ -57,9 +96,14 @@ impl Integration {
                     Err(e) => result.error = Some(e.to_string()),
                 }
                 #[cfg(windows)]
-                match shell::windows::defaults() {
-                    Ok(v) => result.defaults = v,
-                    Err(e) => result.error = Some(e.to_string()),
+                {
+                    match shell::windows::defaults() {
+                        Ok(v) => result.defaults = v,
+                        Err(e) => result.error = Some(e.to_string()),
+                    }
+                    if let Ok(reg) = shell::windows::registered_extensions() {
+                        result.registered = reg;
+                    }
                 }
             }
             let _ = tx.send(result);
@@ -68,12 +112,40 @@ impl Integration {
             }
         });
     }
+
     pub fn update(&mut self) {
         if let Some(rx) = &self.pending {
             match rx.try_recv() {
-                Ok(mut result) => {
-                    result.focused = self.focused;
-                    *self = result;
+                Ok(result) => {
+                    self.pending = None;
+                    self.status = result.status;
+                    self.error = result.error;
+                    #[cfg(windows)]
+                    {
+                        self.defaults = result.defaults;
+                        if let Some(rep) = result.assoc_report {
+                            self.assoc_report = Some(rep);
+                        }
+                        if !self.selection_initialized {
+                            self.selected_exts.clear();
+                            if !result.registered.is_empty() {
+                                self.selected_exts.extend(result.registered);
+                            } else {
+                                let active: Vec<&'static str> = self
+                                    .defaults
+                                    .iter()
+                                    .filter_map(|&(ext, st)| (st == Some(true)).then_some(ext))
+                                    .collect();
+                                if !active.is_empty() {
+                                    self.selected_exts.extend(active);
+                                } else {
+                                    self.selected_exts
+                                        .extend(shell::windows::COMMON_EXTENSIONS.iter().copied());
+                                }
+                            }
+                            self.selection_initialized = true;
+                        }
+                    }
                 }
                 Err(mpsc::TryRecvError::Disconnected) => {
                     self.pending = None;

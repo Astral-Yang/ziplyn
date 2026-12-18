@@ -32,7 +32,7 @@ pub fn app_icon_bitmap() -> Option<&'static Bitmap> {
         .as_ref()
 }
 
-/// Build standard CPUI window options for a Ziplyn window.
+/// Build standard CPUI window options for auxiliary Ziplyn windows (e.g. shell job progress).
 pub fn window_options(title: impl Into<String>) -> Options {
     let mut opts = Options::new(title.into())
         .size(960, 680)
@@ -42,6 +42,21 @@ pub fn window_options(title: impl Into<String>) -> Options {
     if let Some(icon) = app_icon_bitmap() {
         opts = opts.icon(icon.clone());
     }
+    opts
+}
+
+/// Build CPUI window options for main Ziplyn archive workspace windows with
+/// platform-appropriate integrated title bar settings:
+/// - Windows: `decorations(false)` (CPUI keeps native DWM frame, shadow, rounded corners,
+///   maximized work-area bounds, and Snap Layouts via `maximize_button()`).
+/// - macOS: `integrated_title_bar(true)` (retains native traffic light controls).
+/// - Linux: retains native WM decorations.
+pub fn main_window_options(title: impl Into<String>) -> Options {
+    let opts = window_options(title);
+    #[cfg(target_os = "windows")]
+    let opts = opts.decorations(false);
+    #[cfg(target_os = "macos")]
+    let opts = opts.integrated_title_bar(true);
     opts
 }
 
@@ -76,6 +91,9 @@ fn title_for_path(path: Option<&Path>) -> String {
 /// Multi-window root CPUI `App` wrapping independent `ZiplynApp` window states.
 pub struct ZiplynDesktop {
     windows: HashMap<Window, ZiplynApp>,
+    /// Newly requested windows that CPUI has not yet reported in `app.windows()`.
+    /// Must never be pruned before the OS finishes opening them.
+    pending_open_windows: HashSet<Window>,
     next_window_id: u64,
     pending_extra_archives: Vec<PathBuf>,
     single_instance: Option<SingleInstance>,
@@ -107,6 +125,7 @@ impl ZiplynDesktop {
 
         Self {
             windows,
+            pending_open_windows: HashSet::new(),
             next_window_id: 1,
             pending_extra_archives: extra,
             single_instance,
@@ -145,7 +164,7 @@ impl ZiplynDesktop {
         self.windows.insert(win, state);
         (
             win,
-            window_options(title).appearance(self.shared_appearance),
+            main_window_options(title).appearance(self.shared_appearance),
         )
     }
 
@@ -164,7 +183,11 @@ impl ZiplynDesktop {
                 state.set_lang(self.shared_lang);
                 state.sync_session_passwords(&self.shared_vault_snapshot);
                 self.windows.insert(Window::MAIN, state);
-                app.open_window(Window::MAIN, window_options("Ziplyn"));
+                self.pending_open_windows.insert(Window::MAIN);
+                app.open_window(
+                    Window::MAIN,
+                    main_window_options("Ziplyn").appearance(self.shared_appearance),
+                );
             }
             return;
         }
@@ -189,6 +212,7 @@ impl ZiplynDesktop {
                     w.set_waker(app.waker());
                     w.step_background();
                 }
+                self.pending_open_windows.insert(win);
                 app.open_window(win, opts);
                 if let Some(tok) = token_opt.take() {
                     app.focus_window_with_token(win, Some(tok));
@@ -243,11 +267,11 @@ impl ZiplynDesktop {
                 .as_ref()
                 .is_some_and(|w| !w.send(Preferences(self.shared_lang, self.shared_appearance)))
         {
-            self.windows.get_mut(&source_win).unwrap().push_toast(
-                ToastKind::Error,
-                "Cannot save preferences",
-                None,
-            );
+            let msg = self.shared_lang.s("toast_prefs_failed").to_string();
+            self.windows
+                .get_mut(&source_win)
+                .unwrap()
+                .push_toast(ToastKind::Error, msg, None);
         }
         if app_changed || lang_changed || vault_changed {
             for (&w, state) in &mut self.windows {
@@ -305,12 +329,19 @@ impl App for ZiplynDesktop {
             state.set_lang(self.shared_lang);
             state.sync_session_passwords(&self.shared_vault_snapshot);
             self.windows.insert(Window::MAIN, state);
-            app.open_window(Window::MAIN, window_options("Ziplyn"));
+            self.pending_open_windows.insert(Window::MAIN);
+            app.open_window(
+                Window::MAIN,
+                main_window_options("Ziplyn").appearance(self.shared_appearance),
+            );
         }
 
         // 4. Prune state for windows that were closed (drops RAII temp dirs!).
+        // Never prune windows that were just queued via `open_window` in this or the prior frame.
         let open_set: HashSet<Window> = app.windows().iter().copied().collect();
-        self.windows.retain(|w, _| open_set.contains(w));
+        self.pending_open_windows.retain(|w| !open_set.contains(w));
+        self.windows
+            .retain(|w, _| open_set.contains(w) || self.pending_open_windows.contains(w));
 
         // 5. Pump background tasks, collect new-window requests & desktop notices.
         let mut new_win_reqs: Vec<Option<PathBuf>> = Vec::new();
@@ -335,6 +366,7 @@ impl App for ZiplynDesktop {
                 state.set_waker(waker.clone());
                 state.step_background();
             }
+            self.pending_open_windows.insert(win);
             app.open_window(win, opts);
         }
 
@@ -393,6 +425,7 @@ impl App for ZiplynDesktop {
             .and_then(ZiplynApp::take_new_window_request);
         if let Some(initial) = req {
             let (new_win, opts) = self.alloc_window(initial);
+            self.pending_open_windows.insert(new_win);
             ui.open_window(new_win, opts);
         }
     }
@@ -439,7 +472,19 @@ mod tests {
         desktop.sync_shared_state(Window::MAIN);
 
         let (w2, _opts) = desktop.alloc_window(None);
+        desktop.pending_open_windows.insert(w2);
         assert_eq!(desktop.window_count(), 2);
         assert_eq!(desktop.window_app(w2).unwrap().lang(), Lang::ZhCn);
+
+        // Simulate a frame where OS still only reports Window::MAIN while w2 is opening:
+        // pending_open_windows must protect w2 from being pruned into a blank window.
+        let open_set: HashSet<Window> = [Window::MAIN].into_iter().collect();
+        desktop
+            .pending_open_windows
+            .retain(|w| !open_set.contains(w));
+        desktop
+            .windows
+            .retain(|w, _| open_set.contains(w) || desktop.pending_open_windows.contains(w));
+        assert!(desktop.window_app(w2).is_some());
     }
 }

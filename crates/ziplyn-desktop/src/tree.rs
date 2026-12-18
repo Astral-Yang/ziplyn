@@ -50,6 +50,7 @@ pub struct TreeNode {
 pub struct ArchiveTree {
     nodes: Vec<TreeNode>,
     dir_nodes: Vec<u32>,
+    sidebar_collapsed: HashSet<u32>,
     scope_dir: Option<u32>,
     expanded: HashSet<u32>,
     selected: HashSet<u32>,
@@ -160,9 +161,20 @@ impl ArchiveTree {
             }
         }
 
+        // Sidebar directory tree starts collapsed at every folder with subdirectories so only
+        // level-1 (top-level) folders are shown initially, expanding deeper levels on demand.
+        let mut sidebar_collapsed = HashSet::new();
+        for idx in 1..nodes.len() {
+            let node = &nodes[idx];
+            if node.is_dir && node.children.iter().any(|&c| nodes[c as usize].is_dir) {
+                sidebar_collapsed.insert(idx as u32);
+            }
+        }
+
         let mut tree = Self {
             nodes,
             dir_nodes: Vec::new(),
+            sidebar_collapsed,
             scope_dir: None,
             expanded,
             selected: HashSet::new(),
@@ -181,6 +193,26 @@ impl ArchiveTree {
 
     pub fn dir_nodes(&self) -> &[u32] {
         &self.dir_nodes
+    }
+
+    pub fn has_child_dirs(&self, idx: u32) -> bool {
+        self.nodes
+            .get(idx as usize)
+            .is_some_and(|n| n.children.iter().any(|&c| self.nodes[c as usize].is_dir))
+    }
+
+    pub fn is_sidebar_expanded(&self, idx: u32) -> bool {
+        !self.sidebar_collapsed.contains(&idx)
+    }
+
+    pub fn toggle_sidebar_expand(&mut self, idx: u32) {
+        if !self.has_child_dirs(idx) {
+            return;
+        }
+        if !self.sidebar_collapsed.remove(&idx) {
+            self.sidebar_collapsed.insert(idx);
+        }
+        self.rebuild_dir_index();
     }
 
     pub fn scope_dir(&self) -> Option<u32> {
@@ -210,9 +242,11 @@ impl ArchiveTree {
             let node = &self.nodes[idx as usize];
             if node.is_dir {
                 self.dir_nodes.push(idx);
-                for &child in node.children.iter().rev() {
-                    if self.nodes[child as usize].is_dir {
-                        stack.push(child);
+                if !self.sidebar_collapsed.contains(&idx) {
+                    for &child in node.children.iter().rev() {
+                        if self.nodes[child as usize].is_dir {
+                            stack.push(child);
+                        }
                     }
                 }
             }

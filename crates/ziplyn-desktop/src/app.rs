@@ -50,6 +50,14 @@ impl EncodingChoice {
         (EncodingChoice::Ibm866, "IBM866"),
     ];
 
+    pub fn options(lang: Lang) -> [(EncodingChoice, &'static str); 9] {
+        let mut opts = Self::OPTIONS;
+        if lang == Lang::ZhCn {
+            opts[0].1 = "自动编码";
+        }
+        opts
+    }
+
     pub fn as_core_param(self) -> Option<String> {
         match self {
             EncodingChoice::Auto => None,
@@ -141,6 +149,18 @@ impl CreateLevel {
         (CreateLevel::Store, "Store (none)"),
     ];
 
+    pub fn options(lang: Lang) -> [(CreateLevel, &'static str); 4] {
+        match lang {
+            Lang::En => Self::OPTIONS,
+            Lang::ZhCn => [
+                (CreateLevel::Default, "默认"),
+                (CreateLevel::Best, "极限压缩（体积最小）"),
+                (CreateLevel::Fast, "快速"),
+                (CreateLevel::Store, "仅存储（不压缩）"),
+            ],
+        }
+    }
+
     pub fn to_core(self) -> Level {
         match self {
             CreateLevel::Default => Level::Default,
@@ -172,6 +192,14 @@ impl SplitPreset {
         (SplitPreset::G2, "2 GB (.001…)"),
         (SplitPreset::G4, "4 GB (.001…)"),
     ];
+
+    pub fn options(lang: Lang) -> [(SplitPreset, &'static str); 7] {
+        let mut opts = Self::OPTIONS;
+        if lang == Lang::ZhCn {
+            opts[0].1 = "单个文件（不分卷）";
+        }
+        opts
+    }
 
     pub fn as_str(self) -> Option<String> {
         match self {
@@ -354,6 +382,10 @@ pub struct ZiplynApp {
     pub(crate) pending_notice: Option<DesktopNotice>,
     pub(crate) want_new_window: Option<Option<PathBuf>>,
     pub(crate) drag_stage: Option<StagedDragOut>,
+    pub(crate) ignored_self_drop: bool,
+    pub(crate) last_window_title: String,
+    #[cfg(target_os = "windows")]
+    pub(crate) win_close_hot: (bool, bool),
 
     // Session password vault (memory-only, zeroized on clear/drop)
     pub(crate) vault: SessionVault,
@@ -435,6 +467,10 @@ impl ZiplynApp {
             pending_notice: None,
             want_new_window: None,
             drag_stage: None,
+            ignored_self_drop: false,
+            last_window_title: String::new(),
+            #[cfg(target_os = "windows")]
+            win_close_hot: (false, false),
             vault: SessionVault::default(),
             vault_input: String::new(),
             vault_show_plain: false,
@@ -570,6 +606,48 @@ impl ZiplynApp {
     pub fn select_all_visible(&mut self) {
         if let Some(arc) = &mut self.archive {
             arc.tree.set_all_visible_selected(true);
+        }
+    }
+
+    pub(crate) fn drag_stage_snapshot(&self) -> Option<(Vec<String>, Vec<PathBuf>)> {
+        self.drag_stage
+            .as_ref()
+            .map(|s| (s.signature.clone(), s.dir.files().to_vec()))
+    }
+
+    pub(crate) fn finish_direct_drag_out(
+        &mut self,
+        entries: Vec<String>,
+        result: ziplark_core::Result<StagedDragDir>,
+    ) {
+        match result {
+            Ok(staged) => {
+                self.drag_stage = Some(StagedDragOut {
+                    dir: staged,
+                    signature: entries,
+                });
+            }
+            Err(err) => {
+                if matches!(err, ziplark_core::Error::PasswordRequired) {
+                    if let Some(arc) = &self.archive {
+                        self.last_retry_context = Some(PasswordRetry::StageDragOut {
+                            archive: arc.info.path.clone(),
+                            entries,
+                            encoding: arc.encoding.as_core_param(),
+                        });
+                        self.password_prompt_msg = if self.lang == Lang::ZhCn {
+                            "请输入解压密码以拖出文件。".to_string()
+                        } else {
+                            "Enter the password to extract dragged files.".to_string()
+                        };
+                        self.password_input.clear();
+                        self.need_open_password_dialog = true;
+                    }
+                } else {
+                    let title = self.t("toast_drag_failed").to_string();
+                    self.push_toast(ToastKind::Error, title, Some(err.to_string()));
+                }
+            }
         }
     }
 
@@ -925,11 +1003,13 @@ impl ZiplynApp {
             return;
         };
         if !self.can_modify_current() {
-            self.push_toast(
-                ToastKind::Error,
-                format!("{} archives are read-only", arc.info.format.label()),
-                None,
-            );
+            let fmt_label = arc.info.format.label();
+            let msg = if self.lang == Lang::ZhCn {
+                format!("{fmt_label} 格式压缩包为只读，不支持直接修改")
+            } else {
+                format!("{fmt_label} archives are read-only")
+            };
+            self.push_toast(ToastKind::Error, msg, None);
             return;
         }
         let archive = arc.info.path.clone();
@@ -1074,16 +1154,32 @@ impl ZiplynApp {
                     }
                     self.vault_tried_current.clear();
                     self.last_output_path = Some(report.dest.clone());
+                    let zh = self.lang == Lang::ZhCn;
                     let summary = if report.failed.is_empty() {
+                        if zh {
+                            format!(
+                                "已解压 {} 个文件（{}）",
+                                report.files_written,
+                                fmt_bytes(report.bytes_written)
+                            )
+                        } else {
+                            format!(
+                                "Extracted {} {} ({})",
+                                report.files_written,
+                                if report.files_written == 1 {
+                                    "file"
+                                } else {
+                                    "files"
+                                },
+                                fmt_bytes(report.bytes_written)
+                            )
+                        }
+                    } else if zh {
                         format!(
-                            "Extracted {} {} ({})",
+                            "已恢复 {} 个文件（{}），{} 个失败",
                             report.files_written,
-                            if report.files_written == 1 {
-                                "file"
-                            } else {
-                                "files"
-                            },
-                            fmt_bytes(report.bytes_written)
+                            fmt_bytes(report.bytes_written),
+                            report.failed.len()
                         )
                     } else {
                         format!(
@@ -1108,7 +1204,12 @@ impl ZiplynApp {
                         Some(report.dest.display().to_string()),
                     );
                     self.pending_notice = Some(DesktopNotice {
-                        title: "Extraction complete".to_string(),
+                        title: if zh {
+                            "解压完成"
+                        } else {
+                            "Extraction complete"
+                        }
+                        .to_string(),
                         body: format!("{summary} → {}", report.dest.display()),
                         reveal_path: Some(report.dest),
                     });
@@ -1121,25 +1222,38 @@ impl ZiplynApp {
                         self.vault.add(&pw);
                     }
                     self.vault_tried_current.clear();
+                    let zh = self.lang == Lang::ZhCn;
                     if report.ok {
                         self.push_toast(
                             ToastKind::Success,
-                            format!("Integrity OK — {} entries verified", report.entries_tested),
+                            if zh {
+                                format!("完整性校验通过 — 已校验 {} 个条目", report.entries_tested)
+                            } else {
+                                format!("Integrity OK — {} entries verified", report.entries_tested)
+                            },
                             None,
                         );
                     } else {
                         self.push_toast(
                             ToastKind::Error,
-                            format!(
-                                "{} bad {}, {} verified",
-                                report.bad_entries.len(),
-                                if report.bad_entries.len() == 1 {
-                                    "entry"
-                                } else {
-                                    "entries"
-                                },
-                                report.entries_tested
-                            ),
+                            if zh {
+                                format!(
+                                    "{} 个损坏条目，共校验 {} 个",
+                                    report.bad_entries.len(),
+                                    report.entries_tested
+                                )
+                            } else {
+                                format!(
+                                    "{} bad {}, {} verified",
+                                    report.bad_entries.len(),
+                                    if report.bad_entries.len() == 1 {
+                                        "entry"
+                                    } else {
+                                        "entries"
+                                    },
+                                    report.entries_tested
+                                )
+                            },
                             report.bad_entries.first().cloned(),
                         );
                     }
@@ -1157,27 +1271,45 @@ impl ZiplynApp {
                     let ratio = (100 * report.bytes_out)
                         .checked_div(report.bytes_in)
                         .unwrap_or(0);
+                    let zh = self.lang == Lang::ZhCn;
                     let vol_note = if report.volumes.len() > 1 {
-                        format!(" ({} volumes)", report.volumes.len())
+                        if zh {
+                            format!("（{} 个分卷）", report.volumes.len())
+                        } else {
+                            format!(" ({} volumes)", report.volumes.len())
+                        }
                     } else {
                         String::new()
                     };
-                    let msg = format!(
-                        "Created {} — {} entries, {} ({ratio}%){vol_note}",
-                        target
-                            .file_name()
-                            .and_then(|s| s.to_str())
-                            .unwrap_or("archive"),
-                        report.entries_added,
-                        fmt_bytes(report.bytes_out),
-                    );
+                    let name = target
+                        .file_name()
+                        .and_then(|s| s.to_str())
+                        .unwrap_or("archive");
+                    let msg = if zh {
+                        format!(
+                            "已创建 {name} — {} 个条目，{} ({ratio}%){vol_note}",
+                            report.entries_added,
+                            fmt_bytes(report.bytes_out),
+                        )
+                    } else {
+                        format!(
+                            "Created {name} — {} entries, {} ({ratio}%){vol_note}",
+                            report.entries_added,
+                            fmt_bytes(report.bytes_out),
+                        )
+                    };
                     self.push_toast(
                         ToastKind::Success,
                         msg.clone(),
                         Some(target.display().to_string()),
                     );
                     self.pending_notice = Some(DesktopNotice {
-                        title: "Archive created".to_string(),
+                        title: if zh {
+                            "压缩包已创建"
+                        } else {
+                            "Archive created"
+                        }
+                        .to_string(),
                         body: msg,
                         reveal_path: Some(target),
                     });
@@ -1200,23 +1332,37 @@ impl ZiplynApp {
                         self.active_task = None;
                     }
                     self.last_output_path = Some(report.output.clone());
-                    let msg = format!(
-                        "Converted → {} ({} entries, {})",
-                        report
-                            .output
-                            .file_name()
-                            .and_then(|s| s.to_str())
-                            .unwrap_or("archive"),
-                        report.entries_converted,
-                        fmt_bytes(report.bytes_out)
-                    );
+                    let zh = self.lang == Lang::ZhCn;
+                    let name = report
+                        .output
+                        .file_name()
+                        .and_then(|s| s.to_str())
+                        .unwrap_or("archive");
+                    let msg = if zh {
+                        format!(
+                            "已转换 → {name}（{} 个条目，{}）",
+                            report.entries_converted,
+                            fmt_bytes(report.bytes_out)
+                        )
+                    } else {
+                        format!(
+                            "Converted → {name} ({} entries, {})",
+                            report.entries_converted,
+                            fmt_bytes(report.bytes_out)
+                        )
+                    };
                     self.push_toast(
                         ToastKind::Success,
                         msg.clone(),
                         Some(report.output.display().to_string()),
                     );
                     self.pending_notice = Some(DesktopNotice {
-                        title: "Conversion complete".to_string(),
+                        title: if zh {
+                            "格式转换完成"
+                        } else {
+                            "Conversion complete"
+                        }
+                        .to_string(),
                         body: msg,
                         reveal_path: Some(report.output),
                     });
@@ -1266,12 +1412,17 @@ impl ZiplynApp {
                         dir: staged,
                         signature,
                     });
+                    let zh = self.lang == Lang::ZhCn;
                     self.push_toast(
                         ToastKind::Info,
-                        format!(
-                            "Ready to drag {count} {} out of Ziplyn",
-                            if count == 1 { "item" } else { "items" }
-                        ),
+                        if zh {
+                            format!("已准备 {count} 个项目可供拖出")
+                        } else {
+                            format!(
+                                "Ready to drag {count} {} out of Ziplyn",
+                                if count == 1 { "item" } else { "items" }
+                            )
+                        },
                         None,
                     );
                 }
@@ -1280,11 +1431,18 @@ impl ZiplynApp {
                         self.active_task = None;
                     }
                     self.pending_save_password = None;
-                    let msg = match kind {
-                        TaskKind::Extract | TaskKind::ExtractHere => "Extraction cancelled.",
-                        TaskKind::Create => "Archive creation cancelled.",
-                        TaskKind::Verify => "Verification cancelled.",
-                        _ => "Operation cancelled.",
+                    let zh = self.lang == Lang::ZhCn;
+                    let msg = match (kind, zh) {
+                        (TaskKind::Extract | TaskKind::ExtractHere, true) => "解压已取消。",
+                        (TaskKind::Create, true) => "创建压缩包已取消。",
+                        (TaskKind::Verify, true) => "校验已取消。",
+                        (_, true) => "操作已取消。",
+                        (TaskKind::Extract | TaskKind::ExtractHere, false) => {
+                            "Extraction cancelled."
+                        }
+                        (TaskKind::Create, false) => "Archive creation cancelled.",
+                        (TaskKind::Verify, false) => "Verification cancelled.",
+                        (_, false) => "Operation cancelled.",
                     };
                     self.push_toast(ToastKind::Info, msg, None);
                 }
@@ -1316,7 +1474,15 @@ impl ZiplynApp {
                         return;
                     }
 
-                    self.password_prompt_msg = error.message();
+                    self.password_prompt_msg = match (&error, self.lang) {
+                        (TaskError::PasswordRequired, Lang::ZhCn) => {
+                            "此压缩包已加密，请输入解压密码。".to_string()
+                        }
+                        (TaskError::BadPassword, Lang::ZhCn) => {
+                            "解压密码不正确，请重新输入。".to_string()
+                        }
+                        _ => error.message(),
+                    };
                     self.password_input.clear();
                     self.password_remember_session = false;
                     self.password_retry = Some(retry);
@@ -1660,8 +1826,37 @@ impl ZiplynApp {
         }
     }
 
-    fn handle_dropped_files(&mut self, paths: Vec<PathBuf>) {
+    pub(crate) fn take_ignored_self_drop(&mut self) -> bool {
+        std::mem::take(&mut self.ignored_self_drop)
+    }
+
+    fn is_self_drag_drop(&self, paths: &[PathBuf]) -> bool {
+        if paths.is_empty() {
+            return false;
+        }
+        let norm = |p: &std::path::Path| -> PathBuf {
+            std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf())
+        };
+        if let Some(staged) = &self.drag_stage {
+            let root = norm(staged.dir.temp_dir());
+            if paths.iter().all(|p| norm(p).starts_with(&root)) {
+                return true;
+            }
+        }
+        if let Some(arc) = &self.archive {
+            if paths.len() == 1 && norm(&paths[0]) == norm(&arc.info.path) {
+                return true;
+            }
+        }
+        false
+    }
+
+    pub fn handle_dropped_files(&mut self, paths: Vec<PathBuf>) {
         if paths.is_empty() || self.active_task.is_some() {
+            return;
+        }
+        if self.is_self_drag_drop(&paths) {
+            self.ignored_self_drop = true;
             return;
         }
         match self.mode {
@@ -1718,6 +1913,10 @@ impl App for ZiplynApp {
     }
 
     fn ui(&mut self, ui: &mut Ui<'_>) {
+        ui.set_locale(match self.lang {
+            Lang::En => cpui::Locale::en(),
+            Lang::ZhCn => cpui::Locale::zh_cn(),
+        });
         self.process_task_events();
 
         let dropped: Vec<PathBuf> = ui.dropped_files().to_vec();
@@ -1733,8 +1932,8 @@ impl App for ZiplynApp {
             ui.show_file_dialog(
                 ui::FILE_DLG_OPEN,
                 FileDialog::open_file()
-                    .title("Open archive")
-                    .filter("Archives", ui::ARCHIVE_FILTER_EXTS),
+                    .title(self.t("fdlg_open_archive"))
+                    .filter(self.t("filter_archives"), ui::ARCHIVE_FILTER_EXTS),
             );
         }
         if ui.key_pressed(Key::Escape) && !ui::any_modal_open(ui) {
