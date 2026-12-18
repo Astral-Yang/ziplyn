@@ -1,0 +1,556 @@
+//! Modern native CPUI workspace layout for Ziplyn.
+//!
+//! Deliberately designed as a clean, minimal, high-density native desktop tool
+//! (distinct from the upstream web-app layout):
+//! - Compact unified header with segmented workspace switcher (`Browse` / `Create`)
+//!   and an overflow `DropdownMenu` for secondary power-user tools.
+//! - Resizable split-pane archive explorer (folder sidebar + virtualized file list).
+//! - Slide-over `Sheet` panels for Quick Preview and Settings.
+//! - Crisp vector icons (`cpui-icons`), hairline separators, and zero web clutter.
+
+pub mod browse;
+pub mod create;
+pub mod overlays;
+
+use crate::app::{WorkspaceMode, ZiplynApp};
+use crate::format::{fmt_bytes, short_path};
+use cpui::{FileDialog, IconName, Ui};
+
+pub const ARCHIVE_FILTER_EXTS: &[&str] = &[
+    "zip", "7z", "rar", "tar", "gz", "tgz", "bz2", "tbz2", "xz", "txz", "zst", "tzst", "lz4",
+    "tlz4", "iso", "deb", "rpm", "pkg", "mpkg", "xar", "cab", "cpio", "ar", "jar", "apk", "whl",
+    "z01", "001", "r00",
+];
+
+pub const FILE_DLG_OPEN: &str = "ziplyn-open-archive";
+pub const FILE_DLG_EXTRACT_ALL: &str = "ziplyn-extract-all";
+pub const FILE_DLG_EXTRACT_SEL: &str = "ziplyn-extract-selected";
+pub const FILE_DLG_SALVAGE: &str = "ziplyn-extract-salvage";
+pub const FILE_DLG_EXTRACT_PREVIEW: &str = "ziplyn-extract-preview";
+pub const FILE_DLG_ADD: &str = "ziplyn-add-files";
+pub const FILE_DLG_DIFF: &str = "ziplyn-diff-second";
+pub const FILE_DLG_CONVERT: &str = "ziplyn-convert-save";
+pub const FILE_DLG_CREATE_FILES: &str = "ziplyn-create-files";
+pub const FILE_DLG_CREATE_FOLDER: &str = "ziplyn-create-folder";
+pub const FILE_DLG_CREATE_SAVE: &str = "ziplyn-create-save";
+
+pub const SHEET_PREVIEW: &str = "ziplyn-sheet-preview";
+pub const SHEET_SETTINGS: &str = "ziplyn-sheet-settings";
+pub const DLG_PASSWORD: &str = "ziplyn-dlg-password";
+pub const DLG_VAULT: &str = "ziplyn-dlg-vault";
+pub const DLG_GREP: &str = "ziplyn-dlg-grep";
+pub const DLG_DIFF: &str = "ziplyn-dlg-diff";
+pub const DLG_HASH: &str = "ziplyn-dlg-hash";
+pub const DLG_RENAME: &str = "ziplyn-dlg-rename";
+pub const DLG_OVERWRITE: &str = "ziplyn-dlg-overwrite";
+pub const DLG_SALVAGE: &str = "ziplyn-dlg-salvage";
+pub const DLG_REMOVE: &str = "ziplyn-dlg-remove";
+pub const DLG_ADD_DROPPED: &str = "ziplyn-dlg-add-dropped";
+
+pub fn any_modal_open(ui: &Ui<'_>) -> bool {
+    [
+        SHEET_PREVIEW,
+        SHEET_SETTINGS,
+        DLG_PASSWORD,
+        DLG_VAULT,
+        DLG_GREP,
+        DLG_DIFF,
+        DLG_HASH,
+        DLG_RENAME,
+        DLG_OVERWRITE,
+        DLG_SALVAGE,
+        DLG_REMOVE,
+        DLG_ADD_DROPPED,
+    ]
+    .into_iter()
+    .any(|k| ui.is_dialog_open(k))
+}
+
+/// Compact native top toolbar: segmented mode switcher, primary archive actions,
+/// overflow menu for power tools, and subtle Vault/Settings icons.
+pub fn render_header(app: &mut ZiplynApp, ui: &mut Ui<'_>) {
+    let t = ui.theme();
+    let busy = app.active_task.is_some();
+    let has_archive = app.archive.is_some();
+    let can_modify = app.can_modify_current();
+    let selected_count = app.archive.as_ref().map_or(0, |a| a.tree.selected_count());
+    let has_parent = !app.archive_stack.is_empty();
+    let vault_count = app.vault.len();
+
+    let lbl_browse = app.t("mode_browse");
+    let lbl_create = app.t("mode_create");
+    let lbl_parent = app.t("btn_parent");
+    let lbl_open = app.t("btn_open");
+    let lbl_new_window = app.t("btn_new_window");
+    let lbl_extract = app.t("btn_extract");
+    let lbl_extract_here = app.t("btn_extract_here");
+    let lbl_actions = app.t("btn_actions");
+    let lbl_verify = app.t("btn_verify");
+    let lbl_grep = app.t("btn_grep");
+    let lbl_diff = app.t("btn_diff");
+    let lbl_hash = app.t("btn_hash");
+    let lbl_convert = app.t("btn_convert");
+    let lbl_add_files = app.t("btn_add_files");
+    let lbl_rename = app.t("btn_rename");
+    let lbl_remove = app.t("btn_remove");
+    let lbl_close = app.t("btn_close");
+
+    let mut want_parent = false;
+    let mut want_open = false;
+    let mut want_new_window = false;
+    let mut want_extract_all = false;
+    let mut want_extract_here = false;
+    let mut want_verify = false;
+    let mut want_grep_open = false;
+    let mut want_diff = false;
+    let mut want_hash = false;
+    let mut want_convert = false;
+    let mut want_add_files = false;
+    let mut want_rename = false;
+    let mut want_remove = false;
+    let mut want_close = false;
+    let mut want_vault = false;
+    let mut want_settings = false;
+
+    ui.row()
+        .w_fill()
+        .px(12)
+        .py(8)
+        .gap(8)
+        .bg(t.surface)
+        .items_center()
+        .children(|ui| {
+            ui.row().gap(6).items_center().children(|ui| {
+                if let Some(logo) = crate::desktop::app_icon_bitmap() {
+                    ui.image(logo).alt("Ziplyn").size(20, 20);
+                } else {
+                    ui.icon(IconName::Archive).size(18);
+                }
+                ui.text("Ziplyn").font_semibold();
+            });
+
+            ui.segmented(&mut app.mode).small().children(|g| {
+                g.item(WorkspaceMode::Browse, lbl_browse);
+                g.item(WorkspaceMode::Create, lbl_create);
+            });
+
+            if app.mode == WorkspaceMode::Browse
+                && has_parent
+                && ui
+                    .button(lbl_parent)
+                    .icon(IconName::ChevronLeft)
+                    .ghost()
+                    .small()
+                    .disabled(busy)
+                    .clicked()
+            {
+                want_parent = true;
+            }
+
+            ui.spacer();
+
+            if app.mode == WorkspaceMode::Browse && has_archive {
+                if ui
+                    .button(lbl_extract)
+                    .icon(IconName::Download)
+                    .primary()
+                    .small()
+                    .disabled(busy)
+                    .clicked()
+                {
+                    want_extract_all = true;
+                }
+                if ui
+                    .button(lbl_extract_here)
+                    .outline()
+                    .small()
+                    .disabled(busy)
+                    .clicked()
+                {
+                    want_extract_here = true;
+                }
+
+                let more_trigger = ui
+                    .button(lbl_actions)
+                    .icon(IconName::More)
+                    .outline()
+                    .small()
+                    .disabled(busy)
+                    .response();
+
+                ui.dropdown_menu(&more_trigger).children(|ui| {
+                    if ui
+                        .menu_item(lbl_verify)
+                        .icon(IconName::ShieldCheck)
+                        .clicked()
+                    {
+                        want_verify = true;
+                    }
+                    if ui.menu_item(lbl_grep).icon(IconName::FileSearch).clicked() {
+                        want_grep_open = true;
+                    }
+                    if ui.menu_item(lbl_diff).icon(IconName::FileDiff).clicked() {
+                        want_diff = true;
+                    }
+                    if ui.menu_item(lbl_hash).icon(IconName::Checklist).clicked() {
+                        want_hash = true;
+                    }
+                    if ui
+                        .menu_item(lbl_convert)
+                        .icon(IconName::ArrowLeftRight)
+                        .clicked()
+                    {
+                        want_convert = true;
+                    }
+
+                    if can_modify {
+                        ui.menu_separator();
+                        if ui
+                            .menu_item(lbl_add_files)
+                            .icon(IconName::FilePlus)
+                            .clicked()
+                        {
+                            want_add_files = true;
+                        }
+                        if ui
+                            .menu_item(lbl_rename)
+                            .icon(IconName::Edit)
+                            .disabled(selected_count != 1)
+                            .clicked()
+                        {
+                            want_rename = true;
+                        }
+                        if ui
+                            .menu_item(lbl_remove)
+                            .icon(IconName::Trash)
+                            .danger()
+                            .disabled(selected_count == 0)
+                            .clicked()
+                        {
+                            want_remove = true;
+                        }
+                    }
+
+                    ui.menu_separator();
+                    if ui.menu_item(lbl_open).icon(IconName::FolderOpen).clicked() {
+                        want_open = true;
+                    }
+                    if ui.menu_item(lbl_new_window).icon(IconName::Plus).clicked() {
+                        want_new_window = true;
+                    }
+                    if ui.menu_item(lbl_close).icon(IconName::Close).clicked() {
+                        want_close = true;
+                    }
+                });
+            } else if app.mode == WorkspaceMode::Browse
+                && ui
+                    .button(lbl_open)
+                    .icon(IconName::FolderOpen)
+                    .outline()
+                    .small()
+                    .disabled(busy)
+                    .clicked()
+            {
+                want_open = true;
+            }
+
+            let lbl_vault = app.t("dlg_vault");
+            let lbl_settings = app.t("dlg_settings");
+
+            let vault_clicked = if vault_count > 0 {
+                ui.button(format!("{vault_count}"))
+                    .icon(IconName::Key)
+                    .ghost()
+                    .small()
+                    .tooltip(lbl_vault)
+                    .clicked()
+            } else {
+                ui.button(lbl_vault)
+                    .icon(IconName::Key)
+                    .ghost()
+                    .small()
+                    .icon_only()
+                    .tooltip(lbl_vault)
+                    .clicked()
+            };
+            if vault_clicked {
+                want_vault = true;
+            }
+
+            if ui
+                .button(lbl_settings)
+                .icon(IconName::Gear)
+                .ghost()
+                .small()
+                .icon_only()
+                .tooltip(lbl_settings)
+                .clicked()
+            {
+                want_settings = true;
+            }
+        });
+    ui.separator();
+
+    if want_parent {
+        app.go_to_parent_archive();
+    } else if want_new_window {
+        app.request_new_window(None);
+    } else if want_open {
+        ui.show_file_dialog(
+            FILE_DLG_OPEN,
+            FileDialog::open_file()
+                .title("Open archive")
+                .filter("Archives", ARCHIVE_FILTER_EXTS),
+        );
+    } else if want_extract_all {
+        ui.show_file_dialog(
+            FILE_DLG_EXTRACT_ALL,
+            FileDialog::open_folder().title("Extract archive to…"),
+        );
+    } else if want_extract_here {
+        app.start_extract_here(false);
+    } else if want_verify {
+        app.start_verify();
+    } else if want_grep_open {
+        app.need_open_grep_dialog = true;
+    } else if want_diff {
+        ui.show_file_dialog(
+            FILE_DLG_DIFF,
+            FileDialog::open_file()
+                .title("Choose archive to compare against")
+                .filter("Archives", ARCHIVE_FILTER_EXTS),
+        );
+    } else if want_hash {
+        let algo = app.hash_algo;
+        app.start_hash(algo);
+    } else if want_convert {
+        let default_name = app
+            .archive
+            .as_ref()
+            .map(|a| format!("{}.zip", ziplark_core::archive_stem(&a.display_name)))
+            .unwrap_or_else(|| "converted.zip".to_string());
+        ui.show_file_dialog(
+            FILE_DLG_CONVERT,
+            FileDialog::save_file()
+                .title("Convert archive to…")
+                .file_name(default_name),
+        );
+    } else if want_add_files {
+        ui.show_file_dialog(
+            FILE_DLG_ADD,
+            FileDialog::open_files().title("Add files to archive"),
+        );
+    } else if want_rename {
+        if let Some(arc) = &app.archive {
+            if let Some(first) = arc.tree.selected_paths().into_iter().next() {
+                app.rename_from = first.clone();
+                app.rename_to = first;
+                app.need_open_rename_dialog = true;
+            }
+        }
+    } else if want_remove {
+        if let Some(arc) = &app.archive {
+            let sel = arc.tree.selected_paths();
+            if !sel.is_empty() {
+                app.remove_confirm_entries = sel;
+                app.need_open_remove_dialog = true;
+            }
+        }
+    } else if want_close {
+        app.close_archive();
+    } else if want_vault {
+        app.need_open_vault_dialog = true;
+    } else if want_settings {
+        app.refresh_shell_status();
+        app.need_open_settings_sheet = true;
+    }
+}
+
+/// Minimalist welcome canvas when no archive is open.
+pub fn render_empty_workspace(app: &mut ZiplynApp, ui: &mut Ui<'_>) {
+    let t = ui.theme();
+    let busy = app.active_task.is_some();
+    let title = app.t("empty_title");
+    let subtitle = app.t("empty_subtitle");
+    let cta = app.t("empty_cta");
+    let create_cta = app.t("empty_create_cta");
+
+    let mut open_clicked = false;
+    let mut create_clicked = false;
+
+    ui.column()
+        .fill()
+        .p(28)
+        .items_center()
+        .justify_center()
+        .children(|ui| {
+            ui.column()
+                .w(440)
+                .p(32)
+                .gap(14)
+                .bg(t.surface)
+                .border(1, t.border)
+                .rounded_lg()
+                .items_center()
+                .children(|ui| {
+                    if let Some(logo) = crate::desktop::app_icon_bitmap() {
+                        ui.image(logo).alt("Ziplyn").size(64, 64);
+                    } else {
+                        ui.icon(IconName::Archive).size(36);
+                    }
+                    ui.title(title);
+                    ui.text(subtitle).muted().text_sm();
+
+                    ui.row().gap(8).items_center().children(|ui| {
+                        if ui
+                            .button(cta)
+                            .icon(IconName::FolderOpen)
+                            .primary()
+                            .disabled(busy)
+                            .clicked()
+                        {
+                            open_clicked = true;
+                        }
+                        if ui
+                            .button(create_cta)
+                            .icon(IconName::Plus)
+                            .outline()
+                            .disabled(busy)
+                            .clicked()
+                        {
+                            create_clicked = true;
+                        }
+                    });
+
+                    ui.text("ZIP · 7z · RAR · TAR.* · ZST · XZ · ISO · DEB · RPM · CAB · PKG")
+                        .muted()
+                        .text_sm();
+                });
+        });
+
+    if open_clicked {
+        ui.show_file_dialog(
+            FILE_DLG_OPEN,
+            FileDialog::open_file()
+                .title("Open archive")
+                .filter("Archives", ARCHIVE_FILTER_EXTS),
+        );
+    }
+    if create_clicked {
+        app.mode = WorkspaceMode::Create;
+    }
+}
+
+/// Ultra-clean bottom status bar with inline task progress and instant cancel.
+pub fn render_status_bar(app: &mut ZiplynApp, ui: &mut Ui<'_>) {
+    let t = ui.theme();
+    let lbl_cancel = app.t("btn_cancel");
+    let lbl_stopping = app.t("btn_stopping");
+    let lbl_reveal = app.t("btn_reveal");
+    let has_last_out = app.last_output_path.is_some();
+
+    let mut cancel_clicked = false;
+    let mut reveal_clicked = false;
+
+    ui.separator();
+    ui.row()
+        .w_fill()
+        .px(12)
+        .py(6)
+        .gap(10)
+        .items_center()
+        .bg(t.surface)
+        .children(|ui| {
+            if let Some(task) = &app.active_task {
+                ui.text(&task.label).text_sm().font_medium();
+                let fraction = task.progress.as_ref().and_then(|p| {
+                    if p.bytes_total > 0 {
+                        Some((p.bytes_done as f64 / p.bytes_total as f64).clamp(0.0, 1.0))
+                    } else if p.entries_total > 0 {
+                        Some((p.entries_done as f64 / p.entries_total as f64).clamp(0.0, 1.0))
+                    } else {
+                        None
+                    }
+                });
+                ui.progress(fraction).w(160);
+
+                if let Some(p) = &task.progress {
+                    let detail = if p.entries_total > 0 {
+                        format!(
+                            "{} · {}/{} · {}",
+                            short_path(&p.current_path, 40),
+                            p.entries_done,
+                            p.entries_total,
+                            fmt_bytes(p.bytes_done)
+                        )
+                    } else if p.bytes_done > 0 {
+                        format!(
+                            "{} · {}",
+                            short_path(&p.current_path, 40),
+                            fmt_bytes(p.bytes_done)
+                        )
+                    } else {
+                        short_path(&p.current_path, 44)
+                    };
+                    ui.text(detail).muted().text_sm().tabular_nums(true);
+                }
+
+                ui.spacer();
+                if ui
+                    .button(if task.cancelling {
+                        lbl_stopping
+                    } else {
+                        lbl_cancel
+                    })
+                    .outline()
+                    .small()
+                    .disabled(task.cancelling)
+                    .clicked()
+                {
+                    cancel_clicked = true;
+                }
+            } else {
+                let status = match app.mode {
+                    WorkspaceMode::Browse => match &app.archive {
+                        Some(arc) => format!(
+                            "{} · {} {} · {}",
+                            arc.info.format.label(),
+                            arc.tree.total_files(),
+                            app.t("status_files"),
+                            fmt_bytes(arc.info.total_size)
+                        ),
+                        None => app.t("status_ready").to_string(),
+                    },
+                    WorkspaceMode::Create => format!(
+                        "{} {} · {}",
+                        app.create.inputs.len(),
+                        app.t("status_staged"),
+                        app.create.format.to_core().label()
+                    ),
+                };
+                ui.text(status).muted().text_sm().tabular_nums(true);
+
+                ui.spacer();
+
+                if has_last_out
+                    && ui
+                        .button(lbl_reveal)
+                        .icon(IconName::ExternalLink)
+                        .ghost()
+                        .small()
+                        .clicked()
+                {
+                    reveal_clicked = true;
+                }
+            }
+        });
+
+    if cancel_clicked {
+        if let Some(task) = &mut app.active_task {
+            task.request_cancel();
+        }
+    }
+    if reveal_clicked {
+        app.reveal_last_output();
+    }
+}

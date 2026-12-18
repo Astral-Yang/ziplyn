@@ -1,0 +1,1781 @@
+//! Core application state, task coordination, password-vault retry loop, and
+//! nested-archive RAII session stack for Ziplyn Desktop.
+
+use crate::format::fmt_bytes;
+use crate::i18n::Lang;
+use crate::platform::{reveal_in_file_manager, SessionVault};
+use crate::preview::{NestedTempDir, PreviewData, StagedDragDir};
+use crate::task::{
+    ActiveTask, CreateRequest, ExtractRequest, TaskError, TaskEvent, TaskKind, TaskRunner,
+};
+use crate::tree::ArchiveTree;
+use crate::ui;
+use cpui::{App, AppControl, Appearance, FileDialog, FileDialogOutcome, Key, Shortcut, Ui};
+use std::collections::{HashSet, VecDeque};
+use std::path::PathBuf;
+use ziplark_core::shell::{self, ShellStatus};
+use ziplark_core::{
+    detect, ArchiveInfo, DiffReport, Format, GrepReport, HashAlgorithm, HashReport, Level,
+};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WorkspaceMode {
+    Browse,
+    Create,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EncodingChoice {
+    Auto,
+    Utf8,
+    Gbk,
+    Big5,
+    ShiftJis,
+    EucKr,
+    Windows1252,
+    Windows1251,
+    Ibm866,
+}
+
+impl EncodingChoice {
+    pub const OPTIONS: [(EncodingChoice, &'static str); 9] = [
+        (EncodingChoice::Auto, "Auto"),
+        (EncodingChoice::Utf8, "UTF-8"),
+        (EncodingChoice::Gbk, "GBK"),
+        (EncodingChoice::Big5, "Big5"),
+        (EncodingChoice::ShiftJis, "Shift-JIS"),
+        (EncodingChoice::EucKr, "EUC-KR"),
+        (EncodingChoice::Windows1252, "Win-1252"),
+        (EncodingChoice::Windows1251, "Win-1251"),
+        (EncodingChoice::Ibm866, "IBM866"),
+    ];
+
+    pub fn as_core_param(self) -> Option<String> {
+        match self {
+            EncodingChoice::Auto => None,
+            EncodingChoice::Utf8 => Some("utf-8".to_string()),
+            EncodingChoice::Gbk => Some("gbk".to_string()),
+            EncodingChoice::Big5 => Some("big5".to_string()),
+            EncodingChoice::ShiftJis => Some("shift_jis".to_string()),
+            EncodingChoice::EucKr => Some("euc-kr".to_string()),
+            EncodingChoice::Windows1252 => Some("windows-1252".to_string()),
+            EncodingChoice::Windows1251 => Some("windows-1251".to_string()),
+            EncodingChoice::Ibm866 => Some("ibm866".to_string()),
+        }
+    }
+
+    pub fn from_core_param(s: Option<&str>) -> Self {
+        match s.map(|v| v.to_ascii_lowercase()).as_deref() {
+            Some("utf-8") => EncodingChoice::Utf8,
+            Some("gbk") => EncodingChoice::Gbk,
+            Some("big5") => EncodingChoice::Big5,
+            Some("shift_jis") => EncodingChoice::ShiftJis,
+            Some("euc-kr") => EncodingChoice::EucKr,
+            Some("windows-1252") => EncodingChoice::Windows1252,
+            Some("windows-1251") => EncodingChoice::Windows1251,
+            Some("ibm866") => EncodingChoice::Ibm866,
+            _ => EncodingChoice::Auto,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CreateFormat {
+    Zip,
+    SevenZ,
+    TarGz,
+    TarZst,
+    TarLz4,
+    TarXz,
+    TarBz2,
+    Tar,
+}
+
+impl CreateFormat {
+    pub const OPTIONS: [(CreateFormat, &'static str); 8] = [
+        (CreateFormat::Zip, "ZIP (.zip)"),
+        (CreateFormat::SevenZ, "7-Zip (.7z)"),
+        (CreateFormat::TarGz, "Tar + Gzip (.tar.gz)"),
+        (CreateFormat::TarZst, "Tar + Zstd (.tar.zst)"),
+        (CreateFormat::TarLz4, "Tar + LZ4 (.tar.lz4)"),
+        (CreateFormat::TarXz, "Tar + XZ (.tar.xz)"),
+        (CreateFormat::TarBz2, "Tar + Bzip2 (.tar.bz2)"),
+        (CreateFormat::Tar, "Tar (.tar)"),
+    ];
+
+    pub fn to_core(self) -> Format {
+        match self {
+            CreateFormat::Zip => Format::Zip,
+            CreateFormat::SevenZ => Format::SevenZ,
+            CreateFormat::TarGz => Format::TarGz,
+            CreateFormat::TarZst => Format::TarZst,
+            CreateFormat::TarLz4 => Format::TarLz4,
+            CreateFormat::TarXz => Format::TarXz,
+            CreateFormat::TarBz2 => Format::TarBz2,
+            CreateFormat::Tar => Format::Tar,
+        }
+    }
+
+    pub fn supports_password(self) -> bool {
+        matches!(self, CreateFormat::Zip | CreateFormat::SevenZ)
+    }
+
+    pub fn default_extension(self) -> &'static str {
+        self.to_core().extension()
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CreateLevel {
+    Default,
+    Best,
+    Fast,
+    Store,
+}
+
+impl CreateLevel {
+    pub const OPTIONS: [(CreateLevel, &'static str); 4] = [
+        (CreateLevel::Default, "Default"),
+        (CreateLevel::Best, "Best (smallest)"),
+        (CreateLevel::Fast, "Fast"),
+        (CreateLevel::Store, "Store (none)"),
+    ];
+
+    pub fn to_core(self) -> Level {
+        match self {
+            CreateLevel::Default => Level::Default,
+            CreateLevel::Best => Level::Best,
+            CreateLevel::Fast => Level::Fast,
+            CreateLevel::Store => Level::Store,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SplitPreset {
+    None,
+    M10,
+    M100,
+    M500,
+    G1,
+    G2,
+    G4,
+}
+
+impl SplitPreset {
+    pub const OPTIONS: [(SplitPreset, &'static str); 7] = [
+        (SplitPreset::None, "Single file"),
+        (SplitPreset::M10, "10 MB (.001…)"),
+        (SplitPreset::M100, "100 MB (.001…)"),
+        (SplitPreset::M500, "500 MB (.001…)"),
+        (SplitPreset::G1, "1 GB (.001…)"),
+        (SplitPreset::G2, "2 GB (.001…)"),
+        (SplitPreset::G4, "4 GB (.001…)"),
+    ];
+
+    pub fn as_str(self) -> Option<String> {
+        match self {
+            SplitPreset::None => None,
+            SplitPreset::M10 => Some("10M".to_string()),
+            SplitPreset::M100 => Some("100M".to_string()),
+            SplitPreset::M500 => Some("500M".to_string()),
+            SplitPreset::G1 => Some("1G".to_string()),
+            SplitPreset::G2 => Some("2G".to_string()),
+            SplitPreset::G4 => Some("4G".to_string()),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+pub enum ToastKind {
+    Info,
+    Success,
+    Error,
+}
+
+#[derive(Debug, Clone)]
+pub struct PendingToast {
+    pub kind: ToastKind,
+    pub title: String,
+    pub description: Option<String>,
+}
+
+/// Outbound desktop notification emitted when a long-running background operation finishes.
+#[derive(Debug, Clone)]
+pub struct DesktopNotice {
+    pub title: String,
+    pub body: String,
+    pub reveal_path: Option<PathBuf>,
+}
+
+/// Extracted entries staged in an RAII temp directory, ready for native `Ui::drag_out`.
+#[derive(Debug)]
+pub struct StagedDragOut {
+    pub dir: StagedDragDir,
+    pub signature: Vec<String>,
+}
+
+/// Operation waiting for a password (either auto-tried from SessionVault or entered by user).
+#[derive(Debug, Clone)]
+pub enum PasswordRetry {
+    Open {
+        path: PathBuf,
+        encoding: Option<String>,
+    },
+    OpenNested {
+        parent_path: PathBuf,
+        entry: String,
+        encoding: Option<String>,
+    },
+    Extract(ExtractRequest),
+    ExtractHere {
+        path: PathBuf,
+        encoding: Option<String>,
+        keep_broken: bool,
+    },
+    Verify {
+        path: PathBuf,
+        encoding: Option<String>,
+    },
+    Preview {
+        path: PathBuf,
+        entry: String,
+        encoding: Option<String>,
+    },
+    Grep {
+        path: PathBuf,
+        pattern: String,
+        case_insensitive: bool,
+    },
+    Hash {
+        path: PathBuf,
+        algorithm: HashAlgorithm,
+    },
+    Convert {
+        source: PathBuf,
+        output: PathBuf,
+        format: Format,
+        level: Level,
+    },
+    Add {
+        archive: PathBuf,
+        format: Format,
+        inputs: Vec<PathBuf>,
+    },
+    Remove {
+        archive: PathBuf,
+        entries: Vec<String>,
+    },
+    Rename {
+        archive: PathBuf,
+        from: String,
+        to: String,
+    },
+    Diff {
+        left: PathBuf,
+        right: PathBuf,
+        left_password: Option<String>,
+        right_password: Option<String>,
+        ask_right: bool,
+    },
+    StageDragOut {
+        archive: PathBuf,
+        entries: Vec<String>,
+        encoding: Option<String>,
+    },
+}
+
+/// Loaded archive state in memory (holds optional RAII `NestedTempDir` so temporary
+/// nested extractions are automatically deleted when navigating back or closing).
+pub struct OpenArchive {
+    pub info: ArchiveInfo,
+    pub tree: ArchiveTree,
+    pub password: Option<String>,
+    pub encoding: EncodingChoice,
+    pub display_name: String,
+    pub nested_session: Option<NestedTempDir>,
+}
+
+/// Create-archive workspace form state.
+pub struct CreateState {
+    pub inputs: Vec<PathBuf>,
+    pub format: CreateFormat,
+    pub level: CreateLevel,
+    pub split: SplitPreset,
+    pub password: String,
+    pub password_repeat: String,
+}
+
+impl Default for CreateState {
+    fn default() -> Self {
+        Self {
+            inputs: Vec::new(),
+            format: CreateFormat::Zip,
+            level: CreateLevel::Default,
+            split: SplitPreset::None,
+            password: String::new(),
+            password_repeat: String::new(),
+        }
+    }
+}
+
+impl CreateState {
+    pub fn passwords_match(&self) -> bool {
+        !self.format.supports_password() || self.password == self.password_repeat
+    }
+
+    pub fn add_paths(&mut self, paths: impl IntoIterator<Item = PathBuf>) {
+        for p in paths {
+            if !self.inputs.contains(&p) {
+                self.inputs.push(p);
+            }
+        }
+    }
+}
+
+/// Root CPUI application for Ziplyn Desktop.
+pub struct ZiplynApp {
+    pub(crate) runner: TaskRunner,
+    pub(crate) active_task: Option<ActiveTask>,
+    pub(crate) mode: WorkspaceMode,
+    pub(crate) archive: Option<OpenArchive>,
+    pub(crate) archive_stack: Vec<OpenArchive>,
+    pub(crate) pending_open_path: Option<PathBuf>,
+    pub(crate) create: CreateState,
+
+    // Layout & Preferences
+    pub(crate) appearance: Appearance,
+    pub(crate) lang: Lang,
+    pub(crate) sidebar_open: bool,
+    pub(crate) sidebar_width: f32,
+    pub(crate) search_query: String,
+    pub(crate) toasts: VecDeque<PendingToast>,
+    pub(crate) last_output_path: Option<PathBuf>,
+    pub(crate) pending_notice: Option<DesktopNotice>,
+    pub(crate) want_new_window: Option<Option<PathBuf>>,
+    pub(crate) drag_stage: Option<StagedDragOut>,
+
+    // Session password vault (memory-only, zeroized on clear/drop)
+    pub(crate) vault: SessionVault,
+    pub(crate) vault_input: String,
+    pub(crate) vault_show_plain: bool,
+    pub(crate) vault_tried_current: HashSet<String>,
+    pub(crate) pending_save_password: Option<String>,
+
+    // Feature panel states (Sheets & Dialogs)
+    pub(crate) preview: Option<PreviewData>,
+    pub(crate) need_open_preview_sheet: bool,
+    pub(crate) need_open_settings_sheet: bool,
+    pub(crate) shell_status: Option<ShellStatus>,
+
+    pub(crate) grep_query: String,
+    pub(crate) grep_case_insensitive: bool,
+    pub(crate) grep_report: Option<GrepReport>,
+    pub(crate) need_open_grep_dialog: bool,
+
+    pub(crate) diff_report: Option<DiffReport>,
+    pub(crate) need_open_diff_dialog: bool,
+
+    pub(crate) hash_algo: HashAlgorithm,
+    pub(crate) hash_report: Option<HashReport>,
+    pub(crate) need_open_hash_dialog: bool,
+
+    pub(crate) rename_from: String,
+    pub(crate) rename_to: String,
+    pub(crate) need_open_rename_dialog: bool,
+    pub(crate) need_open_vault_dialog: bool,
+
+    // Retry / Confirmation modals
+    pub(crate) last_retry_context: Option<PasswordRetry>,
+    pub(crate) last_extract_req: Option<ExtractRequest>,
+    pub(crate) password_retry: Option<PasswordRetry>,
+    pub(crate) password_prompt_msg: String,
+    pub(crate) password_input: String,
+    pub(crate) password_remember_session: bool,
+    pub(crate) need_open_password_dialog: bool,
+
+    pub(crate) overwrite_prompt_msg: String,
+    pub(crate) overwrite_retry: Option<ExtractRequest>,
+    pub(crate) need_open_overwrite_dialog: bool,
+
+    pub(crate) salvage_prompt_msg: String,
+    pub(crate) salvage_retry: Option<ExtractRequest>,
+    pub(crate) need_open_salvage_dialog: bool,
+
+    pub(crate) remove_confirm_entries: Vec<String>,
+    pub(crate) need_open_remove_dialog: bool,
+
+    pub(crate) add_dropped_paths: Vec<PathBuf>,
+    pub(crate) need_open_add_dropped_dialog: bool,
+}
+
+impl Default for ZiplynApp {
+    fn default() -> Self {
+        Self::new(None)
+    }
+}
+
+impl ZiplynApp {
+    pub fn new(initial_archive: Option<PathBuf>) -> Self {
+        Self {
+            runner: TaskRunner::new(),
+            active_task: None,
+            mode: WorkspaceMode::Browse,
+            archive: None,
+            archive_stack: Vec::new(),
+            pending_open_path: initial_archive,
+            create: CreateState::default(),
+            appearance: Appearance::System,
+            lang: Lang::detect_system(),
+            sidebar_open: true,
+            sidebar_width: 216.0,
+            search_query: String::new(),
+            toasts: VecDeque::new(),
+            last_output_path: None,
+            pending_notice: None,
+            want_new_window: None,
+            drag_stage: None,
+            vault: SessionVault::default(),
+            vault_input: String::new(),
+            vault_show_plain: false,
+            vault_tried_current: HashSet::new(),
+            pending_save_password: None,
+            preview: None,
+            need_open_preview_sheet: false,
+            need_open_settings_sheet: false,
+            shell_status: None,
+            grep_query: String::new(),
+            grep_case_insensitive: true,
+            grep_report: None,
+            need_open_grep_dialog: false,
+            diff_report: None,
+            need_open_diff_dialog: false,
+            hash_algo: HashAlgorithm::Sha256,
+            hash_report: None,
+            need_open_hash_dialog: false,
+            rename_from: String::new(),
+            rename_to: String::new(),
+            need_open_rename_dialog: false,
+            need_open_vault_dialog: false,
+            last_retry_context: None,
+            last_extract_req: None,
+            password_retry: None,
+            password_prompt_msg: String::new(),
+            password_input: String::new(),
+            password_remember_session: false,
+            need_open_password_dialog: false,
+            overwrite_prompt_msg: String::new(),
+            overwrite_retry: None,
+            need_open_overwrite_dialog: false,
+            salvage_prompt_msg: String::new(),
+            salvage_retry: None,
+            need_open_salvage_dialog: false,
+            remove_confirm_entries: Vec::new(),
+            need_open_remove_dialog: false,
+            add_dropped_paths: Vec::new(),
+            need_open_add_dropped_dialog: false,
+        }
+    }
+
+    pub fn t(&self, key: &'static str) -> &'static str {
+        self.lang.s(key)
+    }
+
+    // ────────── Public inspection/action helpers (used by tests & CLI) ──────────
+
+    pub fn has_archive(&self) -> bool {
+        self.archive.is_some()
+    }
+
+    pub fn visible_row_count(&self) -> usize {
+        self.archive
+            .as_ref()
+            .map_or(0, |a| a.tree.visible_rows().len())
+    }
+
+    pub fn is_busy(&self) -> bool {
+        self.active_task.is_some()
+    }
+
+    pub fn mode(&self) -> WorkspaceMode {
+        self.mode
+    }
+
+    pub fn set_lang(&mut self, lang: Lang) {
+        self.lang = lang;
+    }
+
+    pub fn lang(&self) -> Lang {
+        self.lang
+    }
+
+    pub fn appearance(&self) -> Appearance {
+        self.appearance
+    }
+
+    pub fn set_appearance(&mut self, appearance: Appearance) {
+        self.appearance = appearance;
+    }
+
+    pub fn set_waker(&mut self, waker: cpui::Waker) {
+        self.runner.set_waker(waker);
+    }
+
+    pub fn step_background(&mut self) {
+        if let Some(path) = self.pending_open_path.take() {
+            self.open_archive_path(path);
+        }
+        self.process_task_events();
+    }
+
+    pub fn cancel_active_task(&mut self) {
+        if let Some(task) = &mut self.active_task {
+            task.request_cancel();
+        }
+    }
+
+    pub fn take_desktop_notification(&mut self) -> Option<DesktopNotice> {
+        self.pending_notice.take()
+    }
+
+    pub fn request_new_window(&mut self, initial: Option<PathBuf>) {
+        self.want_new_window = Some(initial);
+    }
+
+    pub fn take_new_window_request(&mut self) -> Option<Option<PathBuf>> {
+        self.want_new_window.take()
+    }
+
+    pub fn session_passwords(&self) -> Vec<String> {
+        self.vault.iter().map(str::to_string).collect()
+    }
+
+    pub fn sync_session_passwords(&mut self, passwords: &[String]) {
+        for pw in passwords.iter().rev() {
+            self.vault.add(pw);
+        }
+    }
+
+    pub fn staged_drag_files(&self) -> Option<&[PathBuf]> {
+        let arc = self.archive.as_ref()?;
+        let staged = self.drag_stage.as_ref()?;
+        let current = arc.tree.selected_paths();
+        if !current.is_empty() && current == staged.signature {
+            Some(staged.dir.files())
+        } else {
+            None
+        }
+    }
+
+    pub fn select_all_visible(&mut self) {
+        if let Some(arc) = &mut self.archive {
+            arc.tree.set_all_visible_selected(true);
+        }
+    }
+
+    pub fn start_stage_drag_out(&mut self) {
+        if self.active_task.is_some() {
+            return;
+        }
+        let Some(arc) = &self.archive else {
+            return;
+        };
+        let entries = arc.tree.selected_paths();
+        if entries.is_empty() {
+            return;
+        }
+        let path = arc.info.path.clone();
+        let password = arc.password.clone();
+        let encoding = arc.encoding.as_core_param();
+        self.drag_stage = None;
+        self.last_retry_context = Some(PasswordRetry::StageDragOut {
+            archive: path.clone(),
+            entries: entries.clone(),
+            encoding: encoding.clone(),
+        });
+        self.active_task = Some(
+            self.runner
+                .spawn_stage_drag_out(path, entries, password, encoding),
+        );
+    }
+
+    pub fn nested_depth(&self) -> usize {
+        self.archive_stack.len()
+    }
+
+    pub fn preview_data(&self) -> Option<&PreviewData> {
+        self.preview.as_ref()
+    }
+
+    pub fn grep_report(&self) -> Option<&GrepReport> {
+        self.grep_report.as_ref()
+    }
+
+    pub fn diff_report(&self) -> Option<&DiffReport> {
+        self.diff_report.as_ref()
+    }
+
+    pub fn hash_report(&self) -> Option<&HashReport> {
+        self.hash_report.as_ref()
+    }
+
+    pub fn add_session_password(&mut self, pw: &str) {
+        self.vault.add(pw);
+    }
+
+    pub fn clear_session_vault(&mut self) {
+        self.vault.clear();
+    }
+
+    pub fn vault_len(&self) -> usize {
+        self.vault.len()
+    }
+
+    pub fn current_archive_path(&self) -> Option<&std::path::Path> {
+        self.archive.as_ref().map(|a| a.info.path.as_path())
+    }
+
+    pub fn stage_create_paths(&mut self, paths: impl IntoIterator<Item = PathBuf>) {
+        self.mode = WorkspaceMode::Create;
+        self.create.add_paths(paths);
+    }
+
+    pub fn set_create_password(&mut self, pw: &str) {
+        self.create.password = pw.to_string();
+        self.create.password_repeat = pw.to_string();
+    }
+
+    pub fn open_archive_path(&mut self, path: PathBuf) {
+        self.archive_stack.clear();
+        self.vault_tried_current.clear();
+        self.mode = WorkspaceMode::Browse;
+        self.start_open(path, None, None);
+    }
+
+    pub fn load_archive_for_test(&mut self, info: ArchiveInfo, tree: ArchiveTree) {
+        let display_name = info
+            .path
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("archive")
+            .to_string();
+        self.search_query.clear();
+        self.archive_stack.clear();
+        self.mode = WorkspaceMode::Browse;
+        self.archive = Some(OpenArchive {
+            info,
+            tree,
+            password: None,
+            encoding: EncodingChoice::Auto,
+            display_name,
+            nested_session: None,
+        });
+    }
+
+    // ────────── Task launchers ──────────
+
+    pub(crate) fn push_toast(
+        &mut self,
+        kind: ToastKind,
+        title: impl Into<String>,
+        desc: Option<String>,
+    ) {
+        self.toasts.push_back(PendingToast {
+            kind,
+            title: title.into(),
+            description: desc,
+        });
+    }
+
+    pub(crate) fn start_open(
+        &mut self,
+        path: PathBuf,
+        password: Option<String>,
+        encoding: Option<String>,
+    ) {
+        if self.active_task.is_some() {
+            return;
+        }
+        self.last_retry_context = Some(PasswordRetry::Open {
+            path: path.clone(),
+            encoding: encoding.clone(),
+        });
+        self.active_task = Some(self.runner.spawn_open(path, password, encoding));
+    }
+
+    pub fn start_open_nested(&mut self, entry: String) {
+        if self.active_task.is_some() {
+            return;
+        }
+        let Some(arc) = &self.archive else {
+            return;
+        };
+        let parent_path = arc.info.path.clone();
+        let password = arc.password.clone();
+        let encoding = arc.encoding.as_core_param();
+        self.vault_tried_current.clear();
+        self.last_retry_context = Some(PasswordRetry::OpenNested {
+            parent_path: parent_path.clone(),
+            entry: entry.clone(),
+            encoding: encoding.clone(),
+        });
+        self.active_task =
+            Some(
+                self.runner
+                    .spawn_open_nested(parent_path, entry, password, encoding),
+            );
+    }
+
+    pub fn go_to_parent_archive(&mut self) {
+        if let Some(parent) = self.archive_stack.pop() {
+            // Dropping the old `self.archive` automatically drops its `NestedTempDir`!
+            self.archive = Some(parent);
+            self.search_query.clear();
+            self.preview = None;
+            self.drag_stage = None;
+        }
+    }
+
+    pub fn close_archive(&mut self) {
+        self.archive = None;
+        self.archive_stack.clear();
+        self.search_query.clear();
+        self.preview = None;
+        self.drag_stage = None;
+        self.grep_report = None;
+        self.diff_report = None;
+        self.hash_report = None;
+    }
+
+    pub(crate) fn start_extract(&mut self, req: ExtractRequest) {
+        if self.active_task.is_some() {
+            return;
+        }
+        self.last_extract_req = Some(req.clone());
+        self.last_retry_context = Some(PasswordRetry::Extract(req.clone()));
+        self.active_task = Some(self.runner.spawn_extract(req));
+    }
+
+    pub(crate) fn start_extract_here(&mut self, keep_broken: bool) {
+        if self.active_task.is_some() {
+            return;
+        }
+        let Some(arc) = &self.archive else {
+            return;
+        };
+        let path = arc.info.path.clone();
+        let password = arc.password.clone();
+        let encoding = arc.encoding.as_core_param();
+        self.last_retry_context = Some(PasswordRetry::ExtractHere {
+            path: path.clone(),
+            encoding: encoding.clone(),
+            keep_broken,
+        });
+        self.active_task =
+            Some(
+                self.runner
+                    .spawn_extract_here(path, password, encoding, keep_broken),
+            );
+    }
+
+    pub(crate) fn start_verify(&mut self) {
+        if self.active_task.is_some() {
+            return;
+        }
+        let Some(arc) = &self.archive else {
+            return;
+        };
+        let path = arc.info.path.clone();
+        let password = arc.password.clone();
+        let encoding = arc.encoding.as_core_param();
+        self.last_retry_context = Some(PasswordRetry::Verify {
+            path: path.clone(),
+            encoding: encoding.clone(),
+        });
+        self.active_task = Some(self.runner.spawn_verify(path, password, encoding));
+    }
+
+    pub fn start_preview(&mut self, entry: String) {
+        if self.active_task.is_some() {
+            return;
+        }
+        let Some(arc) = &self.archive else {
+            return;
+        };
+        let path = arc.info.path.clone();
+        let password = arc.password.clone();
+        let encoding = arc.encoding.as_core_param();
+        self.last_retry_context = Some(PasswordRetry::Preview {
+            path: path.clone(),
+            entry: entry.clone(),
+            encoding: encoding.clone(),
+        });
+        self.active_task = Some(self.runner.spawn_preview(path, entry, password, encoding));
+    }
+
+    pub fn start_grep(&mut self, pattern: String) {
+        if self.active_task.is_some() || pattern.trim().is_empty() {
+            return;
+        }
+        let Some(arc) = &self.archive else {
+            return;
+        };
+        let path = arc.info.path.clone();
+        let password = arc.password.clone();
+        let ci = self.grep_case_insensitive;
+        self.grep_query = pattern.clone();
+        self.last_retry_context = Some(PasswordRetry::Grep {
+            path: path.clone(),
+            pattern: pattern.clone(),
+            case_insensitive: ci,
+        });
+        self.active_task = Some(self.runner.spawn_grep(path, pattern, ci, password));
+    }
+
+    pub fn start_hash(&mut self, algorithm: HashAlgorithm) {
+        if self.active_task.is_some() {
+            return;
+        }
+        let Some(arc) = &self.archive else {
+            return;
+        };
+        let path = arc.info.path.clone();
+        let password = arc.password.clone();
+        self.hash_algo = algorithm;
+        self.last_retry_context = Some(PasswordRetry::Hash {
+            path: path.clone(),
+            algorithm,
+        });
+        self.active_task = Some(self.runner.spawn_hash(path, algorithm, password));
+    }
+
+    pub fn start_diff(&mut self, right: PathBuf) {
+        if self.active_task.is_some() {
+            return;
+        }
+        let Some(arc) = &self.archive else {
+            return;
+        };
+        let left = arc.info.path.clone();
+        let left_password = arc.password.clone();
+        self.last_retry_context = Some(PasswordRetry::Diff {
+            left: left.clone(),
+            right: right.clone(),
+            left_password: left_password.clone(),
+            right_password: None,
+            ask_right: true,
+        });
+        self.active_task = Some(self.runner.spawn_diff(left, right, left_password, None));
+    }
+
+    pub(crate) fn start_convert(&mut self, output: PathBuf) {
+        if self.active_task.is_some() {
+            return;
+        }
+        let Some(arc) = &self.archive else {
+            return;
+        };
+        let source = arc.info.path.clone();
+        let password = arc.password.clone();
+        let lower = output.to_string_lossy().to_ascii_lowercase();
+        let format = infer_writable_format(&lower);
+        self.last_retry_context = Some(PasswordRetry::Convert {
+            source: source.clone(),
+            output: output.clone(),
+            format,
+            level: Level::Default,
+        });
+        self.active_task =
+            Some(
+                self.runner
+                    .spawn_convert(source, output, format, Level::Default, password),
+            );
+    }
+
+    pub fn start_create(&mut self, output: PathBuf) {
+        if self.active_task.is_some() || self.create.inputs.is_empty() {
+            return;
+        }
+        if !self.create.passwords_match() {
+            self.push_toast(ToastKind::Error, self.t("pw_mismatch"), None);
+            return;
+        }
+        let password = if self.create.format.supports_password() && !self.create.password.is_empty()
+        {
+            Some(self.create.password.clone())
+        } else {
+            None
+        };
+        let req = CreateRequest {
+            output,
+            inputs: self.create.inputs.clone(),
+            format: self.create.format.to_core(),
+            level: self.create.level.to_core(),
+            password,
+            split_size: self.create.split.as_str(),
+        };
+        self.active_task = Some(self.runner.spawn_create(req));
+    }
+
+    pub(crate) fn start_add_files(&mut self, inputs: Vec<PathBuf>) {
+        if self.active_task.is_some() || inputs.is_empty() {
+            return;
+        }
+        let Some(arc) = &self.archive else {
+            return;
+        };
+        if !self.can_modify_current() {
+            self.push_toast(
+                ToastKind::Error,
+                format!("{} archives are read-only", arc.info.format.label()),
+                None,
+            );
+            return;
+        }
+        let archive = arc.info.path.clone();
+        let format = arc.info.format;
+        let password = arc.password.clone();
+        self.last_retry_context = Some(PasswordRetry::Add {
+            archive: archive.clone(),
+            format,
+            inputs: inputs.clone(),
+        });
+        self.active_task = Some(self.runner.spawn_add(archive, format, inputs, password));
+    }
+
+    pub fn start_remove_entries(&mut self, entries: Vec<String>) {
+        if self.active_task.is_some() || entries.is_empty() {
+            return;
+        }
+        let Some(arc) = &self.archive else {
+            return;
+        };
+        let archive = arc.info.path.clone();
+        let password = arc.password.clone();
+        self.last_retry_context = Some(PasswordRetry::Remove {
+            archive: archive.clone(),
+            entries: entries.clone(),
+        });
+        self.active_task = Some(self.runner.spawn_remove(archive, entries, password));
+    }
+
+    pub fn start_rename_entry(&mut self, from: String, to: String) {
+        if self.active_task.is_some() || from == to || to.trim().is_empty() {
+            return;
+        }
+        let Some(arc) = &self.archive else {
+            return;
+        };
+        let archive = arc.info.path.clone();
+        let password = arc.password.clone();
+        self.last_retry_context = Some(PasswordRetry::Rename {
+            archive: archive.clone(),
+            from: from.clone(),
+            to: to.clone(),
+        });
+        self.active_task = Some(self.runner.spawn_rename(archive, from, to, password));
+    }
+
+    pub(crate) fn can_modify_current(&self) -> bool {
+        self.archive_stack.is_empty()
+            && self
+                .archive
+                .as_ref()
+                .is_some_and(|a| a.info.format.can_modify() && a.info.volumes.len() <= 1)
+    }
+
+    pub(crate) fn refresh_shell_status(&mut self) {
+        self.shell_status = Some(if crate::platform::is_sandboxed() {
+            ShellStatus {
+                supported: false,
+                installed: false,
+                platform: "macOS (App Sandbox)",
+                details: Vec::new(),
+            }
+        } else {
+            shell::status().unwrap_or(ShellStatus {
+                supported: false,
+                installed: false,
+                platform: "Unavailable",
+                details: Vec::new(),
+            })
+        });
+    }
+
+    pub(crate) fn reveal_last_output(&mut self) {
+        if let Some(p) = &self.last_output_path {
+            if let Err(e) = reveal_in_file_manager(p) {
+                self.push_toast(ToastKind::Error, e, None);
+            }
+        }
+    }
+
+    // ────────── Event processing & password auto-retry ──────────
+
+    pub(crate) fn process_task_events(&mut self) {
+        for ev in self.runner.drain_events() {
+            match ev {
+                TaskEvent::Progress { id, progress } => {
+                    if let Some(task) = &mut self.active_task {
+                        if task.id == id {
+                            task.progress = Some(progress);
+                        }
+                    }
+                }
+                TaskEvent::Opened {
+                    id,
+                    info,
+                    tree,
+                    password,
+                    encoding,
+                    nested_session,
+                    nested_label,
+                } => {
+                    if self.active_task.as_ref().is_some_and(|t| t.id == id) {
+                        self.active_task = None;
+                    }
+                    if let Some(pw) = self.pending_save_password.take() {
+                        self.vault.add(&pw);
+                    }
+                    self.vault_tried_current.clear();
+
+                    if let Some(session) = nested_session {
+                        if let Some(parent) = self.archive.take() {
+                            self.archive_stack.push(parent);
+                        }
+                        let label = nested_label.unwrap_or_else(|| {
+                            info.path
+                                .file_name()
+                                .and_then(|s| s.to_str())
+                                .unwrap_or("nested")
+                                .to_string()
+                        });
+                        self.search_query.clear();
+                        self.archive = Some(OpenArchive {
+                            info: *info,
+                            tree: *tree,
+                            password,
+                            encoding: EncodingChoice::from_core_param(encoding.as_deref()),
+                            display_name: label,
+                            nested_session: Some(session),
+                        });
+                    } else {
+                        let display_name = info
+                            .path
+                            .file_name()
+                            .and_then(|s| s.to_str())
+                            .unwrap_or("archive")
+                            .to_string();
+                        self.search_query.clear();
+                        self.archive = Some(OpenArchive {
+                            info: *info,
+                            tree: *tree,
+                            password,
+                            encoding: EncodingChoice::from_core_param(encoding.as_deref()),
+                            display_name,
+                            nested_session: None,
+                        });
+                    }
+                }
+                TaskEvent::Extracted { id, report } => {
+                    if self.active_task.as_ref().is_some_and(|t| t.id == id) {
+                        self.active_task = None;
+                    }
+                    if let Some(pw) = self.pending_save_password.take() {
+                        self.vault.add(&pw);
+                    }
+                    self.vault_tried_current.clear();
+                    self.last_output_path = Some(report.dest.clone());
+                    let summary = if report.failed.is_empty() {
+                        format!(
+                            "Extracted {} {} ({})",
+                            report.files_written,
+                            if report.files_written == 1 {
+                                "file"
+                            } else {
+                                "files"
+                            },
+                            fmt_bytes(report.bytes_written)
+                        )
+                    } else {
+                        format!(
+                            "Recovered {} {} ({}); {} failed",
+                            report.files_written,
+                            if report.files_written == 1 {
+                                "file"
+                            } else {
+                                "files"
+                            },
+                            fmt_bytes(report.bytes_written),
+                            report.failed.len()
+                        )
+                    };
+                    self.push_toast(
+                        if report.failed.is_empty() {
+                            ToastKind::Success
+                        } else {
+                            ToastKind::Info
+                        },
+                        summary.clone(),
+                        Some(report.dest.display().to_string()),
+                    );
+                    self.pending_notice = Some(DesktopNotice {
+                        title: "Extraction complete".to_string(),
+                        body: format!("{summary} → {}", report.dest.display()),
+                        reveal_path: Some(report.dest),
+                    });
+                }
+                TaskEvent::Verified { id, report } => {
+                    if self.active_task.as_ref().is_some_and(|t| t.id == id) {
+                        self.active_task = None;
+                    }
+                    if let Some(pw) = self.pending_save_password.take() {
+                        self.vault.add(&pw);
+                    }
+                    self.vault_tried_current.clear();
+                    if report.ok {
+                        self.push_toast(
+                            ToastKind::Success,
+                            format!("Integrity OK — {} entries verified", report.entries_tested),
+                            None,
+                        );
+                    } else {
+                        self.push_toast(
+                            ToastKind::Error,
+                            format!(
+                                "{} bad {}, {} verified",
+                                report.bad_entries.len(),
+                                if report.bad_entries.len() == 1 {
+                                    "entry"
+                                } else {
+                                    "entries"
+                                },
+                                report.entries_tested
+                            ),
+                            report.bad_entries.first().cloned(),
+                        );
+                    }
+                }
+                TaskEvent::Created { id, report } => {
+                    if self.active_task.as_ref().is_some_and(|t| t.id == id) {
+                        self.active_task = None;
+                    }
+                    let target = report
+                        .volumes
+                        .first()
+                        .cloned()
+                        .unwrap_or_else(|| report.output.clone());
+                    self.last_output_path = Some(target.clone());
+                    let ratio = (100 * report.bytes_out)
+                        .checked_div(report.bytes_in)
+                        .unwrap_or(0);
+                    let vol_note = if report.volumes.len() > 1 {
+                        format!(" ({} volumes)", report.volumes.len())
+                    } else {
+                        String::new()
+                    };
+                    let msg = format!(
+                        "Created {} — {} entries, {} ({ratio}%){vol_note}",
+                        target
+                            .file_name()
+                            .and_then(|s| s.to_str())
+                            .unwrap_or("archive"),
+                        report.entries_added,
+                        fmt_bytes(report.bytes_out),
+                    );
+                    self.push_toast(
+                        ToastKind::Success,
+                        msg.clone(),
+                        Some(target.display().to_string()),
+                    );
+                    self.pending_notice = Some(DesktopNotice {
+                        title: "Archive created".to_string(),
+                        body: msg,
+                        reveal_path: Some(target),
+                    });
+                }
+                TaskEvent::Modified { id, summary } => {
+                    if self.active_task.as_ref().is_some_and(|t| t.id == id) {
+                        self.active_task = None;
+                    }
+                    self.push_toast(ToastKind::Success, summary, None);
+                    // Reload archive listing so tree reflects the mutation.
+                    if let Some(arc) = &self.archive {
+                        let path = arc.info.path.clone();
+                        let pw = arc.password.clone();
+                        let enc = arc.encoding.as_core_param();
+                        self.start_open(path, pw, enc);
+                    }
+                }
+                TaskEvent::Converted { id, report } => {
+                    if self.active_task.as_ref().is_some_and(|t| t.id == id) {
+                        self.active_task = None;
+                    }
+                    self.last_output_path = Some(report.output.clone());
+                    let msg = format!(
+                        "Converted → {} ({} entries, {})",
+                        report
+                            .output
+                            .file_name()
+                            .and_then(|s| s.to_str())
+                            .unwrap_or("archive"),
+                        report.entries_converted,
+                        fmt_bytes(report.bytes_out)
+                    );
+                    self.push_toast(
+                        ToastKind::Success,
+                        msg.clone(),
+                        Some(report.output.display().to_string()),
+                    );
+                    self.pending_notice = Some(DesktopNotice {
+                        title: "Conversion complete".to_string(),
+                        body: msg,
+                        reveal_path: Some(report.output),
+                    });
+                }
+                TaskEvent::Grepped { id, report } => {
+                    if self.active_task.as_ref().is_some_and(|t| t.id == id) {
+                        self.active_task = None;
+                    }
+                    self.grep_report = Some(report);
+                    self.need_open_grep_dialog = true;
+                }
+                TaskEvent::Diffed { id, report } => {
+                    if self.active_task.as_ref().is_some_and(|t| t.id == id) {
+                        self.active_task = None;
+                    }
+                    self.diff_report = Some(*report);
+                    self.need_open_diff_dialog = true;
+                }
+                TaskEvent::Hashed { id, report } => {
+                    if self.active_task.as_ref().is_some_and(|t| t.id == id) {
+                        self.active_task = None;
+                    }
+                    self.hash_report = Some(report);
+                    self.need_open_hash_dialog = true;
+                }
+                TaskEvent::Previewed { id, data } => {
+                    if self.active_task.as_ref().is_some_and(|t| t.id == id) {
+                        self.active_task = None;
+                    }
+                    self.preview = Some(*data);
+                    self.need_open_preview_sheet = true;
+                }
+                TaskEvent::DragStaged {
+                    id,
+                    staged,
+                    signature,
+                } => {
+                    if self.active_task.as_ref().is_some_and(|t| t.id == id) {
+                        self.active_task = None;
+                    }
+                    if let Some(pw) = self.pending_save_password.take() {
+                        self.vault.add(&pw);
+                    }
+                    self.vault_tried_current.clear();
+                    let count = staged.files().len();
+                    self.drag_stage = Some(StagedDragOut {
+                        dir: staged,
+                        signature,
+                    });
+                    self.push_toast(
+                        ToastKind::Info,
+                        format!(
+                            "Ready to drag {count} {} out of Ziplyn",
+                            if count == 1 { "item" } else { "items" }
+                        ),
+                        None,
+                    );
+                }
+                TaskEvent::Cancelled { id, kind } => {
+                    if self.active_task.as_ref().is_some_and(|t| t.id == id) {
+                        self.active_task = None;
+                    }
+                    self.pending_save_password = None;
+                    let msg = match kind {
+                        TaskKind::Extract | TaskKind::ExtractHere => "Extraction cancelled.",
+                        TaskKind::Create => "Archive creation cancelled.",
+                        TaskKind::Verify => "Verification cancelled.",
+                        _ => "Operation cancelled.",
+                    };
+                    self.push_toast(ToastKind::Info, msg, None);
+                }
+                TaskEvent::Failed { id, kind, error } => {
+                    if self.active_task.as_ref().is_some_and(|t| t.id == id) {
+                        self.active_task = None;
+                    }
+                    self.pending_save_password = None;
+                    self.handle_task_failure(kind, error);
+                }
+            }
+        }
+    }
+
+    fn handle_task_failure(&mut self, kind: TaskKind, error: TaskError) {
+        match error {
+            TaskError::PasswordRequired | TaskError::BadPassword => {
+                if let Some(retry) = self.last_retry_context.clone() {
+                    // Auto-try untried passwords from the in-memory session vault first.
+                    let next_vault_pw = self
+                        .vault
+                        .iter()
+                        .find(|p| !self.vault_tried_current.contains(*p))
+                        .map(str::to_string);
+                    if let Some(pw) = next_vault_pw {
+                        self.vault_tried_current.insert(pw.clone());
+                        self.dispatch_password_retry(retry, pw);
+                        return;
+                    }
+
+                    self.password_prompt_msg = error.message();
+                    self.password_input.clear();
+                    self.password_remember_session = false;
+                    self.password_retry = Some(retry);
+                    self.need_open_password_dialog = true;
+                    return;
+                }
+                self.push_toast(ToastKind::Error, error.message(), None);
+            }
+            TaskError::AlreadyExists(msg) if kind == TaskKind::Extract => {
+                if let Some(mut req) = self.last_extract_req.clone() {
+                    if !req.overwrite {
+                        req.overwrite = true;
+                        self.overwrite_prompt_msg =
+                            msg.trim_end_matches(" (use overwrite)").to_string();
+                        self.overwrite_retry = Some(req);
+                        self.need_open_overwrite_dialog = true;
+                        return;
+                    }
+                }
+                self.push_toast(ToastKind::Error, msg, None);
+            }
+            TaskError::Salvageable(msg) if kind == TaskKind::Extract => {
+                if let Some(mut req) = self.last_extract_req.clone() {
+                    if !req.keep_broken {
+                        req.keep_broken = true;
+                        self.salvage_prompt_msg = msg;
+                        self.salvage_retry = Some(req);
+                        self.need_open_salvage_dialog = true;
+                        return;
+                    }
+                }
+                self.push_toast(ToastKind::Error, msg, None);
+            }
+            other => {
+                self.push_toast(ToastKind::Error, other.message(), None);
+            }
+        }
+    }
+
+    pub(crate) fn dispatch_password_retry(&mut self, retry: PasswordRetry, pw: String) {
+        if let Some(arc) = &mut self.archive {
+            if !matches!(
+                retry,
+                PasswordRetry::Diff {
+                    ask_right: true,
+                    ..
+                }
+            ) {
+                arc.password = Some(pw.clone());
+            }
+        }
+        match retry {
+            PasswordRetry::Open { path, encoding } => {
+                self.start_open(path, Some(pw), encoding);
+            }
+            PasswordRetry::OpenNested {
+                parent_path,
+                entry,
+                encoding,
+            } => {
+                self.last_retry_context = Some(PasswordRetry::OpenNested {
+                    parent_path: parent_path.clone(),
+                    entry: entry.clone(),
+                    encoding: encoding.clone(),
+                });
+                self.active_task =
+                    Some(
+                        self.runner
+                            .spawn_open_nested(parent_path, entry, Some(pw), encoding),
+                    );
+            }
+            PasswordRetry::Extract(mut req) => {
+                req.password = Some(pw);
+                self.start_extract(req);
+            }
+            PasswordRetry::ExtractHere {
+                path,
+                encoding,
+                keep_broken,
+            } => {
+                self.last_retry_context = Some(PasswordRetry::ExtractHere {
+                    path: path.clone(),
+                    encoding: encoding.clone(),
+                    keep_broken,
+                });
+                self.active_task =
+                    Some(
+                        self.runner
+                            .spawn_extract_here(path, Some(pw), encoding, keep_broken),
+                    );
+            }
+            PasswordRetry::Verify { path, encoding } => {
+                self.last_retry_context = Some(PasswordRetry::Verify {
+                    path: path.clone(),
+                    encoding: encoding.clone(),
+                });
+                self.active_task = Some(self.runner.spawn_verify(path, Some(pw), encoding));
+            }
+            PasswordRetry::Preview {
+                path,
+                entry,
+                encoding,
+            } => {
+                self.last_retry_context = Some(PasswordRetry::Preview {
+                    path: path.clone(),
+                    entry: entry.clone(),
+                    encoding: encoding.clone(),
+                });
+                self.active_task = Some(self.runner.spawn_preview(path, entry, Some(pw), encoding));
+            }
+            PasswordRetry::Grep {
+                path,
+                pattern,
+                case_insensitive,
+            } => {
+                self.last_retry_context = Some(PasswordRetry::Grep {
+                    path: path.clone(),
+                    pattern: pattern.clone(),
+                    case_insensitive,
+                });
+                self.active_task =
+                    Some(
+                        self.runner
+                            .spawn_grep(path, pattern, case_insensitive, Some(pw)),
+                    );
+            }
+            PasswordRetry::Hash { path, algorithm } => {
+                self.last_retry_context = Some(PasswordRetry::Hash {
+                    path: path.clone(),
+                    algorithm,
+                });
+                self.active_task = Some(self.runner.spawn_hash(path, algorithm, Some(pw)));
+            }
+            PasswordRetry::Convert {
+                source,
+                output,
+                format,
+                level,
+            } => {
+                self.last_retry_context = Some(PasswordRetry::Convert {
+                    source: source.clone(),
+                    output: output.clone(),
+                    format,
+                    level,
+                });
+                self.active_task =
+                    Some(
+                        self.runner
+                            .spawn_convert(source, output, format, level, Some(pw)),
+                    );
+            }
+            PasswordRetry::Add {
+                archive,
+                format,
+                inputs,
+            } => {
+                self.last_retry_context = Some(PasswordRetry::Add {
+                    archive: archive.clone(),
+                    format,
+                    inputs: inputs.clone(),
+                });
+                self.active_task = Some(self.runner.spawn_add(archive, format, inputs, Some(pw)));
+            }
+            PasswordRetry::Remove { archive, entries } => {
+                self.last_retry_context = Some(PasswordRetry::Remove {
+                    archive: archive.clone(),
+                    entries: entries.clone(),
+                });
+                self.active_task = Some(self.runner.spawn_remove(archive, entries, Some(pw)));
+            }
+            PasswordRetry::Rename { archive, from, to } => {
+                self.last_retry_context = Some(PasswordRetry::Rename {
+                    archive: archive.clone(),
+                    from: from.clone(),
+                    to: to.clone(),
+                });
+                self.active_task = Some(self.runner.spawn_rename(archive, from, to, Some(pw)));
+            }
+            PasswordRetry::Diff {
+                left,
+                right,
+                left_password,
+                right_password,
+                ask_right,
+            } => {
+                let (lp, rp) = if ask_right {
+                    (left_password, Some(pw))
+                } else {
+                    (Some(pw), right_password)
+                };
+                self.last_retry_context = Some(PasswordRetry::Diff {
+                    left: left.clone(),
+                    right: right.clone(),
+                    left_password: lp.clone(),
+                    right_password: rp.clone(),
+                    ask_right: !ask_right,
+                });
+                self.active_task = Some(self.runner.spawn_diff(left, right, lp, rp));
+            }
+            PasswordRetry::StageDragOut {
+                archive,
+                entries,
+                encoding,
+            } => {
+                self.last_retry_context = Some(PasswordRetry::StageDragOut {
+                    archive: archive.clone(),
+                    entries: entries.clone(),
+                    encoding: encoding.clone(),
+                });
+                self.active_task =
+                    Some(
+                        self.runner
+                            .spawn_stage_drag_out(archive, entries, Some(pw), encoding),
+                    );
+            }
+        }
+    }
+
+    fn flush_toasts(&mut self, ui: &mut Ui<'_>) {
+        while let Some(toast) = self.toasts.pop_front() {
+            let mut builder = ui.toast(&toast.title);
+            if let Some(desc) = toast.description {
+                builder = builder.description(desc);
+            }
+            match toast.kind {
+                ToastKind::Success => {
+                    let _ = builder.success();
+                }
+                ToastKind::Error => {
+                    let _ = builder.danger();
+                }
+                ToastKind::Info => {
+                    let _ = builder;
+                }
+            }
+        }
+    }
+
+    fn handle_file_dialogs(&mut self, ui: &mut Ui<'_>) {
+        if let Some(outcome) = ui.file_dialog_outcome(ui::FILE_DLG_OPEN) {
+            match outcome {
+                FileDialogOutcome::Chosen(paths) => {
+                    if let Some(first) = paths.first().cloned() {
+                        self.open_archive_path(first);
+                    }
+                }
+                FileDialogOutcome::Unavailable => {
+                    self.push_toast(
+                        ToastKind::Error,
+                        "System file dialog unavailable",
+                        Some("Drag and drop an archive onto the window.".to_string()),
+                    );
+                }
+                FileDialogOutcome::Cancelled | _ => {}
+            }
+        }
+
+        for (key, only_selected, keep_broken) in [
+            (ui::FILE_DLG_EXTRACT_ALL, false, false),
+            (ui::FILE_DLG_EXTRACT_SEL, true, false),
+            (ui::FILE_DLG_SALVAGE, false, true),
+        ] {
+            if let Some(FileDialogOutcome::Chosen(paths)) = ui.file_dialog_outcome(key) {
+                if let (Some(dest), Some(arc)) = (paths.first().cloned(), &self.archive) {
+                    let include = if only_selected {
+                        arc.tree.selected_paths()
+                    } else {
+                        Vec::new()
+                    };
+                    self.start_extract(ExtractRequest {
+                        archive: arc.info.path.clone(),
+                        dest,
+                        password: arc.password.clone(),
+                        encoding: arc.encoding.as_core_param(),
+                        overwrite: false,
+                        include,
+                        exact: only_selected,
+                        keep_broken,
+                        smart: !only_selected,
+                    });
+                }
+            }
+        }
+
+        if let Some(FileDialogOutcome::Chosen(paths)) =
+            ui.file_dialog_outcome(ui::FILE_DLG_EXTRACT_PREVIEW)
+        {
+            if let (Some(dest), Some(arc), Some(prev)) =
+                (paths.first().cloned(), &self.archive, &self.preview)
+            {
+                self.start_extract(ExtractRequest {
+                    archive: arc.info.path.clone(),
+                    dest,
+                    password: arc.password.clone(),
+                    encoding: arc.encoding.as_core_param(),
+                    overwrite: false,
+                    include: vec![prev.path.clone()],
+                    exact: true,
+                    keep_broken: false,
+                    smart: false,
+                });
+            }
+        }
+
+        if let Some(FileDialogOutcome::Chosen(paths)) = ui.file_dialog_outcome(ui::FILE_DLG_ADD) {
+            let list = paths.to_vec();
+            self.start_add_files(list);
+        }
+
+        if let Some(FileDialogOutcome::Chosen(paths)) = ui.file_dialog_outcome(ui::FILE_DLG_DIFF) {
+            if let Some(other) = paths.first().cloned() {
+                self.start_diff(other);
+            }
+        }
+
+        if let Some(FileDialogOutcome::Chosen(paths)) = ui.file_dialog_outcome(ui::FILE_DLG_CONVERT)
+        {
+            if let Some(out) = paths.first().cloned() {
+                self.start_convert(out);
+            }
+        }
+
+        if let Some(FileDialogOutcome::Chosen(paths)) =
+            ui.file_dialog_outcome(ui::FILE_DLG_CREATE_FILES)
+        {
+            self.create.add_paths(paths.iter().cloned());
+        }
+
+        if let Some(FileDialogOutcome::Chosen(paths)) =
+            ui.file_dialog_outcome(ui::FILE_DLG_CREATE_FOLDER)
+        {
+            self.create.add_paths(paths.iter().cloned());
+        }
+
+        if let Some(FileDialogOutcome::Chosen(paths)) =
+            ui.file_dialog_outcome(ui::FILE_DLG_CREATE_SAVE)
+        {
+            if let Some(out) = paths.first().cloned() {
+                self.start_create(out);
+            }
+        }
+    }
+
+    fn handle_dropped_files(&mut self, paths: Vec<PathBuf>) {
+        if paths.is_empty() || self.active_task.is_some() {
+            return;
+        }
+        match self.mode {
+            WorkspaceMode::Create => {
+                self.create.add_paths(paths);
+            }
+            WorkspaceMode::Browse => {
+                // If a modifiable archive is open and the dropped items are not a single archive,
+                // ask whether to add them into the currently open archive.
+                if self.can_modify_current() {
+                    let single_is_archive = paths.len() == 1 && detect(&paths[0]).is_some();
+                    if !single_is_archive {
+                        self.add_dropped_paths = paths;
+                        self.need_open_add_dropped_dialog = true;
+                        return;
+                    }
+                }
+                self.open_archive_path(paths[0].clone());
+            }
+        }
+    }
+}
+
+fn infer_writable_format(lower_path: &str) -> Format {
+    if lower_path.ends_with(".tar.zst") || lower_path.ends_with(".tzst") {
+        Format::TarZst
+    } else if lower_path.ends_with(".tar.gz") || lower_path.ends_with(".tgz") {
+        Format::TarGz
+    } else if lower_path.ends_with(".tar.xz") || lower_path.ends_with(".txz") {
+        Format::TarXz
+    } else if lower_path.ends_with(".tar.bz2") || lower_path.ends_with(".tbz2") {
+        Format::TarBz2
+    } else if lower_path.ends_with(".tar.lz4") || lower_path.ends_with(".tlz4") {
+        Format::TarLz4
+    } else if lower_path.ends_with(".7z") {
+        Format::SevenZ
+    } else if lower_path.ends_with(".tar") {
+        Format::Tar
+    } else {
+        Format::Zip
+    }
+}
+
+impl App for ZiplynApp {
+    fn update(&mut self, app: &mut AppControl<'_>) {
+        self.runner.set_waker(app.waker());
+        if let Some(path) = self.pending_open_path.take() {
+            self.open_archive_path(path);
+        }
+        self.process_task_events();
+        if app.windows().is_empty() {
+            app.quit();
+        }
+    }
+
+    fn ui(&mut self, ui: &mut Ui<'_>) {
+        self.process_task_events();
+
+        let dropped: Vec<PathBuf> = ui.dropped_files().to_vec();
+        if !dropped.is_empty() {
+            self.handle_dropped_files(dropped);
+        }
+
+        // Keyboard shortcuts: Ctrl/Cmd+O opens archive, Ctrl/Cmd+N opens new window, Escape cancels active task.
+        if ui.shortcut_pressed(Shortcut::command('n')) {
+            self.request_new_window(None);
+        }
+        if self.active_task.is_none() && ui.shortcut_pressed(Shortcut::command('o')) {
+            ui.show_file_dialog(
+                ui::FILE_DLG_OPEN,
+                FileDialog::open_file()
+                    .title("Open archive")
+                    .filter("Archives", ui::ARCHIVE_FILTER_EXTS),
+            );
+        }
+        if ui.key_pressed(Key::Escape) && !ui::any_modal_open(ui) {
+            if let Some(task) = &mut self.active_task {
+                if !task.cancelling {
+                    task.request_cancel();
+                }
+            }
+        }
+
+        self.flush_toasts(ui);
+        self.handle_file_dialogs(ui);
+
+        ui.column().fill().children(|ui| {
+            ui::render_header(self, ui);
+            match self.mode {
+                WorkspaceMode::Browse => {
+                    if self.archive.is_some() {
+                        ui::browse::render_browse_workspace(self, ui);
+                    } else {
+                        ui::render_empty_workspace(self, ui);
+                    }
+                }
+                WorkspaceMode::Create => {
+                    ui::create::render_create_workspace(self, ui);
+                }
+            }
+            ui::render_status_bar(self, ui);
+        });
+
+        ui::overlays::render_overlays(self, ui);
+    }
+}

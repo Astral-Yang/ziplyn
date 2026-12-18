@@ -1,0 +1,434 @@
+//! Headless CPUI UI verification & P1 regression tests using `cpui-test::Harness`.
+
+use cpui_test::{Harness, Role};
+use std::fs;
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::thread;
+use std::time::{Duration, Instant};
+use ziplark_core::{ArchiveAttributes, ArchiveEntry, ArchiveInfo, Format, HashAlgorithm};
+use ziplyn_desktop::i18n::Lang;
+use ziplyn_desktop::preview::PreviewKind;
+use ziplyn_desktop::tree::ArchiveTree;
+use ziplyn_desktop::ZiplynApp;
+
+fn make_temp_dir(name: &str) -> PathBuf {
+    let dir = std::env::temp_dir().join(format!("ziplyn-ui-{name}-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+fn make_zip(path: &Path, files: &[(&str, &[u8])]) {
+    let mut writer = zip::ZipWriter::new(fs::File::create(path).unwrap());
+    let opts = zip::write::SimpleFileOptions::default();
+    for (name, bytes) in files {
+        writer.start_file(*name, opts).unwrap();
+        writer.write_all(bytes).unwrap();
+    }
+    writer.finish().unwrap();
+}
+
+fn new_english_harness() -> Harness<ZiplynApp> {
+    let mut app = ZiplynApp::default();
+    app.set_lang(Lang::En);
+    Harness::new(app)
+}
+
+fn pump_until(harness: &mut Harness<ZiplynApp>, mut cond: impl FnMut(&ZiplynApp) -> bool) {
+    for _ in 0..400 {
+        harness.frame();
+        if cond(&harness.app) {
+            harness.frame();
+            return;
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
+    panic!("timed out waiting for background task in headless harness");
+}
+
+#[test]
+fn empty_state_renders_and_opens_real_zip_in_background() {
+    let dir = make_temp_dir("open");
+    let archive = dir.join("demo.zip");
+    make_zip(
+        &archive,
+        &[
+            ("docs/说明.txt", "你好 Ziplyn".as_bytes()),
+            ("src/main.rs", b"fn main() {}"),
+        ],
+    );
+
+    let mut harness = new_english_harness();
+    assert!(harness.find(Role::Button, "Open Archive…").is_some());
+    assert!(harness.find(Role::Button, "Create New Archive").is_some());
+    assert!(!harness.app.has_archive());
+
+    // Trigger background open and pump frames until the worker completes.
+    harness.app.open_archive_path(archive);
+    pump_until(&mut harness, |a| a.has_archive() && !a.is_busy());
+
+    assert!(harness.app.has_archive());
+    assert_eq!(harness.app.visible_row_count(), 4); // docs, docs/说明.txt, src, src/main.rs
+    assert!(harness.find(Role::Button, "Extract…").is_some());
+    assert!(harness.find(Role::Button, "Extract here").is_some());
+    assert!(harness.find(Role::Button, "Actions").is_some());
+
+    // Switching language updates top toolbar labels cleanly.
+    harness.app.set_lang(Lang::ZhCn);
+    harness.frame();
+    assert!(harness.find(Role::Button, "解压…").is_some());
+    assert!(harness.find(Role::Button, "智能解压").is_some());
+
+    // Close returns cleanly to empty drop zone.
+    harness.app.set_lang(Lang::En);
+    harness.app.close_archive();
+    harness.frame();
+    assert!(!harness.app.has_archive());
+    assert!(harness.find(Role::Button, "Open Archive…").is_some());
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn virtualized_list_renders_100k_entries_within_frame_budget() {
+    let mut entries = Vec::with_capacity(100_000);
+    for i in 0..100_000usize {
+        entries.push(ArchiveEntry {
+            path: format!("item_{i:06}.txt"),
+            is_dir: false,
+            size: (i as u64) * 13 + 7,
+            compressed_size: Some(64),
+            encrypted: false,
+            modified: Some(1_700_000_000),
+            crc32: None,
+            split: false,
+        });
+    }
+    let tree = ArchiveTree::from_entries(&entries);
+    let info = ArchiveInfo {
+        format: Format::Zip,
+        path: PathBuf::from("synthetic-100k.zip"),
+        entries,
+        encrypted: false,
+        total_size: 65_000_000_000,
+        total_compressed: 6_400_000,
+        volumes: Vec::new(),
+        missing_volume: None,
+        comment: None,
+        attributes: ArchiveAttributes::default(),
+    };
+
+    let mut app = ZiplynApp::default();
+    app.set_lang(Lang::En);
+    app.load_archive_for_test(info, tree);
+    assert_eq!(app.visible_row_count(), 100_000);
+
+    let mut harness = Harness::new(app);
+    // Warm up first frame, then scroll & measure 20 consecutive frames over the 100k virtual list.
+    harness.frame();
+    let t0 = Instant::now();
+    for _ in 0..20 {
+        harness.scroll_at((450.0, 350.0), 0.0, -480.0);
+    }
+    let avg_ms = t0.elapsed().as_secs_f64() * 1000.0 / 20.0;
+    println!("100k virtual list scroll frame time (avg over 20 frames): {avg_ms:.2} ms");
+    assert!(
+        avg_ms < 200.0,
+        "100k virtual list frame time unexpectedly slow: {avg_ms:.2} ms"
+    );
+}
+
+#[test]
+fn create_mode_creates_zip_and_opens_it() {
+    let dir = make_temp_dir("create");
+    let src_file = dir.join("notes.txt");
+    fs::write(&src_file, "Ziplyn P1 Create Test").unwrap();
+    let out_zip = dir.join("built.zip");
+
+    let mut harness = new_english_harness();
+    harness.app.stage_create_paths([src_file]);
+    harness.frame();
+    assert!(harness.find(Role::Button, "Create Archive…").is_some());
+
+    harness.app.start_create(out_zip.clone());
+    pump_until(&mut harness, |a| !a.is_busy());
+    assert!(out_zip.exists(), "created zip archive should exist on disk");
+
+    harness.app.open_archive_path(out_zip);
+    pump_until(&mut harness, |a| a.has_archive() && !a.is_busy());
+    assert_eq!(harness.app.visible_row_count(), 1);
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn preview_grep_hash_and_diff_workflows() {
+    let dir = make_temp_dir("tools");
+    let left_zip = dir.join("v1.zip");
+    let right_zip = dir.join("v2.zip");
+    make_zip(
+        &left_zip,
+        &[
+            ("hello.txt", b"line 1\nZiplyn needle here\nline 3\n"),
+            ("raw.bin", &[0x00, 0x01, 0x02, 0xFF, 0xFE, 0xAA]),
+        ],
+    );
+    make_zip(
+        &right_zip,
+        &[
+            ("hello.txt", b"line 1\nZiplyn needle updated\nline 3\n"),
+            ("added.txt", b"brand new file"),
+        ],
+    );
+
+    let mut harness = new_english_harness();
+    harness.app.open_archive_path(left_zip);
+    pump_until(&mut harness, |a| a.has_archive() && !a.is_busy());
+
+    // 1) Text Quick Preview
+    harness.app.start_preview("hello.txt".to_string());
+    pump_until(&mut harness, |a| !a.is_busy() && a.preview_data().is_some());
+    match &harness.app.preview_data().unwrap().kind {
+        PreviewKind::Text(text) => assert!(text.contains("Ziplyn needle here")),
+        other => panic!("expected text preview, got {other:?}"),
+    }
+
+    // 2) Binary hex Quick Preview
+    harness.app.start_preview("raw.bin".to_string());
+    pump_until(&mut harness, |a| {
+        !a.is_busy() && a.preview_data().is_some_and(|p| p.path == "raw.bin")
+    });
+    match &harness.app.preview_data().unwrap().kind {
+        PreviewKind::Binary { hex_dump } => assert!(hex_dump.contains("00 01 02 ff")),
+        other => panic!("expected binary preview, got {other:?}"),
+    }
+
+    // 3) Grep inside archive
+    harness.app.start_grep("needle".to_string());
+    pump_until(&mut harness, |a| !a.is_busy() && a.grep_report().is_some());
+    let grep = harness.app.grep_report().unwrap();
+    assert_eq!(grep.matches.len(), 1);
+    assert_eq!(grep.matches[0].path, "hello.txt");
+
+    // 4) Hash manifest (SHA-256)
+    harness.app.start_hash(HashAlgorithm::Sha256);
+    pump_until(&mut harness, |a| !a.is_busy() && a.hash_report().is_some());
+    assert_eq!(harness.app.hash_report().unwrap().entries.len(), 2);
+
+    // 5) Diff against v2.zip
+    harness.app.start_diff(right_zip);
+    pump_until(&mut harness, |a| !a.is_busy() && a.diff_report().is_some());
+    let diff = harness.app.diff_report().unwrap();
+    assert_eq!(diff.added, 1);
+    assert_eq!(diff.removed, 1);
+    assert_eq!(diff.modified, 1);
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn rename_and_remove_modify_writable_zip() {
+    let dir = make_temp_dir("modify");
+    let archive = dir.join("edit.zip");
+    make_zip(
+        &archive,
+        &[("old.txt", b"keep me"), ("trash.txt", b"delete me")],
+    );
+
+    let mut harness = new_english_harness();
+    harness.app.open_archive_path(archive);
+    pump_until(&mut harness, |a| a.has_archive() && !a.is_busy());
+    assert_eq!(harness.app.visible_row_count(), 2);
+
+    // Rename old.txt -> renamed.txt (automatically reloads archive)
+    harness
+        .app
+        .start_rename_entry("old.txt".to_string(), "renamed.txt".to_string());
+    pump_until(&mut harness, |a| !a.is_busy() && a.has_archive());
+
+    // Verify renamed.txt is readable via preview
+    harness.app.start_preview("renamed.txt".to_string());
+    pump_until(&mut harness, |a| !a.is_busy() && a.preview_data().is_some());
+
+    // Remove trash.txt (automatically reloads archive -> 1 entry left)
+    harness
+        .app
+        .start_remove_entries(vec!["trash.txt".to_string()]);
+    pump_until(&mut harness, |a| {
+        !a.is_busy() && a.has_archive() && a.visible_row_count() == 1
+    });
+    assert_eq!(harness.app.visible_row_count(), 1);
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn nested_archive_navigation_cleans_up_temp_dir_on_parent_return() {
+    let dir = make_temp_dir("nested");
+    let inner_zip = dir.join("inner.zip");
+    make_zip(&inner_zip, &[("inside/secret.txt", b"nested payload")]);
+    let inner_bytes = fs::read(&inner_zip).unwrap();
+
+    let outer_zip = dir.join("outer.zip");
+    make_zip(&outer_zip, &[("bundle/inner.zip", &inner_bytes)]);
+
+    let mut harness = new_english_harness();
+    harness.app.open_archive_path(outer_zip);
+    pump_until(&mut harness, |a| a.has_archive() && !a.is_busy());
+    assert_eq!(harness.app.nested_depth(), 0);
+
+    // Open nested archive inside outer.zip
+    harness
+        .app
+        .start_open_nested("bundle/inner.zip".to_string());
+    pump_until(&mut harness, |a| !a.is_busy() && a.nested_depth() == 1);
+
+    let nested_temp_path = harness
+        .app
+        .current_archive_path()
+        .expect("nested archive should be open")
+        .to_path_buf();
+    let nested_temp_dir = nested_temp_path.parent().unwrap().to_path_buf();
+    assert!(nested_temp_path.exists());
+    assert!(harness.find(Role::Button, "Parent").is_some());
+
+    // Returning to parent drops the nested OpenArchive & its RAII NestedTempDir!
+    harness.app.go_to_parent_archive();
+    harness.frame();
+    assert_eq!(harness.app.nested_depth(), 0);
+    assert!(
+        !nested_temp_dir.exists(),
+        "RAII NestedTempDir should be removed immediately when returning to parent"
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn session_vault_auto_unlocks_encrypted_zip_in_memory_only() {
+    let dir = make_temp_dir("vault");
+    let src_file = dir.join("classified.txt");
+    fs::write(&src_file, "top secret content").unwrap();
+    let encrypted_zip = dir.join("secret.zip");
+
+    let mut harness = new_english_harness();
+    harness.app.stage_create_paths([src_file]);
+    harness.app.set_create_password("S3cr3t-Ziplyn!");
+    harness.app.start_create(encrypted_zip.clone());
+    pump_until(&mut harness, |a| !a.is_busy());
+    assert!(encrypted_zip.exists());
+
+    // Store password in memory-only SessionVault, then open & preview encrypted archive.
+    harness.app.add_session_password("wrong-password-first");
+    harness.app.add_session_password("S3cr3t-Ziplyn!");
+    assert_eq!(harness.app.vault_len(), 2);
+
+    harness.app.open_archive_path(encrypted_zip);
+    pump_until(&mut harness, |a| a.has_archive() && !a.is_busy());
+
+    // Previewing the encrypted entry triggers PasswordRequired -> auto-tries vault -> succeeds!
+    harness.app.start_preview("classified.txt".to_string());
+    pump_until(&mut harness, |a| !a.is_busy() && a.preview_data().is_some());
+    match &harness.app.preview_data().unwrap().kind {
+        PreviewKind::Text(text) => assert!(text.contains("top secret content")),
+        other => panic!("expected decrypted text preview, got {other:?}"),
+    }
+
+    harness.app.clear_session_vault();
+    assert_eq!(harness.app.vault_len(), 0);
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn drag_out_staging_extracts_selected_entries_and_cleans_up_on_close() {
+    let dir = make_temp_dir("dragout");
+    let archive = dir.join("pack.zip");
+    make_zip(&archive, &[("readme.txt", b"drag payload")]);
+
+    let mut harness = new_english_harness();
+    harness.app.open_archive_path(archive);
+    pump_until(&mut harness, |a| a.has_archive() && !a.is_busy());
+
+    harness.app.select_all_visible();
+    harness.frame();
+    assert!(harness.find(Role::Button, "Prepare drag").is_some());
+
+    harness.app.start_stage_drag_out();
+    pump_until(&mut harness, |a| {
+        !a.is_busy() && a.staged_drag_files().is_some()
+    });
+
+    let staged_files = harness.app.staged_drag_files().unwrap().to_vec();
+    assert_eq!(staged_files.len(), 1);
+    assert!(staged_files[0].is_file());
+    assert_eq!(
+        fs::read_to_string(&staged_files[0]).unwrap(),
+        "drag payload"
+    );
+    let stage_root = staged_files[0].parent().unwrap().to_path_buf();
+    assert!(harness.find(Role::Button, "Drag out (1)").is_some());
+
+    // Closing the archive drops StagedDragDir and deletes the temp dir immediately.
+    harness.app.close_archive();
+    harness.frame();
+    assert!(
+        !stage_root.exists(),
+        "RAII drag-out staging directory should be deleted on archive close"
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn desktop_notification_is_emitted_after_archive_creation() {
+    let dir = make_temp_dir("notify");
+    let src_file = dir.join("doc.txt");
+    fs::write(&src_file, "hello notify").unwrap();
+    let out_zip = dir.join("out.zip");
+
+    let mut harness = new_english_harness();
+    harness.app.stage_create_paths([src_file]);
+    harness.app.start_create(out_zip.clone());
+    pump_until(&mut harness, |a| !a.is_busy());
+
+    let notice = harness
+        .app
+        .take_desktop_notification()
+        .expect("creating an archive should emit an OS desktop notification payload");
+    assert_eq!(notice.title, "Archive created");
+    assert_eq!(notice.reveal_path.as_deref(), Some(out_zip.as_path()));
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn single_instance_forwards_archive_arguments_to_running_instance() {
+    use cpui_desktop::{Acquired, SingleInstance};
+
+    let unique_id = format!("app.ziplyn.test.single.{}", std::process::id());
+    let first = match SingleInstance::acquire_with(&unique_id, Vec::<String>::new()) {
+        Ok(Acquired::Held(inst)) => inst,
+        other => panic!("expected first instance to hold lock, got {other:?}"),
+    };
+
+    let second = SingleInstance::acquire_with(&unique_id, ["sample.zip"]);
+    match second {
+        Ok(Acquired::Forwarded) => {}
+        other => panic!("expected second launch to forward arguments, got {other:?}"),
+    }
+
+    // Give the background listener thread a brief moment to push into the mailbox.
+    let mut received = Vec::new();
+    for _ in 0..50 {
+        received.extend(first.activations());
+        if !received.is_empty() {
+            break;
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(received.len(), 1);
+    assert_eq!(received[0].args().len(), 1);
+    assert_eq!(received[0].args()[0].to_string_lossy(), "sample.zip");
+}

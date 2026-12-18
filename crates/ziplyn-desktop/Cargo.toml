@@ -1,0 +1,30 @@
+[package]
+name = "ziplyn-desktop"
+description = "Ziplyn — native CPU-rendered cross-platform desktop archiver built with CPUI and ziplark-core."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+rust-version.workspace = true
+
+[[bin]]
+name = "ziplyn"
+path = "src/main.rs"
+
+[dependencies]
+ziplark-core = { workspace = true }
+cpui = { version = "0.4", features = ["jpeg", "webp"] }
+cpui-desktop = "0.4"
+cpui-notify = "0.4"
+time = { version = "0.3", default-features = false, features = ["formatting"] }
+zeroize = "1"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_System_Com", "Win32_UI_Shell"] }
+
+[target.'cfg(windows)'.build-dependencies]
+embed-resource = "3"
+
+[dev-dependencies]
+cpui-test = "0.4"
+zip = { version = "2.2", default-features = false, features = ["deflate"] }
