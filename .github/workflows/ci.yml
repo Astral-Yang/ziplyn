@@ -14,7 +14,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest]
+        os: [ubuntu-latest, macos-26-intel]
     steps:
       - uses: actions/checkout@v5
       - uses: dtolnay/rust-toolchain@stable
@@ -33,7 +33,16 @@ jobs:
       - name: Test engine + CLI + MCP + Ziplyn Desktop
         run: cargo test -p ziplark-core -p ziplark-cli -p ziplark-mcp -p ziplyn-desktop
       - name: Build release binaries
+        if: runner.os == 'Linux'
         run: cargo build --release -p ziplyn-desktop -p ziplark-cli -p ziplark-mcp
+      - name: Cross-compile macOS arm64 after native Intel tests
+        if: runner.os == 'macOS'
+        run: |
+          rustup target add aarch64-apple-darwin
+          cargo build --release --target aarch64-apple-darwin -p ziplyn-desktop -p ziplark-cli -p ziplark-mcp
+          for bin in ziplyn ziplark ziplark-mcp; do
+            lipo "target/aarch64-apple-darwin/release/$bin" -verify_arch arm64
+          done
       - name: Verify Linux .deb packaging
         if: matrix.os == 'ubuntu-latest'
         run: |

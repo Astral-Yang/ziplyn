@@ -66,13 +66,13 @@ jobs:
   macos:
     needs: meta
     name: package macOS (${{ matrix.target }})
-    runs-on: ${{ matrix.runner }}
+    runs-on: macos-26-intel
     strategy:
       fail-fast: false
       matrix:
         include:
-          - { target: aarch64-apple-darwin, arch: arm64, runner: macos-latest }
-          - { target: x86_64-apple-darwin, arch: x64, runner: macos-26-intel }
+          - { target: aarch64-apple-darwin, arch: arm64, cpu: arm64 }
+          - { target: x86_64-apple-darwin, arch: x64, cpu: x86_64 }
     steps:
       - uses: actions/checkout@v5
       - uses: dtolnay/rust-toolchain@stable
@@ -83,6 +83,11 @@ jobs:
           key: ${{ matrix.target }}
       - name: Build release binaries
         run: cargo build --release --target ${{ matrix.target }} -p ziplyn-desktop -p ziplark-cli -p ziplark-mcp
+      - name: Verify macOS binary architectures before packaging
+        run: |
+          for bin in ziplyn ziplark ziplark-mcp; do
+            lipo "target/${{ matrix.target }}/release/$bin" -verify_arch "${{ matrix.cpu }}"
+          done
       - name: Package .app/.dmg and CLI+MCP
         run: |
           VER="${{ needs.meta.outputs.version }}"
