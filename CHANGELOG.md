@@ -1,9 +1,19 @@
 # Changelog
 
-All notable changes to Ziplark are documented here.
+All notable changes to Ziplyn (forked from **Ziplark v0.7.0**, powered by `ziplark-core`) are documented here.
 This project adheres to [Semantic Versioning](https://semver.org).
 
-## [0.7.0] — 2026-12
+## [1.0.0] — 2026-12
+
+Built atop upstream **Ziplark v0.7.0** (`ziplark-core`, MIT) — with deep gratitude to the Ziplark project — Ziplyn v1.0.0 replaces the Tauri / WebView2 / WebKitGTK shell with a pure-Rust CPU-rendered **CPUI v0.4.0** desktop app.
+
+### Highlights
+- **Pure-Rust Native Desktop (`ziplyn`)**: Zero WebView / JavaScript runtime; 15.9 MiB idle RSS, 8 Linux shared library dependencies, 100k+ entry virtualized split-pane explorer, and modern slide-over Quick Preview / Settings sheets.
+- **System Integration & Multi-Window**: `cpui-desktop` single-instance launch hand-over, independent multi-window archive sessions, `cpui-notify` desktop notifications, `DragOut` export staging, hardened `shell.rs` context-menu integration, and native packaging scripts (`.deb`, AppImage, `.app`/`.dmg`, NSIS, WiX v4 MSI).
+- **Engine Security Hardening (`ziplark-core`)**: Added `ExtractLimits` Zip Bomb budgets across all 10 format backends, Windows Reparse Point (`FILE_ATTRIBUTE_REPARSE_POINT`) and reserved device-name / NTFS ADS checks, streaming `tar.rs`/`ar.rs` extraction with special-node rejection, RAII nested temp cleanup, and zeroized memory-only `SessionVault`.
+- **Clean Removal of Deprecated WebView Stack**: Removed `src-tauri/` and `ui/` from the workspace.
+
+## [0.7.0] — 2026-12 (Upstream Ziplark)
 
 The manual filename encoding override, Password Manager with auto-try, and Windows Winget release.
 

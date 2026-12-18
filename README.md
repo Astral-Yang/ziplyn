@@ -1,245 +1,149 @@
 <div align="center">
 
-<a href="https://ziplark.com"><img src="assets/banner.png" alt="Ziplark — every archive, one small app" width="640" /></a>
+<img src="assets/icon.png" alt="Ziplyn icon" width="112" />
 
-[![CI](https://github.com/zhitongblog/ziplark/actions/workflows/ci.yml/badge.svg)](https://github.com/zhitongblog/ziplark/actions/workflows/ci.yml)
-[![Release](https://img.shields.io/github/v/release/zhitongblog/ziplark?color=6366f1)](https://github.com/zhitongblog/ziplark/releases/latest)
-[![Downloads](https://img.shields.io/github/downloads/zhitongblog/ziplark/total?color=6366f1)](https://github.com/zhitongblog/ziplark/releases)
-[![Stars](https://img.shields.io/github/stars/zhitongblog/ziplark?style=flat&color=6366f1)](https://github.com/zhitongblog/ziplark/stargazers)
+# Ziplyn
+
+**Your archives, simplified.**
+
 [![License](https://img.shields.io/badge/license-MIT-blue)](LICENSE)
-[![Website](https://img.shields.io/badge/ziplark.com-6366f1?logo=safari&logoColor=white)](https://ziplark.com)
+[![Rust](https://img.shields.io/badge/rust-1.89%2B-orange)](Cargo.toml)
+[![UI](https://img.shields.io/badge/UI-CPUI%200.4%20(Apache--2.0)-6366f1)](https://github.com/DEEIX-AI/cpui)
 
-**Free, fast, cross-platform archiver.** Extracts ZIP, RAR (incl. RAR5), 7z,
-tar, ISO and the common compressed-tar variants; creates ZIP (with AES-256), 7z
-and tar archives. One small Rust engine, three ways to drive it: a desktop app,
-a CLI, and an MCP server.
-
-[**Download**](https://ziplark.com/#download) · [Website](https://ziplark.com) · [by doaipm](https://doaipm.com) · [Report a bug](https://github.com/zhitongblog/ziplark/issues)
+A fast, lightweight, cross-platform native desktop archive manager built in pure Rust — powered by [**Ziplark**](https://github.com/zhitongblog/ziplark)'s proven multi-format engine (`ziplark-core`) and [**CPUI**](https://github.com/DEEIX-AI/cpui) pure CPU native rendering (zero WebView, zero JavaScript runtime).
 
 </div>
 
-## Install
+---
 
-```bash
-# macOS — Homebrew
-brew install --cask zhitongblog/tap/ziplark   # desktop app
-brew install zhitongblog/tap/ziplark          # CLI + MCP (ziplark, ziplark-mcp)
-```
+## Acknowledgments
 
-```powershell
-# Windows — Scoop (CLI + MCP)
-scoop bucket add ziplark https://github.com/zhitongblog/scoop-bucket
-scoop install ziplark
-```
+Ziplyn stands on the shoulders of [**Ziplark**](https://github.com/zhitongblog/ziplark) (MIT License, Copyright © 2026 [doaipm](https://doaipm.com)).  
+We deeply thank the Ziplark project for creating **`ziplark-core`**, `ziplark` (CLI), and `ziplark-mcp` — an exceptionally well-engineered Rust archive engine covering 22 formats, direct `libunrar` multi-volume integration, in-memory search/diff/hash, and strict path-traversal guards.
 
-Or grab a build for any platform from the [releases page](https://github.com/zhitongblog/ziplark/releases/latest)
-(macOS `.dmg`, Windows `.msi`/`.exe`, Linux `.deb`/`.AppImage`, and CLI archives).
+Ziplyn replaces Ziplark's Tauri + WebView desktop shell with a clean, native **CPUI** interface and deepens core extraction security while keeping the shared engine, CLI, and MCP server intact.
 
-| | Read / Extract / Preview | Create / Append | Encryption |
+---
+
+## Highlights
+
+- **Tiny footprint, zero WebView**: No bundled Chromium, WebKitGTK, WebView2, or JS runtime. On Linux Release builds, the `ziplyn` desktop binary is **~9.2 MiB**, links only **8** system libraries (`ldd`), idles at **~16 MiB RSS**, and drops background CPU usage to **0.00%**.
+- **Built for huge archives**: Split-pane directory navigation + high-density virtualized file list scrolls through **100,000+ entries** smoothly at sub-millisecond frame times.
+- **Native multi-window desktop workflow**:
+  - Browse & Create modes via compact segmented switcher, resizable folder sidebar, and slide-over preview/settings sheets.
+  - Native **Quick Preview** (UTF-8 text, direct PNG/JPEG/WebP image bitmap rendering without Base64, binary hex dump).
+  - Nested archive drill-down with automatic RAII temporary directory cleanup.
+  - Full-text `grep` across entries, cross-format `diff` with unified patches, and SHA-256 / SHA-1 / CRC32 checksum manifests without full extraction.
+  - In-memory **Session Password Vault** (`zeroize`-scrubbed, never written to disk in plaintext).
+  - Single-instance launch hand-over, multi-window sync, desktop notifications, OS right-click context menu integration, and background-staged `DragOut` export.
+- **Hardened `ziplark-core` security**: Unified Zip Slip path-traversal guard, symlink / hardlink / Windows Reparse Point rejection, Windows reserved device-name & NTFS ADS filtering, special tar device node blocking, and Zip Bomb limits (`ExtractLimits`) enforced across all 10 backends.
+
+---
+
+## Supported Formats (22 Read / 13 Create)
+
+| Format | Read / Extract / Preview | Create / Modify | Encryption |
 |---|:---:|:---:|---|
-| ZIP (incl. `.zip.001`, `.z01`+`.zip`, `.jar`, `.apk`, `.ipa`, `.whl`, `.nupkg`, `.crx`, `.epub`, `.docx`, `.cbz`) | ✅ | ✅ | AES-256 (read ZipCrypto) |
+| ZIP (incl. `.zip.001`, `.z01`+`.zip`, `.jar`, `.apk`, `.whl`, `.nupkg`, `.crx`, `.epub`, `.docx`, `.cbz`) | ✅ | ✅ | AES-256 (reads ZipCrypto) |
 | 7z (incl. `.7z.001` multi-volume, `.cb7`) | ✅ | ✅ | AES-256 |
-| RAR / RAR5 (incl. multi-volume, SFX, `.cbr`) | ✅ | — | reads encrypted, incl. encrypted headers |
-| tar (`.tar`, `.cbt`) | ✅ | ✅ | — |
-| tar.gz / .bz2 / .xz / .zst / .lz4 | ✅ | ✅ | — |
-| gz / bz2 / xz / zst / lz4 (single stream) | ✅ | ✅ (create) | — |
+| RAR / RAR5 (incl. multi-volume sets, SFX, `.cbr`) | ✅ | — | Reads encrypted (incl. `-hp` headers) |
+| TAR (`.tar`, `.cbt`) | ✅ | ✅ | — |
+| Compressed TAR (`.tar.gz`, `.tar.bz2`, `.tar.xz`, `.tar.zst`, `.tar.lz4`) | ✅ | ✅ | — |
+| Single-stream (`.gz`, `.bz2`, `.xz`, `.zst`, `.lz4`) | ✅ | ✅ (create) | — |
 | ISO 9660 / Joliet (`.iso`) | ✅ | — | — |
 | Debian & Unix `ar` (`.deb`, `.udeb`, `.ipk`, `.ar`, `.a`) | ✅ | — | — |
-| RPM & CPIO (`.rpm`, `.cpio`, `.cpio.gz/.xz/.zst/.bz2/.lz4`) | ✅ | — | — |
+| RPM & CPIO (`.rpm`, `.cpio`, `.cpio.gz/.bz2/.xz/.zst/.lz4`) | ✅ | — | — |
 | macOS Installer & XAR (`.pkg`, `.mpkg`, `.xar`, `.xip`) | ✅ | — | — |
 | Microsoft Cabinet (`.cab`, Store + MSZIP) | ✅ | — | — |
 
-> RAR, ISO, DEB/AR, RPM/CPIO, PKG/XAR and CAB are read/extract/preview formats — all
-> parsed in memory-safe Rust (except RAR, which uses the official UnRAR C++
-> library). ZIP, 7z and tar variants support full creation (including `--split <SIZE>`
-> multi-volume `.001`, `.002`, … output) and in-place modification (`add`, `mv`, `rm`).
+> **Note**: RAR support uses the official **UnRAR** C++ library (`unrar_sys`) exclusively for reading and extraction (`Format::Rar.can_create() == false`). Ziplyn never implements RAR creation.
 
-## RAR, properly
+---
 
-RAR is the format people *arrive* with — a download split into volumes, packed
-solid, sometimes one volume short — so it gets first-class treatment rather than
-a checkbox:
+## Repository Layout
 
-- **A volume set is one archive.** `movie.part03.rar`, or the older
-  `movie.r01`, opens the whole set: any file of the set resolves to the first
-  volume, the parts are listed, and an entry that spans volumes comes out whole.
-  Both naming schemes are handled, including the legacy one whose first volume
-  is `movie.rar` rather than `movie.r01`.
-- **A missing volume is named.** Ziplark says *which* file it needs next
-  instead of failing with a generic error, and refuses to start writing rather
-  than stopping half-way.
-- **Damage is survivable.** `--keep-broken` (in the app: "Extract what's
-  readable") gets every intact file out of a damaged or incomplete archive and
-  reports exactly which entries failed and which were written incomplete.
-  Verifying reports *every* bad entry, so you know which file to re-download.
-- **Verifying writes nothing.** Integrity is checked by decompressing each entry
-  and discarding the bytes — not, as a surprising number of tools do, by
-  extracting the whole archive to a temporary directory.
-- **Metadata survives.** Permissions (an executable stays executable),
-  100-nanosecond RAR5 timestamps, symlinks as symlinks, per-entry compressed
-  sizes, solid/recovery-record/lock flags, and the archive comment.
-- **Encrypted headers work.** An archive whose *file names* are encrypted
-  (`rar -hp`) lists and extracts with a password like any other.
-- **Self-extracting archives open.** A `.exe` with a RAR payload behind the stub
-  is read as the archive it is.
-- **Pick single files out of it.** `--exact` (and ticking rows in the app)
-  extracts exactly the entries you name, rather than everything whose path
-  happens to contain the text.
-
-Ziplark drives libunrar's C API directly — see
-[`formats/rar/raw.rs`](crates/ziplark-core/src/formats/rar/raw.rs) for why the
-wrapper crates were not enough (multi-volume reads out of bounds there, a failed
-entry throws away the archive handle, and the struct layouts do not match the
-library's packed headers, which silently mis-reads every field past `file_attr`).
-
-## Why Ziplark
-- **Small.** Size-optimized release profile (`opt-level=z`, LTO, stripped,
-  `panic=abort`). The desktop app uses the OS webview (no bundled Chromium).
-- **Faithful.** Permissions, modification times and symlinks survive the round
-  trip, so an extracted binary still runs and an extracted tree still looks like
-  the one you archived.
-- **Safe.** Every extraction path is funneled through a single guard, and it
-  checks both ways out: the entry name (`../`, absolute paths) *and* what is
-  actually on disk, so a symlink — planted by an earlier entry of the same
-  archive or sitting in the destination already — can't be used to redirect a
-  write. No entry can escape the destination directory.
-- **One engine.** The GUI, CLI and MCP server are thin shells over
-  [`ziplark-core`](crates/ziplark-core); whatever the CLI does, the app does
-  identically.
-
-## Repository layout
-```
-crates/ziplark-core   the archive engine (all formats, the security guard)
-crates/ziplark-cli    the `ziplark` command-line tool
-crates/ziplark-mcp    the MCP server (drive Ziplark from any LLM)
-src-tauri           the Tauri 2 desktop app (Rust commands)
-ui                  the desktop frontend (vanilla HTML/CSS/JS)
+```text
+crates/ziplark-core     Shared archive engine & extraction security guard (upstream Ziplark core + P1/P2 hardening)
+crates/ziplyn-desktop   Native CPUI desktop application (`ziplyn` binary)
+crates/ziplark-cli      Command-line archiver (`ziplark`)
+crates/ziplark-mcp      Model Context Protocol server (`ziplark-mcp`)
+assets/                 Ziplyn app icons (PNG 32–512 px)
+packaging/              Native installers & desktop metadata (.deb, AppImage, .app/.dmg, NSIS, WiX MSI, .ico/.icns)
+docs/                   Architecture, security audit, UI guidelines, benchmarks, and roadmap
 ```
 
-## 1. Desktop app
+---
+
+## Building & Running
+
+### Prerequisites
+
+- **Rust**: `1.89` or newer (tested on Rust `1.100.1`).
+- **Linux**: `libfontconfig1-dev`, `libdbus-1-dev`, `libxkbcommon-dev`, `libx11-dev`, `libwayland-dev`, `build-essential`, `g++`. (No GTK3 or WebKitGTK required.)
+- **Windows / macOS**: Standard MSVC or Xcode toolchain. On Windows, `.cargo/config.toml` links the CRT statically (`+crt-static`) so release binaries run cleanly without requiring VC++ Redistributables.
+
+### Run Desktop App (`ziplyn`)
 
 ```bash
-# dev run (opens the window)
-cargo tauri dev            # or: cargo run -p ziplark-gui
-
-# build a release .app + .dmg (macOS), .exe/.msi (Windows), AppImage/deb (Linux)
-cargo tauri build
+cargo run -p ziplyn-desktop
+# Or build the size-optimized release binary:
+cargo build --release -p ziplyn-desktop
 ```
-Drag an archive onto the window to inspect & extract it, or switch to **Create**
-to drag in files/folders, pick a format + compression level (and optional
-password), and save.
 
-## 2. CLI — `ziplark`
+> **WSLg Note**: On WSLg Weston Wayland, if `winit`/`softbuffer` encounters a Wayland pipe error, launch via XWayland with `env -u WAYLAND_DISPLAY target/release/ziplyn`.
+
+### CLI (`ziplark`) & MCP Server (`ziplark-mcp`)
+
+Ziplyn ships the full CLI and MCP server built atop `ziplark-core`:
 
 ```bash
-cargo build --release -p ziplark-cli      # binary at target/release/ziplark
+cargo build --release -p ziplark-cli -p ziplark-mcp
 
-ziplark list    movie.rar
-ziplark cat     repo.tar.gz src/main.rs
+# CLI examples
+ziplark list    movie.part01.rar
+ziplark extract photos.zip -o ./out --smart
+ziplark create  backup.tar.zst ./src ./README.md --level best --split 100M
 ziplark grep    "TODO" repo.tar.gz -i --include "*.rs"
 ziplark diff    v1.zip v2.tar.zst -u
 ziplark hash    release.pkg --algo sha256
-ziplark extract photos.zip -o ./out --smart
-ziplark create  backup.tar.zst ./src ./README.md --level best --split 100M
-ziplark add     backup.tar.zst ./CHANGELOG.md
-ziplark mv      backup.tar.zst CHANGELOG.md docs/CHANGELOG.md
-ziplark rm      backup.tar.zst docs/CHANGELOG.md --exact
-ziplark convert legacy.rar clean.tar.zst --level best
-ziplark create  secret.zip ./private --password hunter2
-ziplark test    download.7z
-ziplark info    mystery.bin
+
+# Install OS right-click context menu ("Extract here with Ziplyn" / "Compress to ZIP with Ziplyn")
+ziplark shell-integration install
+
+# Start MCP server (read-only by default; pass --allow-write to enable mutating tools)
+ziplark-mcp --allow-write
 ```
-Every command takes `--json` for scripting. `--include <PAT>` filters entries on
-extract; `--smart` avoids tarbombs and double-nesting; `--level store|fast|default|best`
-and `--password` apply to create/add.
 
-### Right-click (file-manager) integration
+---
 
-Add **Extract here with Ziplark** and **Compress to ZIP with Ziplark** to your
-OS file manager's context menu:
+## Testing & Benchmarks
 
 ```bash
-ziplark shell-integration install      # enable
-ziplark shell-integration status       # show what's installed
-ziplark shell-integration uninstall    # remove
+# Run all unit, integration, extraction safety, MCP, and headless CPUI UI tests
+cargo test -p ziplark-core -p ziplark-cli -p ziplark-mcp -p ziplyn-desktop
+
+# Lint & formatting gates
+cargo fmt -p ziplyn-desktop -- --check
+cargo clippy -p ziplyn-desktop --all-targets --no-deps -- -D warnings
+
+# Run Release performance benchmarks (see docs/BENCHMARK.md)
+cargo test --release -p ziplyn-desktop --test bench_release -- --ignored --nocapture
 ```
 
-Per platform: **macOS** installs two Automator Quick Actions (Finder → right-click →
-Quick Actions); **Windows** adds per-user (`HKCU`, no admin) shell verbs on archive
-file types and on files/folders; **Linux** installs KDE service menus and Nautilus
-scripts. Every entry just calls the `ziplark` CLI (`extract-here` / `compress-zip`),
-so it follows wherever the binary lives. Both helper commands are also usable
-directly:
+---
 
-```bash
-ziplark extract-here movie.zip         # → ./movie/ next to the archive
-ziplark compress-zip ./photos ./a.txt  # → ./Archive.zip next to them
-```
+## Packaging
 
-## 3. MCP server — `ziplark-mcp`
+Native installer scripts (zero Tauri/WebView dependencies) live under [`packaging/`](packaging):
 
-A Model Context Protocol server (JSON-RPC over stdio). Read tools
-(`ziplark_info`, `ziplark_list`, `ziplark_read`, `ziplark_grep`, `ziplark_diff`, `ziplark_hash`, `ziplark_test`) are always available; the write tools
-(`ziplark_extract`, `ziplark_create`, `ziplark_add`, `ziplark_rename`, `ziplark_remove`, `ziplark_convert`) require `--allow-write`.
+- **Linux**: [`packaging/linux/package-deb.sh`](packaging/linux/package-deb.sh) & [`packaging/linux/package-appimage.sh`](packaging/linux/package-appimage.sh)
+- **macOS**: [`packaging/macos/package-macos.sh`](packaging/macos/package-macos.sh) (`.app` bundle + `.dmg`)
+- **Windows**: [`packaging/windows/ziplyn.nsi`](packaging/windows/ziplyn.nsi) (NSIS) & [`packaging/windows/ziplyn.wxs`](packaging/windows/ziplyn.wxs) (WiX v4 MSI), plus clean-machine PE verification in [`scripts/windows-smoke.ps1`](scripts/windows-smoke.ps1)
 
-```bash
-cargo build --release -p ziplark-mcp
-```
-Or install the **MCP Bundle** — `ziplark-mcp-<version>.mcpb` on the
-[releases page](https://github.com/zhitongblog/ziplark/releases/latest), one file
-carrying the server for macOS, Windows and Linux. Ziplark is listed in the
-[official MCP registry](https://registry.modelcontextprotocol.io/v0/servers?search=ziplark)
-as `io.github.zhitongblog/ziplark`, so clients that read the registry can find it
-on their own.
+---
 
-Register it with an MCP client:
-```json
-{
-  "mcpServers": {
-    "ziplark": {
-      "command": "/path/to/target/release/ziplark-mcp",
-      "args": ["--allow-write"]
-    }
-  }
-}
-```
+## License & Attribution
 
-### Big archives don't flood the context
-
-`ziplark_list` is paged. It returns at most `limit` entries (default 200) starting
-at `offset`, always alongside the archive's true `total_entries`, so listing a
-200 000-entry disc image costs the same as listing a small ZIP:
-
-```jsonc
-{ "name": "ziplark_list", "arguments": { "path": "disc.iso", "limit": 200 } }
-// -> { "total_entries": 203411, "returned": 200, "next_offset": 200,
-//      "truncated": true, "top_level": [ { "prefix": "usr/share", "entries": 88120 }, … ] }
-```
-
-When the result is truncated it also carries `top_level` — entry counts grouped by
-directory, descending past a single root — so a client can see the *shape* of a huge
-archive without paging through it. To go straight to what you want, filter instead of
-paging: `include` takes path patterns, matched as globs when they contain `*` or `?`
-and as substrings otherwise, and applies before paging. `dirs` selects only files or
-only directories.
-
-```jsonc
-{ "name": "ziplark_list",
-  "arguments": { "path": "disc.iso", "include": ["*/etc/*.conf"], "dirs": false } }
-```
-
-## Building & testing
-```bash
-cargo test                 # engine round-trip + security tests
-cargo build --release      # all crates, size-optimized
-```
-
-## License
-
-**MIT** © 2026 [**doaipm**](https://doaipm.com) — a [doaipm.com](https://doaipm.com) project. See [LICENSE](LICENSE).
-
-Ziplark bundles third-party open-source components under their own licenses,
-acknowledged in [THIRD_PARTY_LICENSES.md](THIRD_PARTY_LICENSES.md). Note in
-particular that RAR extraction uses the **UnRAR** library, which is under the
-UnRAR license (not MIT) and may not be used to re-create the RAR compression
-algorithm.
+- **MIT License** — retains upstream copyright `Copyright (c) 2026 doaipm` ([`LICENSE`](LICENSE)).
+- Third-party attributions and Apache-2.0 notices (including **CPUI** by DEEIX AI and **Ziplark** upstream) are maintained in [`NOTICE`](NOTICE) and [`THIRD_PARTY_LICENSES.md`](THIRD_PARTY_LICENSES.md).
+- RAR extraction links **UnRAR** © Alexander Roshal under the UnRAR license (extraction only).
