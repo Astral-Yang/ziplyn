@@ -90,3 +90,76 @@ wsl -d Debian -- bash -lc 'source "$HOME/.cargo/env" && export CARGO_TARGET_DIR=
 - 重要改动完成后必须运行 `cargo fmt`、`cargo clippy` 和 `cargo test`，不得通过忽略错误或禁用测试掩盖问题。
 - 性能结论必须基于 Release 构建与统一基准实测，严禁将目标值写成已完成指标。
 - 不得擅自执行 `git push`、发布 Release 或破坏性 Git 操作。
+
+## 7. 开发环境与 Windows 原生验证规范
+
+当前项目采用 WSL 开发环境，Rust 工具链及相关编译依赖均安装在 WSL 内部，Windows 宿主机不安装 Rust 工具链。
+
+请遵循以下开发和验证流程：
+
+### 构建环境
+
+- 所有 Rust 编译、Cargo 命令、依赖管理及代码检查均在 WSL 中执行。
+- 复用项目现有的 Windows 交叉编译工具链、目标平台及构建脚本。
+- 不擅自切换编译目标，不重复安装 Windows Rust 工具链。
+- 确保 Windows 构建产物为可原生运行的 PE 可执行文件。
+
+### Windows 宿主机验证
+
+利用 WSL Interop 调用 Windows 原生程序，包括但不限于：
+
+- powershell.exe
+- cmd.exe
+- reg.exe
+- explorer.exe
+- Windows 原生 Ziplyn 可执行文件
+
+将 Windows 构建产物及必要运行时资源部署至固定的 Windows 本地测试目录，避免使用 WSL 内部路径作为系统注册表中的应用路径。
+
+通过 wslpath 正确转换 Windows 与 WSL 路径。
+
+### 自动化测试
+
+优先通过以下方式完成真实 Windows 环境验证：
+
+- PowerShell：进程管理、文件操作、配置检查及测试调度。
+- Windows Registry API：右键菜单、应用注册及文件关联验证。
+- Windows UI Automation：窗口、控件、按钮、设置页面及任务进度测试。
+- Windows Shell API：文件关联、默认应用及文件类型信息查询。
+- 应用日志及性能埋点：验证 UI 响应速度、后台任务和异常状态。
+- Windows 桌面截图：验证实际 UI、Explorer 菜单及文件图标。
+
+如有必要，可使用 Windows 侧 Python 和 pywinauto 等测试工具，但不要将测试工具引入 Ziplyn 产品运行时依赖。
+
+### 测试安全
+
+- 默认使用普通 Windows 用户权限。
+- 测试前检查并记录现有系统集成状态。
+- 仅操作 Ziplyn 自身拥有的注册表项及测试文件。
+- 不修改其他应用的文件关联。
+- 不绕过 Windows 默认应用选择保护机制。
+- 不擅自提升管理员权限。
+- 测试结束后清理临时文件和测试注册项，恢复测试前的系统状态。
+- 遇到必须由用户完成的系统交互时，明确告知具体操作。
+
+### 验证闭环
+
+每次完成涉及 Windows 平台的功能修改后，执行以下闭环：
+
+修改代码 → WSL 编译 → 部署 Windows 构建产物 → Windows 原生运行 → 自动化测试 → 收集日志及结果 → 修复问题 → 重新验证。
+
+Linux 环境下的 cargo check、cargo test 或 Windows 交叉编译成功，均不能单独作为 Windows 原生功能正常的依据。
+
+如果当前环境无法访问 Windows 宿主机、交互式桌面或相关系统 API，应明确报告具体阻塞原因，不得将未经实际验证的功能标记为测试通过。
+
+### 测试脚本沉淀
+
+将可重复执行的构建、部署和验证流程沉淀为轻量级脚本，例如：
+
+- scripts/build-windows.sh
+- scripts/deploy-windows.sh
+- scripts/test-windows.ps1
+
+优先复用项目已有脚本，不引入不必要的测试框架或复杂基础设施。
+
+最终实现可重复执行的 WSL 构建与 Windows 原生验证闭环。
