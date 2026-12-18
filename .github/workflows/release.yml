@@ -135,10 +135,11 @@ jobs:
           dotnet tool install --global wix --version 5.*
           wix build packaging\windows\ziplyn.wxs -d "Version=$ver" -d "BinPath=target\x86_64-pc-windows-msvc\release\ziplyn.exe" -o "dist\Ziplyn-$ver-x64.msi"
 
-          Get-ChildItem dist -File | ForEach-Object {
+          $sums = Get-ChildItem dist -File | Where-Object { $_.Name -ne 'SHA256SUMS-windows.txt' } | ForEach-Object {
             $h = (Get-FileHash $_.FullName -Algorithm SHA256).Hash.ToLower()
             "$h  $($_.Name)"
-          } | Out-File -Encoding ascii dist\SHA256SUMS-windows.txt
+          }
+          $sums | Out-File -Encoding ascii dist\SHA256SUMS-windows.txt
       - uses: actions/upload-artifact@v6
         with:
           name: ziplyn-windows
