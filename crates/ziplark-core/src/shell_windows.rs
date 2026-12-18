@@ -1,11 +1,11 @@
-//! Per-user Explorer verbs and application capabilities. Never set extension defaults.
-use super::{current_exe_string, Result, ShellStatus};
-use crate::{detect_by_extension, Format};
-use std::{io, ptr};
+//! Per-user Explorer verbs and application capabilities. Respects Windows UserChoice protection.
+use super::{Result, ShellStatus, current_exe_string};
+use crate::{Format, detect_by_extension};
+use std::{collections::HashSet, io, ptr};
 use windows_sys::Win32::UI::Shell::*;
 use winreg::{
-    enums::{HKEY_CURRENT_USER, KEY_WRITE},
     RegKey,
+    enums::{HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, KEY_WRITE},
 };
 
 // Only archive extensions, not every ZIP-based document the detector can inspect.
@@ -15,6 +15,21 @@ pub const EXTENSIONS: &[&str] = &[
     ".tzst", ".tlz4", ".iso", ".deb", ".rpm", ".cpio", ".ar", ".cab", ".xar", ".pkg", ".jar",
     ".apk", ".whl", ".nupkg", ".crx", ".cbz", ".cbr", ".cb7", ".cbt", ".cpgz",
 ];
+
+/// Common archive extensions used by the Settings quick-select preset.
+pub const COMMON_EXTENSIONS: &[&str] = &[
+    ".zip", ".7z", ".rar", ".tar", ".gz", ".bz2", ".xz", ".zst", ".tgz", ".tbz2", ".txz",
+];
+
+/// Result of applying per-format file associations.
+#[derive(Debug, Clone, Default)]
+pub struct ApplyAssociationsReport {
+    /// Selected extensions where Ziplyn is now the active Windows handler.
+    pub active: Vec<&'static str>,
+    /// Selected extensions registered in Ziplyn Capabilities, but locked by Windows
+    /// default-app protection (`UserChoice` / existing handler) and needing confirmation in Settings.
+    pub needs_system_confirm: Vec<&'static str>,
+}
 const MENU: &str = r"Software\Classes\AllFilesystemObjects\shell\Ziplyn";
 const APP: &str = r"Software\Classes\Applications\ziplyn.exe";
 const CAPS: &str = r"Software\Ziplyn\Capabilities";
@@ -25,12 +40,45 @@ fn root() -> RegKey {
 fn put(path: &str, name: &str, value: &str) -> io::Result<()> {
     root().create_subkey(path)?.0.set_value(name, &value)
 }
-fn get(path: &str, name: &str) -> io::Result<Option<String>> {
-    match root().open_subkey(path).and_then(|k| k.get_value(name)) {
+fn get_in(hive: RegKey, path: &str, name: &str) -> io::Result<Option<String>> {
+    match hive.open_subkey(path).and_then(|k| k.get_value(name)) {
         Ok(v) => Ok(Some(v)),
         Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
         Err(e) => Err(e),
     }
+}
+fn get(path: &str, name: &str) -> io::Result<Option<String>> {
+    get_in(root(), path, name)
+}
+fn is_ziplyn_progid(v: &str) -> bool {
+    v.starts_with("Ziplyn.")
+}
+fn has_protected_user_choice(ext: &str) -> bool {
+    let paths = [
+        format!(r"Software\Microsoft\Windows\CurrentVersion\Explorer\FileExts\{ext}\UserChoice"),
+        format!(
+            r"Software\Microsoft\Windows\CurrentVersion\Explorer\FileExts\{ext}\UserChoiceLatest\ProgId"
+        ),
+    ];
+    for p in paths {
+        if let Ok(Some(prog_id)) = get(&p, "ProgId") {
+            if !prog_id.is_empty() && !is_ziplyn_progid(&prog_id) {
+                return true;
+            }
+        }
+    }
+    false
+}
+fn has_other_class_default(ext: &str) -> bool {
+    let path = format!(r"Software\Classes\{ext}");
+    for hive in [root(), RegKey::predef(HKEY_LOCAL_MACHINE)] {
+        if let Ok(Some(val)) = get_in(hive, &path, "") {
+            if !val.is_empty() && !is_ziplyn_progid(&val) {
+                return true;
+            }
+        }
+    }
+    false
 }
 fn remove(path: &str, name: Option<&str>) -> io::Result<()> {
     let r = match name {
@@ -187,6 +235,121 @@ fn type_name(ext: &str) -> String {
     };
     format!("{label} Archive")
 }
+fn register_ext(ext: &str, icon: &str, command: &str, claim_unowned: bool) -> io::Result<()> {
+    let id = format!("Ziplyn{ext}");
+    let key = format!(r"Software\Classes\{id}");
+    let label = type_name(ext);
+    put(&key, "", &label)?;
+    put(&key, "FriendlyTypeName", &label)?;
+    put(&format!(r"{key}\DefaultIcon"), "", icon)?;
+    put(&format!(r"{key}\shell\open\command"), "", command)?;
+    put(&format!(r"{key}\Application"), "ApplicationName", "Ziplyn")?;
+    put(&format!(r"{key}\Application"), "ApplicationIcon", icon)?;
+    put(&format!(r"Software\Classes\{ext}\OpenWithProgids"), &id, "")?;
+    put(&format!(r"{APP}\SupportedTypes"), ext, "")?;
+    put(&format!(r"{CAPS}\FileAssociations"), ext, &id)?;
+    // Directly associate only when neither Windows UserChoice nor another app owns the extension.
+    if claim_unowned && !has_protected_user_choice(ext) && !has_other_class_default(ext) {
+        put(&format!(r"Software\Classes\{ext}"), "", &id)?;
+    }
+    Ok(())
+}
+
+fn unregister_ext(ext: &str) -> io::Result<()> {
+    let id = format!("Ziplyn{ext}");
+    remove(&format!(r"{CAPS}\FileAssociations"), Some(ext))?;
+    remove(&format!(r"{APP}\SupportedTypes"), Some(ext))?;
+    let open = format!(r"Software\Classes\{ext}\OpenWithProgids");
+    remove(&open, Some(&id))?;
+    remove(&open, Some("Ziplyn.Archive"))?;
+    remove(&format!(r"Software\Classes\{id}"), None)?;
+    let ext_key = format!(r"Software\Classes\{ext}");
+    if let Some(val) = get(&ext_key, "")? {
+        if val.eq_ignore_ascii_case(&id) || val.eq_ignore_ascii_case("Ziplyn.Archive") {
+            remove(&ext_key, Some(""))?;
+        }
+    }
+    Ok(())
+}
+
+pub fn registered_extensions() -> Result<Vec<&'static str>> {
+    let mut out = Vec::new();
+    let assoc_key = format!(r"{CAPS}\FileAssociations");
+    for &ext in EXTENSIONS {
+        if get(&assoc_key, ext)?.is_some() {
+            out.push(ext);
+        }
+    }
+    Ok(out)
+}
+
+/// Apply user-selected archive file associations without bypassing Windows UserChoice protection
+/// or overwriting other apps' associations.
+pub fn apply_associations(selected: &[&str]) -> Result<ApplyAssociationsReport> {
+    let wanted: HashSet<&str> = selected.iter().copied().collect();
+    let bin = current_exe_string()?;
+    let icon = format!(r#""{bin}",0"#);
+    let command = format!(r#""{bin}" "%1""#);
+
+    put(APP, "FriendlyAppName", "Ziplyn")?;
+    put(APP, "ApplicationName", "Ziplyn")?;
+    put(&format!(r"{APP}\DefaultIcon"), "", &icon)?;
+    put(&format!(r"{APP}\shell\open\command"), "", &command)?;
+
+    let any_selected = EXTENSIONS.iter().any(|ext| wanted.contains(ext));
+    if any_selected {
+        put(CAPS, "ApplicationName", "Ziplyn")?;
+        put(
+            CAPS,
+            "ApplicationDescription",
+            "Browse, create and extract archives",
+        )?;
+        put(CAPS, "ApplicationIcon", &icon)?;
+        put(REGISTERED, "Ziplyn", CAPS)?;
+    }
+
+    for &ext in EXTENSIONS {
+        if wanted.contains(ext) {
+            register_ext(ext, &icon, &command, true)?;
+        } else {
+            unregister_ext(ext)?;
+        }
+    }
+
+    if !any_selected {
+        if get(REGISTERED, "Ziplyn")?.as_deref() == Some(CAPS) {
+            remove(REGISTERED, Some("Ziplyn"))?;
+        }
+        remove(CAPS, None)?;
+    }
+
+    // Preserve an explicit legacy default on upgrade when .zip is kept selected.
+    if wanted.contains(".zip") && get(r"Software\Classes\Ziplyn.Archive", "")?.is_some() {
+        put(
+            r"Software\Classes\Ziplyn.Archive\shell\open\command",
+            "",
+            &command,
+        )?;
+        put(r"Software\Classes\Ziplyn.Archive\DefaultIcon", "", &icon)?;
+    }
+
+    refresh();
+
+    let current = defaults()?;
+    let mut report = ApplyAssociationsReport::default();
+    for (ext, state) in current {
+        if !wanted.contains(ext) {
+            continue;
+        }
+        if state == Some(true) {
+            report.active.push(ext);
+        } else {
+            report.needs_system_confirm.push(ext);
+        }
+    }
+    Ok(report)
+}
+
 pub fn register() -> Result<()> {
     let bin = current_exe_string()?;
     let icon = format!(r#""{bin}",0"#);
@@ -203,18 +366,7 @@ pub fn register() -> Result<()> {
     )?;
     put(CAPS, "ApplicationIcon", &icon)?;
     for ext in EXTENSIONS {
-        let id = format!("Ziplyn{ext}");
-        let key = format!(r"Software\Classes\{id}");
-        let label = type_name(ext);
-        put(&key, "", &label)?;
-        put(&key, "FriendlyTypeName", &label)?;
-        put(&format!(r"{key}\DefaultIcon"), "", &icon)?;
-        put(&format!(r"{key}\shell\open\command"), "", &command)?;
-        put(&format!(r"{key}\Application"), "ApplicationName", "Ziplyn")?;
-        put(&format!(r"{key}\Application"), "ApplicationIcon", &icon)?;
-        put(&format!(r"Software\Classes\{ext}\OpenWithProgids"), &id, "")?;
-        put(&format!(r"{APP}\SupportedTypes"), ext, "")?;
-        put(&format!(r"{CAPS}\FileAssociations"), ext, &id)?;
+        register_ext(ext, &icon, &command, false)?;
     }
     put(REGISTERED, "Ziplyn", CAPS)?;
     // Preserve an explicit legacy default on upgrade.
@@ -254,11 +406,7 @@ pub fn unregister() -> Result<()> {
     remove(CAPS, None)?;
     remove(APP, None)?;
     for ext in EXTENSIONS {
-        let id = format!("Ziplyn{ext}");
-        let open = format!(r"Software\Classes\{ext}\OpenWithProgids");
-        remove(&open, Some(&id))?;
-        remove(&open, Some("Ziplyn.Archive"))?;
-        remove(&format!(r"Software\Classes\{id}"), None)?;
+        unregister_ext(ext)?;
     }
     remove(r"Software\Classes\Ziplyn.Archive", None)?;
     refresh();
