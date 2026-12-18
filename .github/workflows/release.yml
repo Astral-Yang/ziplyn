@@ -128,12 +128,32 @@ jobs:
         run: cargo build --release --target x86_64-pc-windows-msvc -p ziplyn-desktop -p ziplark-cli -p ziplark-mcp
       - name: Clean-machine PE import smoke test
         run: pwsh scripts/windows-smoke.ps1 -BinDir target/x86_64-pc-windows-msvc/release -GuiBin ziplyn.exe
-      - name: Package NSIS, WiX MSI, and portable ZIP
+      - name: Build Windows setup EXE with NSIS
+        shell: pwsh
+        env:
+          VERSION: ${{ needs.meta.outputs.version }}
+        run: |
+          $compiler = Get-Command makensis.exe -CommandType Application -ErrorAction SilentlyContinue
+          $nsis = if ($compiler) { $compiler.Source } else {
+            Join-Path ${env:ProgramFiles(x86)} 'NSIS\makensis.exe'
+          }
+          if (!(Test-Path -LiteralPath $nsis -PathType Leaf)) {
+            choco install nsis -y --no-progress
+            if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          }
+          if (!(Test-Path -LiteralPath $nsis -PathType Leaf)) { throw "Missing NSIS compiler: $nsis" }
+          New-Item -ItemType Directory -Force -Path dist | Out-Null
+          $bin = (Resolve-Path 'target\x86_64-pc-windows-msvc\release\ziplyn.exe').Path
+          $setup = Join-Path $PWD "dist\Ziplyn-$env:VERSION-x64-setup.exe"
+          & $nsis "/DVERSION=$env:VERSION" "/DBIN_PATH=$bin" "/DOUT_FILE=$setup" packaging\windows\ziplyn.nsi
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          if (!(Test-Path -LiteralPath $setup -PathType Leaf) -or !(Get-Item -LiteralPath $setup).Length) {
+            throw "Missing or empty Windows installer: $setup"
+          }
+      - name: Package WiX MSI and portable ZIP
         shell: pwsh
         run: |
           $ver = "${{ needs.meta.outputs.version }}"
-          $tag = "${{ needs.meta.outputs.tag }}"
-          New-Item -ItemType Directory -Force -Path dist | Out-Null
 
           $stage = "dist\ziplyn-$ver-windows-x64"
           New-Item -ItemType Directory -Force -Path $stage | Out-Null
@@ -143,10 +163,6 @@ jobs:
                     LICENSE, NOTICE, THIRD_PARTY_LICENSES.md, README.md $stage
           Compress-Archive -Path $stage -DestinationPath "dist\Ziplyn-$ver-windows-x64-portable.zip" -Force
           Remove-Item -Recurse -Force $stage
-
-          if (Get-Command makensis -ErrorAction SilentlyContinue) {
-            makensis "/DVERSION=$ver" "/DBIN_PATH=..\..\target\x86_64-pc-windows-msvc\release\ziplyn.exe" "/DOUT_FILE=..\..\dist\Ziplyn-$ver-x64-setup.exe" packaging\windows\ziplyn.nsi
-          }
 
           dotnet tool install --global wix --version 5.*
           wix build -arch x64 packaging\windows\ziplyn.wxs -d "Version=$ver" -d "BinPath=target\x86_64-pc-windows-msvc\release\ziplyn.exe" -o "dist\Ziplyn-$ver-x64.msi"
@@ -196,6 +212,7 @@ jobs:
           done
           for file in \
             "Ziplyn-$VERSION-x64.msi" \
+            "Ziplyn-$VERSION-x64-setup.exe" \
             "Ziplyn-$VERSION-windows-x64-portable.zip" \
             "Ziplyn-$VERSION-macos-arm64.dmg" \
             "Ziplyn-$VERSION-macos-x64.dmg" \
