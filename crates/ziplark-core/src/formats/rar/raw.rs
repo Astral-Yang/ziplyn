@@ -187,9 +187,11 @@ pub struct Entry {
     /// Modification time as unix seconds.
     pub modified: Option<i64>,
     /// The entry's attribute word, as the host OS that wrote it meant it.
+    #[cfg_attr(not(unix), allow(dead_code))]
     pub attr: u32,
     /// Which kind of system wrote the entry — unix mode bits in `attr` only
     /// mean anything if it was a unix-like one.
+    #[cfg_attr(not(unix), allow(dead_code))]
     pub host_os: u32,
     pub encrypted: bool,
     /// This entry's data began in an earlier volume.
@@ -207,6 +209,7 @@ impl Entry {
 
     /// The unix permission bits this entry was stored with, if it was written
     /// on a system that has them.
+    #[cfg_attr(not(unix), allow(dead_code))]
     pub fn unix_mode(&self) -> Option<u32> {
         // HOST_UNIX = 3, HOST_BEOS = 5 in RAR's numbering. A Windows host puts
         // DOS attribute flags in this word instead, and reading those as a mode

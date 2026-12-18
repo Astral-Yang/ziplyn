@@ -135,6 +135,7 @@ $OsDlls = @(
     'ntdll.dll','kernel32.dll','kernelbase.dll','advapi32.dll','user32.dll',
     'gdi32.dll','gdi32full.dll','gdiplus.dll','shell32.dll','shlwapi.dll',
     'shcore.dll','ole32.dll','oleaut32.dll','combase.dll','oleacc.dll',
+    'uiautomationcore.dll',
     'comdlg32.dll','comctl32.dll','crypt32.dll','bcrypt.dll','bcryptprimitives.dll',
     'ncrypt.dll','rpcrt4.dll','ws2_32.dll','userenv.dll','secur32.dll','sspicli.dll',
     'version.dll','psapi.dll','dbghelp.dll','imm32.dll','powrprof.dll','dwmapi.dll',
