@@ -16,6 +16,7 @@ trap 'rm -rf "$STAGE"' EXIT
 
 APPDIR="$STAGE/Ziplyn.AppDir"
 install -Dm755 "$BIN" "$APPDIR/usr/bin/ziplyn"
+python3 "$REPO_ROOT/packaging/file_icons.py" linux "$APPDIR/usr/share"
 install -Dm644 "$SCRIPT_DIR/ziplyn.desktop" "$APPDIR/ziplyn.desktop"
 install -Dm644 "$SCRIPT_DIR/ziplyn.desktop" "$APPDIR/usr/share/applications/ziplyn.desktop"
 install -Dm644 "$REPO_ROOT/LICENSE" "$APPDIR/usr/share/doc/ziplyn/LICENSE"
@@ -32,6 +33,23 @@ fi
 cat > "$APPDIR/AppRun" <<'EOF'
 #!/usr/bin/env bash
 HERE="$(dirname "$(readlink -f "$0")")"
+if [[ $# == 1 && ( $1 == --install-file-icons || $1 == --remove-file-icons ) ]]; then
+  set -eu
+  share="${XDG_DATA_HOME:-$HOME/.local/share}"
+  cd "$HERE/usr/share"
+  for file in mime/packages/ziplyn.xml icons/hicolor/*/mimetypes/ziplyn-*.png; do
+    if [[ $1 == --install-file-icons ]]; then
+      install -Dm644 "$file" "$share/$file"
+    else
+      rm -f -- "$share/$file"
+    fi
+  done
+  update-mime-database "$share/mime"
+  if command -v gtk-update-icon-cache >/dev/null; then
+    gtk-update-icon-cache -tf "$share/icons/hicolor"
+  fi
+  exit 0
+fi
 exec "$HERE/usr/bin/ziplyn" "$@"
 EOF
 chmod 0755 "$APPDIR/AppRun"

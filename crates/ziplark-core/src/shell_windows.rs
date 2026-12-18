@@ -241,7 +241,13 @@ fn register_ext(ext: &str, icon: &str, command: &str, claim_unowned: bool) -> io
     let label = type_name(ext);
     put(&key, "", &label)?;
     put(&key, "FriendlyTypeName", &label)?;
-    put(&format!(r"{key}\DefaultIcon"), "", icon)?;
+    // Negative indices select PE resources by ID (see ziplyn.rc).
+    let index = EXTENSIONS
+        .iter()
+        .position(|&item| item == ext)
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "Unknown archive extension"))?;
+    let file_icon = format!("{},-{}", icon.trim_end_matches(",0"), 101 + index);
+    put(&format!(r"{key}\DefaultIcon"), "", &file_icon)?;
     put(&format!(r"{key}\shell\open\command"), "", command)?;
     put(&format!(r"{key}\Application"), "ApplicationName", "Ziplyn")?;
     put(&format!(r"{key}\Application"), "ApplicationIcon", icon)?;

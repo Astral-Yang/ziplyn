@@ -26,6 +26,7 @@ install -Dm644 "$REPO_ROOT/LICENSE" "$PKG_ROOT/usr/share/doc/ziplyn/LICENSE"
 install -Dm644 "$REPO_ROOT/NOTICE" "$PKG_ROOT/usr/share/doc/ziplyn/NOTICE"
 install -Dm644 "$REPO_ROOT/THIRD_PARTY_LICENSES.md" "$PKG_ROOT/usr/share/doc/ziplyn/THIRD_PARTY_LICENSES.md"
 
+python3 "$REPO_ROOT/packaging/file_icons.py" linux "$PKG_ROOT/usr/share"
 INSTALLED_KB="$(du -sk "$PKG_ROOT/usr" | cut -f1)"
 mkdir -p "$PKG_ROOT/DEBIAN"
 cat > "$PKG_ROOT/DEBIAN/control" <<EOF
@@ -35,7 +36,7 @@ Section: utils
 Priority: optional
 Architecture: ${ARCH}
 Installed-Size: ${INSTALLED_KB}
-Depends: libc6, libfontconfig1, libdbus-1-3, libxkbcommon0
+Depends: shared-mime-info, hicolor-icon-theme, libc6, libfontconfig1, libdbus-1-3, libxkbcommon0
 Maintainer: Ziplyn Contributors <noreply@ziplyn.app>
 Homepage: https://github.com/zhitongblog/ziplark
 Description: Native desktop archive manager

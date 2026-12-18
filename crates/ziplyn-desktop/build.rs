@@ -4,6 +4,7 @@ fn main() {
     println!("cargo:rerun-if-env-changed=CARGO_PKG_VERSION");
 
     if std::env::var_os("CARGO_CFG_WINDOWS").is_some() {
+        println!("cargo:rerun-if-changed=../../packaging/icons/files");
         let ver = std::env::var("CARGO_PKG_VERSION").unwrap_or_else(|_| "1.0.0".to_string());
         let mut nums = ver.split('.').map(|p| {
             p.split('-')

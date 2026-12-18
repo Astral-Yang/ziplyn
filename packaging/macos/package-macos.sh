@@ -27,6 +27,7 @@ if [ -f "$REPO_ROOT/packaging/icons/icon.icns" ]; then
   install -m 0644 "$REPO_ROOT/packaging/icons/icon.icns" "$APP/Contents/Resources/icon.icns"
 fi
 
+python3 "$REPO_ROOT/packaging/file_icons.py" macos "$APP/Contents"
 # Ad-hoc sign if no signing identity is configured (real release signs with Developer ID).
 if command -v codesign >/dev/null 2>&1; then
   SIGN_ID="${APPLE_SIGNING_IDENTITY:--}"
