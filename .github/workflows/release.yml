@@ -66,13 +66,13 @@ jobs:
   macos:
     needs: meta
     name: package macOS (${{ matrix.target }})
-    runs-on: macos-latest
+    runs-on: ${{ matrix.runner }}
     strategy:
       fail-fast: false
       matrix:
         include:
-          - { target: aarch64-apple-darwin, arch: arm64 }
-          - { target: x86_64-apple-darwin, arch: x64 }
+          - { target: aarch64-apple-darwin, arch: arm64, runner: macos-latest }
+          - { target: x86_64-apple-darwin, arch: x64, runner: macos-26-intel }
     steps:
       - uses: actions/checkout@v5
       - uses: dtolnay/rust-toolchain@stable
