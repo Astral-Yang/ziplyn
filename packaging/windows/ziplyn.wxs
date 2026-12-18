@@ -1,12 +1,12 @@
 <!-- Ziplyn WiX v4 MSI manifest (zero WebView2 / zero VC++ redistributable).
-     Build with: wix build packaging\windows\ziplyn.wxs -d Version=1.0.0 -d BinPath=target\x86_64-pc-windows-msvc\release\ziplyn.exe -o dist\Ziplyn-1.0.0-x64.msi -->
+     Build with: wix build -arch x64 packaging\windows\ziplyn.wxs -d Version=1.0.0 -d BinPath=target\x86_64-pc-windows-msvc\release\ziplyn.exe -o dist\Ziplyn-1.0.0-x64.msi -->
 <Wix xmlns="http://wixtoolset.org/schemas/v4/wxs">
   <Package Name="Ziplyn"
            Manufacturer="Ziplyn"
            Version="$(var.Version)"
            UpgradeCode="B7E46C22-4D90-4A43-9F6B-6E40C09F5A11"
            Scope="perUser">
-    <MajorUpgrade DowngradeErrorMessage="A newer version of Ziplyn is already installed." />
+    <MajorUpgrade AllowSameVersionUpgrades="yes" DowngradeErrorMessage="A newer version of Ziplyn is already installed." />
     <MediaTemplate EmbedCab="yes" CompressionLevel="high" />
 
     <StandardDirectory Id="LocalAppDataFolder">
@@ -20,33 +20,18 @@
     </StandardDirectory>
 
     <ComponentGroup Id="ZiplynComponents" Directory="INSTALLFOLDER">
-      <Component Id="MainExecutable" Guid="3D12B8F2-5C8C-4D01-9D39-4B18D56F1A22">
+      <Component Id="MainExecutable" Guid="53F5756D-E654-4BC6-B33F-E5B0B88491B8">
         <File Id="ZiplynExe" Source="$(var.BinPath)" KeyPath="yes" />
-        <RegistryKey Root="HKCU" Key="Software\Classes\Ziplyn.Archive">
-          <RegistryValue Type="string" Value="Ziplyn Archive" />
-        </RegistryKey>
-        <RegistryKey Root="HKCU" Key="Software\Classes\Ziplyn.Archive\shell\open\command">
-          <RegistryValue Type="string" Value="&quot;[#ZiplynExe]&quot; &quot;%1&quot;" />
-        </RegistryKey>
-        <RegistryValue Root="HKCU" Key="Software\Classes\.zip\OpenWithProgids" Name="Ziplyn.Archive" Type="string" Value="" />
-        <RegistryValue Root="HKCU" Key="Software\Classes\.7z\OpenWithProgids" Name="Ziplyn.Archive" Type="string" Value="" />
-        <RegistryValue Root="HKCU" Key="Software\Classes\.rar\OpenWithProgids" Name="Ziplyn.Archive" Type="string" Value="" />
-        <RegistryValue Root="HKCU" Key="Software\Classes\.tar\OpenWithProgids" Name="Ziplyn.Archive" Type="string" Value="" />
-        <RegistryValue Root="HKCU" Key="Software\Classes\.gz\OpenWithProgids" Name="Ziplyn.Archive" Type="string" Value="" />
-        <RegistryValue Root="HKCU" Key="Software\Classes\.xz\OpenWithProgids" Name="Ziplyn.Archive" Type="string" Value="" />
-        <RegistryValue Root="HKCU" Key="Software\Classes\.zst\OpenWithProgids" Name="Ziplyn.Archive" Type="string" Value="" />
-        <RegistryValue Root="HKCU" Key="Software\Classes\.cab\OpenWithProgids" Name="Ziplyn.Archive" Type="string" Value="" />
-        <RegistryValue Root="HKCU" Key="Software\Classes\.iso\OpenWithProgids" Name="Ziplyn.Archive" Type="string" Value="" />
       </Component>
 
-      <Component Id="LicenseFiles" Guid="91A4E7C1-0F3C-4E12-B42D-52F9A0E8C210">
+      <Component Id="LicenseFiles" Guid="B23BAD09-B658-4A32-A2FF-6AD0D763ED12">
         <File Source="LICENSE" />
         <File Source="NOTICE" />
         <File Source="THIRD_PARTY_LICENSES.md" />
       </Component>
     </ComponentGroup>
 
-    <Component Id="StartMenuShortcut" Directory="ZiplynMenuDir" Guid="6F73A2B1-8C91-4B54-A7F0-1E9D482A6B33">
+    <Component Id="StartMenuShortcut" Directory="ZiplynMenuDir" Guid="97562AD8-2985-4DFD-9B0F-1EA6D7F45B06">
       <Shortcut Id="ZiplynStartMenu"
                 Name="Ziplyn"
                 Description="Your archives, simplified."
@@ -55,6 +40,21 @@
       <RemoveFolder Id="RemoveZiplynMenuDir" On="uninstall" />
       <RegistryValue Root="HKCU" Key="Software\Ziplyn" Name="StartMenuShortcut" Type="integer" Value="1" KeyPath="yes" />
     </Component>
+
+    <!-- Run as the installing user. FileKey must still exist on removal. -->
+    <CustomAction Id="RegisterZiplyn" FileRef="ZiplynExe" ExeCommand="--register"
+                  Execute="deferred" Impersonate="yes" Return="check" />
+    <CustomAction Id="UnregisterZiplyn" FileRef="ZiplynExe" ExeCommand="--unregister"
+                  Execute="deferred" Impersonate="yes" Return="check" />
+    <CustomAction Id="UnregisterZiplynInteractive" FileRef="ZiplynExe" ExeCommand="--unregister-interactive"
+                  Execute="deferred" Impersonate="yes" Return="check" />
+    <InstallExecuteSequence>
+      <Custom Action="RegisterZiplyn" After="InstallFiles" Condition="NOT Installed AND $MainExecutable=3" />
+      <Custom Action="UnregisterZiplyn" Before="RemoveFiles"
+              Condition="REMOVE~=&quot;ALL&quot; AND NOT UPGRADINGPRODUCTCODE AND UILevel &lt; 3" />
+      <Custom Action="UnregisterZiplynInteractive" Before="UnregisterZiplyn"
+              Condition="REMOVE~=&quot;ALL&quot; AND NOT UPGRADINGPRODUCTCODE AND UILevel &gt;= 3" />
+    </InstallExecuteSequence>
 
     <Feature Id="MainFeature" Title="Ziplyn" Level="1">
       <ComponentGroupRef Id="ZiplynComponents" />

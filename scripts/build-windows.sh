@@ -42,7 +42,7 @@ EOF
   chmod +x "$work/run-tests"
   export CARGO_TARGET_X86_64_PC_WINDOWS_GNU_RUNNER="$work/run-tests"
 fi
-if (( $# )); then cargo "$@" --target "$target" --locked; exit; fi
+if (( $# )); then cargo "$1" --target "$target" --locked "${@:2}"; exit; fi
 cargo build --locked --release --target "$target" -p ziplyn-desktop
 exe="$CARGO_TARGET_DIR/$target/release/ziplyn.exe"
 file "$exe"

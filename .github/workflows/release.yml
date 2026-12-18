@@ -21,15 +21,18 @@ jobs:
       version: ${{ steps.v.outputs.version }}
     steps:
       - id: v
+        env:
+          INPUT_VERSION: ${{ github.event.inputs.version }}
         shell: bash
         run: |
           if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
-            ver="${{ github.event.inputs.version }}"
+            ver="${INPUT_VERSION#v}"
             tag="v${ver#v}"
           else
             tag="${GITHUB_REF#refs/tags/}"
             ver="${tag#v}"
           fi
+          [[ "$ver" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "Expected major.minor.patch"; exit 1; }
           echo "tag=$tag" >> "$GITHUB_OUTPUT"
           echo "version=$ver" >> "$GITHUB_OUTPUT"
 
@@ -114,6 +117,8 @@ jobs:
           targets: x86_64-pc-windows-msvc
       - uses: Swatinem/rust-cache@v2
       - name: Build release binaries (+crt-static)
+        env:
+          ZIPLYN_RELEASE_VERSION: ${{ needs.meta.outputs.version }}
         run: cargo build --release --target x86_64-pc-windows-msvc -p ziplyn-desktop -p ziplark-cli -p ziplark-mcp
       - name: Clean-machine PE import smoke test
         run: pwsh scripts/windows-smoke.ps1 -BinDir target/x86_64-pc-windows-msvc/release -GuiBin ziplyn.exe
@@ -138,7 +143,11 @@ jobs:
           }
 
           dotnet tool install --global wix --version 5.*
-          wix build packaging\windows\ziplyn.wxs -d "Version=$ver" -d "BinPath=target\x86_64-pc-windows-msvc\release\ziplyn.exe" -o "dist\Ziplyn-$ver-x64.msi"
+          wix build -arch x64 packaging\windows\ziplyn.wxs -d "Version=$ver" -d "BinPath=target\x86_64-pc-windows-msvc\release\ziplyn.exe" -o "dist\Ziplyn-$ver-x64.msi"
+
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          ./scripts/check-msi.ps1 -Path "dist\Ziplyn-$ver-x64.msi" -Version $ver
+          ./scripts/test-msi.ps1 -Path "dist\Ziplyn-$ver-x64.msi"
 
           $sums = Get-ChildItem dist -File | Where-Object { $_.Name -ne 'SHA256SUMS-windows.txt' } | ForEach-Object {
             $h = (Get-FileHash $_.FullName -Algorithm SHA256).Hash.ToLower()

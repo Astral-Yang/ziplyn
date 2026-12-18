@@ -21,12 +21,18 @@ fn main() -> Result<(), cpui::Error> {
                 return quick::run(arg == "compress-zip", args.map(PathBuf::from).collect())
             }
             #[cfg(windows)]
-            Some("--register" | "--unregister") if args.next().is_none() => {
+            Some("--register" | "--unregister" | "--unregister-interactive")
+                if args.next().is_none() =>
+            {
                 use ziplark_core::shell::windows;
                 let result = if arg == "--register" {
                     windows::register_install()
                 } else {
-                    windows::unregister()
+                    let result = windows::unregister();
+                    if result.is_ok() && arg == "--unregister-interactive" {
+                        prompt_defaults(&windows::protected_ziplyn_choices());
+                    }
+                    result
                 };
                 if let Err(e) = result {
                     eprintln!("{e}");
@@ -60,4 +66,38 @@ fn main() -> Result<(), cpui::Error> {
         main_window_options(initial_title).appearance(appearance),
         desktop,
     )
+}
+
+#[cfg(windows)]
+fn prompt_defaults(extensions: &[&str]) {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        MessageBoxW, IDYES, MB_ICONINFORMATION, MB_YESNO,
+    };
+    if extensions.is_empty() {
+        return;
+    }
+    let list = extensions.join(", ");
+    let message = if matches!(
+        ziplyn_desktop::preferences::Preferences::load().0,
+        ziplyn_desktop::i18n::Lang::ZhCn
+    ) {
+        format!("Windows 的默认应用记录中仍有 Ziplyn：\n{list}\n\n如果文件图标或打开方式未恢复，可重新选择应用。现在打开“默认应用”设置吗？")
+    } else {
+        format!("Windows still has Ziplyn in the default app records for:\n{list}\n\nIf icons or file associations did not revert, you can choose another app. Open Default apps?")
+    };
+    let text: Vec<u16> = message.encode_utf16().chain([0]).collect();
+    let title: Vec<u16> = "Ziplyn".encode_utf16().chain([0]).collect();
+    if unsafe {
+        MessageBoxW(
+            std::ptr::null_mut(),
+            text.as_ptr(),
+            title.as_ptr(),
+            MB_YESNO | MB_ICONINFORMATION,
+        )
+    } == IDYES
+    {
+        let _ = std::process::Command::new("explorer.exe")
+            .arg("ms-settings:defaultapps")
+            .spawn();
+    }
 }

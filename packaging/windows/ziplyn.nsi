@@ -60,7 +60,10 @@ Section "Ziplyn"
 SectionEnd
 
 Section "Uninstall"
-  ExecWait '"$INSTDIR\ziplyn.exe" --unregister' $0
+  StrCpy $1 "--unregister"
+  IfSilent +2
+  StrCpy $1 "--unregister-interactive"
+  ExecWait '"$INSTDIR\ziplyn.exe" $1' $0
   IfErrors failed
   StrCmp $0 0 cleaned
   failed:

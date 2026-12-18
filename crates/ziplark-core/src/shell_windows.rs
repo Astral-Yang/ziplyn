@@ -1,11 +1,11 @@
 //! Per-user Explorer verbs and application capabilities. Respects Windows UserChoice protection.
-use super::{Result, ShellStatus, current_exe_string};
-use crate::{Format, detect_by_extension};
+use super::{current_exe_string, Result, ShellStatus};
+use crate::{detect_by_extension, Format};
 use std::{collections::HashSet, io, ptr};
 use windows_sys::Win32::UI::Shell::*;
 use winreg::{
-    RegKey,
     enums::{HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, KEY_WRITE},
+    RegKey,
 };
 
 // Only archive extensions, not every ZIP-based document the detector can inspect.
@@ -53,14 +53,31 @@ fn get(path: &str, name: &str) -> io::Result<Option<String>> {
 fn is_ziplyn_progid(v: &str) -> bool {
     v.starts_with("Ziplyn.")
 }
-fn has_protected_user_choice(ext: &str) -> bool {
-    let paths = [
+fn choice_paths(ext: &str) -> [String; 2] {
+    [
         format!(r"Software\Microsoft\Windows\CurrentVersion\Explorer\FileExts\{ext}\UserChoice"),
         format!(
             r"Software\Microsoft\Windows\CurrentVersion\Explorer\FileExts\{ext}\UserChoiceLatest\ProgId"
         ),
-    ];
-    for p in paths {
+    ]
+}
+
+pub fn protected_ziplyn_choices() -> Vec<&'static str> {
+    EXTENSIONS
+        .iter()
+        .copied()
+        .filter(|ext| {
+            choice_paths(ext).iter().any(|path| {
+                get(path, "ProgId").ok().flatten().is_some_and(|id| {
+                    is_ziplyn_progid(&id) || id.eq_ignore_ascii_case(r"Applications\ziplyn.exe")
+                })
+            })
+        })
+        .collect()
+}
+
+fn has_protected_user_choice(ext: &str) -> bool {
+    for p in choice_paths(ext) {
         if let Ok(Some(prog_id)) = get(&p, "ProgId") {
             if !prog_id.is_empty() && !is_ziplyn_progid(&prog_id) {
                 return true;
@@ -97,7 +114,7 @@ fn refresh() {
     unsafe {
         SHChangeNotify(
             SHCNE_ASSOCCHANGED as i32,
-            SHCNF_IDLIST,
+            SHCNF_IDLIST | SHCNF_FLUSH,
             ptr::null(),
             ptr::null(),
         )
@@ -396,24 +413,67 @@ pub fn register_install() -> Result<()> {
 }
 pub fn unregister() -> Result<()> {
     let bin = current_exe_string()?;
-    if let Some(cmd) = get(&format!(r"{MENU}\shell\01Compress\command"), "")? {
-        if cmd.eq_ignore_ascii_case(&format!(r#""{bin}" compress-zip "%1""#)) {
-            uninstall()?;
+    // Legacy or incomplete uninstalls can leave the menu container without verbs.
+    let mut owns_menu =
+        get(MENU, "Icon")?.is_some_and(|icon| icon.eq_ignore_ascii_case(&format!(r#""{bin}",0"#)));
+    for (verb, action) in [
+        ("01Compress", "compress-zip"),
+        ("02Extract", "extract-here"),
+    ] {
+        if let Some(cmd) = get(&format!(r"{MENU}\shell\{verb}\command"), "")? {
+            if !cmd.eq_ignore_ascii_case(&format!(r#""{bin}" {action} "%1""#)) {
+                owns_menu = false;
+                break;
+            }
+            owns_menu = true;
         }
     }
+    if owns_menu {
+        uninstall()?;
+    }
+    // A partially removed installation may have lost its application key.
+    // Never unregister a different copy (e.g. a portable installation).
+    let command = format!(r#""{bin}" "%1""#);
     if get(&format!(r"{APP}\shell\open\command"), "")?
-        .is_none_or(|v| !v.eq_ignore_ascii_case(&format!(r#""{bin}" "%1""#)))
+        .is_some_and(|v| !v.eq_ignore_ascii_case(&command))
     {
         return Ok(());
+    }
+    for ext in EXTENSIONS.iter().copied().chain([".Archive"]) {
+        if get(
+            &format!(r"Software\Classes\Ziplyn{ext}\shell\open\command"),
+            "",
+        )?
+        .is_some_and(|v| !v.eq_ignore_ascii_case(&command))
+        {
+            return Ok(());
+        }
     }
     if get(REGISTERED, "Ziplyn")?.as_deref() == Some(CAPS) {
         remove(REGISTERED, Some("Ziplyn"))?;
     }
-    remove(CAPS, None)?;
-    remove(APP, None)?;
     for ext in EXTENSIONS {
         unregister_ext(ext)?;
+        let open = format!(
+            r"Software\Microsoft\Windows\CurrentVersion\Explorer\FileExts\{ext}\OpenWithProgids"
+        );
+        for name in [format!("Ziplyn{ext}"), "Ziplyn.Archive".to_owned()] {
+            if let Ok(key) = root().open_subkey(&open) {
+                if key.get_raw_value(&name).is_ok() {
+                    remove(&open, Some(&name))?;
+                }
+            }
+        }
     }
+    remove(CAPS, None)?;
+    // MSI removes its shortcut marker before this action. Keep any user data.
+    let parent = r"Software\Ziplyn";
+    if let Ok(key) = root().open_subkey(parent) {
+        if key.enum_keys().next().is_none() && key.enum_values().next().is_none() {
+            root().delete_subkey(parent)?;
+        }
+    }
+    remove(APP, None)?;
     remove(r"Software\Classes\Ziplyn.Archive", None)?;
     refresh();
     Ok(())

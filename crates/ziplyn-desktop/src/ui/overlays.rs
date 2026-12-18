@@ -483,7 +483,7 @@ fn render_settings_sheet(app: &mut ZiplynApp, ui: &mut Ui<'_>) {
             ui.separator();
             ui.row().w_fill().pt(4).items_center().children(|ui| {
                 ui.column().gap(2).children(|ui| {
-                    ui.text(format!("Ziplyn v{}", env!("CARGO_PKG_VERSION")))
+                    ui.text(format!("Ziplyn v{}", env!("ZIPLYN_VERSION")))
                         .muted()
                         .text_sm();
                     ui.text("Built on Ziplark core (ziplark-core, MIT) · CPUI (Apache-2.0)")

@@ -3,9 +3,13 @@ fn main() {
     println!("cargo:rerun-if-changed=../../packaging/icons/icon.ico");
     println!("cargo:rerun-if-env-changed=CARGO_PKG_VERSION");
 
+    println!("cargo:rerun-if-env-changed=ZIPLYN_RELEASE_VERSION");
+    let ver = std::env::var("ZIPLYN_RELEASE_VERSION")
+        .unwrap_or_else(|_| std::env::var("CARGO_PKG_VERSION").unwrap());
+    println!("cargo:rustc-env=ZIPLYN_VERSION={ver}");
+
     if std::env::var_os("CARGO_CFG_WINDOWS").is_some() {
         println!("cargo:rerun-if-changed=../../packaging/icons/files");
-        let ver = std::env::var("CARGO_PKG_VERSION").unwrap_or_else(|_| "1.0.0".to_string());
         let mut nums = ver.split('.').map(|p| {
             p.split('-')
                 .next()
