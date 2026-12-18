@@ -284,6 +284,10 @@ impl App for Quick {
         self.finished.is_some()
     }
     fn ui(&mut self, ui: &mut Ui<'_>) {
+        ui.set_locale(match self.lang {
+            Lang::En => cpui::Locale::en(),
+            Lang::ZhCn => cpui::Locale::zh_cn(),
+        });
         ui.column().fill().p(22).gap(12).children(|ui| {
             ui.row().w_fill().items_center().children(|ui| {
                 ui.text(self.title).font_medium();

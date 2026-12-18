@@ -47,22 +47,41 @@ pub enum TaskKind {
 
 impl TaskKind {
     pub fn default_label(self) -> &'static str {
-        match self {
-            TaskKind::Open => "Opening archive…",
-            TaskKind::OpenNested => "Opening nested archive…",
-            TaskKind::Extract => "Extracting…",
-            TaskKind::ExtractHere => "Extracting here…",
-            TaskKind::Verify => "Verifying integrity…",
-            TaskKind::Create => "Creating archive…",
-            TaskKind::Add => "Adding files…",
-            TaskKind::Remove => "Removing entries…",
-            TaskKind::Rename => "Renaming entry…",
-            TaskKind::Convert => "Converting archive…",
-            TaskKind::Grep => "Searching contents…",
-            TaskKind::Diff => "Comparing archives…",
-            TaskKind::Hash => "Computing checksums…",
-            TaskKind::Preview => "Loading preview…",
-            TaskKind::StageDragOut => "Preparing files for drag-out…",
+        self.label(crate::i18n::Lang::En)
+    }
+
+    pub fn label(self, lang: crate::i18n::Lang) -> &'static str {
+        match (self, lang) {
+            (TaskKind::Open, crate::i18n::Lang::En) => "Opening archive…",
+            (TaskKind::OpenNested, crate::i18n::Lang::En) => "Opening nested archive…",
+            (TaskKind::Extract, crate::i18n::Lang::En) => "Extracting…",
+            (TaskKind::ExtractHere, crate::i18n::Lang::En) => "Extracting here…",
+            (TaskKind::Verify, crate::i18n::Lang::En) => "Verifying integrity…",
+            (TaskKind::Create, crate::i18n::Lang::En) => "Creating archive…",
+            (TaskKind::Add, crate::i18n::Lang::En) => "Adding files…",
+            (TaskKind::Remove, crate::i18n::Lang::En) => "Removing entries…",
+            (TaskKind::Rename, crate::i18n::Lang::En) => "Renaming entry…",
+            (TaskKind::Convert, crate::i18n::Lang::En) => "Converting archive…",
+            (TaskKind::Grep, crate::i18n::Lang::En) => "Searching contents…",
+            (TaskKind::Diff, crate::i18n::Lang::En) => "Comparing archives…",
+            (TaskKind::Hash, crate::i18n::Lang::En) => "Computing checksums…",
+            (TaskKind::Preview, crate::i18n::Lang::En) => "Loading preview…",
+            (TaskKind::StageDragOut, crate::i18n::Lang::En) => "Preparing files for drag-out…",
+            (TaskKind::Open, crate::i18n::Lang::ZhCn) => "正在打开压缩包…",
+            (TaskKind::OpenNested, crate::i18n::Lang::ZhCn) => "正在打开嵌套压缩包…",
+            (TaskKind::Extract, crate::i18n::Lang::ZhCn) => "正在解压…",
+            (TaskKind::ExtractHere, crate::i18n::Lang::ZhCn) => "正在智能解压…",
+            (TaskKind::Verify, crate::i18n::Lang::ZhCn) => "正在校验完整性…",
+            (TaskKind::Create, crate::i18n::Lang::ZhCn) => "正在创建压缩包…",
+            (TaskKind::Add, crate::i18n::Lang::ZhCn) => "正在添加文件…",
+            (TaskKind::Remove, crate::i18n::Lang::ZhCn) => "正在删除条目…",
+            (TaskKind::Rename, crate::i18n::Lang::ZhCn) => "正在重命名条目…",
+            (TaskKind::Convert, crate::i18n::Lang::ZhCn) => "正在转换格式…",
+            (TaskKind::Grep, crate::i18n::Lang::ZhCn) => "正在全文搜索…",
+            (TaskKind::Diff, crate::i18n::Lang::ZhCn) => "正在对比压缩包…",
+            (TaskKind::Hash, crate::i18n::Lang::ZhCn) => "正在计算校验和…",
+            (TaskKind::Preview, crate::i18n::Lang::ZhCn) => "正在加载预览…",
+            (TaskKind::StageDragOut, crate::i18n::Lang::ZhCn) => "正在准备拖出文件…",
         }
     }
 }

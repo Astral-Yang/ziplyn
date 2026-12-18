@@ -12,8 +12,20 @@ impl Lang {
     pub const OPTIONS: [(Lang, &'static str); 2] =
         [(Lang::En, "English"), (Lang::ZhCn, "简体中文")];
 
-    /// Pick a default UI language based on environment locale (falls back to English).
+    /// Pick a default UI language based on OS/environment locale (falls back to English).
     pub fn detect_system() -> Self {
+        #[cfg(target_os = "windows")]
+        {
+            #[link(name = "kernel32")]
+            extern "system" {
+                fn GetUserDefaultUILanguage() -> u16;
+            }
+            // PRIMARYLANGID == LANG_CHINESE (0x04)
+            let lang_id = unsafe { GetUserDefaultUILanguage() };
+            if (lang_id & 0x3ff) == 4 {
+                return Lang::ZhCn;
+            }
+        }
         for key in ["LC_ALL", "LC_MESSAGES", "LANG"] {
             if let Ok(val) = std::env::var(key) {
                 if val.to_ascii_lowercase().starts_with("zh") {
@@ -144,6 +156,31 @@ fn en(key: &'static str) -> &'static str {
         "dlg_remove_title" => "Remove selected entries?",
         "dlg_remove_confirm" => "Remove",
         "dlg_add_dropped_title" => "Add files to open archive?",
+        "win_minimize" => "Minimize window",
+        "win_maximize" => "Maximize window",
+        "win_restore" => "Restore window",
+        "win_close" => "Close window",
+        "btn_rename_confirm" => "Rename",
+        "tip_remove" => "Remove",
+        "tip_expand_collapse" => "Expand / collapse",
+        "empty_filter" => "No entries match the current filter.",
+        "empty_folder" => "This folder is empty.",
+        "toast_copied" => "Copied to clipboard",
+        "toast_checksums_copied" => "Checksums copied to clipboard",
+        "toast_drag_exported" => "Exported files via drag-out",
+        "toast_drag_failed" => "Drag export failed",
+        "toast_prefs_failed" => "Cannot save preferences",
+        "filter_archives" => "Archives",
+        "fdlg_open_archive" => "Open archive",
+        "fdlg_extract_to" => "Extract archive to…",
+        "fdlg_extract_sel" => "Extract selected entries to…",
+        "fdlg_extract_readable" => "Extract readable files to…",
+        "fdlg_extract_file" => "Extract file to…",
+        "fdlg_diff_choose" => "Choose archive to compare against",
+        "fdlg_convert_save" => "Convert archive to…",
+        "fdlg_add_files" => "Add files to archive",
+        "fdlg_add_folder" => "Add folder to archive",
+        "fdlg_save_archive" => "Save archive as…",
         _ => key,
     }
 }
@@ -262,6 +299,31 @@ fn zh_cn(key: &'static str) -> &'static str {
         "dlg_remove_title" => "删除选中条目？",
         "dlg_remove_confirm" => "删除",
         "dlg_add_dropped_title" => "将拖入文件添加到当前压缩包？",
+        "win_minimize" => "最小化",
+        "win_maximize" => "最大化",
+        "win_restore" => "还原",
+        "win_close" => "关闭窗口",
+        "btn_rename_confirm" => "重命名",
+        "tip_remove" => "移除",
+        "tip_expand_collapse" => "展开 / 折叠",
+        "empty_filter" => "没有匹配当前过滤条件的条目。",
+        "empty_folder" => "此文件夹为空。",
+        "toast_copied" => "已复制到剪贴板",
+        "toast_checksums_copied" => "校验和已复制到剪贴板",
+        "toast_drag_exported" => "已拖出导出文件",
+        "toast_drag_failed" => "拖出导出失败",
+        "toast_prefs_failed" => "无法保存偏好设置",
+        "filter_archives" => "压缩包",
+        "fdlg_open_archive" => "打开压缩包",
+        "fdlg_extract_to" => "选择解压目标文件夹…",
+        "fdlg_extract_sel" => "选择选中条目的解压目录…",
+        "fdlg_extract_readable" => "选择可读文件的提取目录…",
+        "fdlg_extract_file" => "选择文件提取目录…",
+        "fdlg_diff_choose" => "选择要对比的压缩包",
+        "fdlg_convert_save" => "转换压缩包保存为…",
+        "fdlg_add_files" => "选择要添加的文件",
+        "fdlg_add_folder" => "选择要添加的文件夹",
+        "fdlg_save_archive" => "保存压缩包为…",
         _ => key,
     }
 }
