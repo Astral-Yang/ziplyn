@@ -1,5 +1,8 @@
 use crate::error::{Error, Result};
-use crate::formats::{copy_watched, create_file, ensure_parent, read_bounded, report};
+use crate::formats::{
+    copy_watched, copy_watched_limited, create_file, ensure_parent, read_bounded, report,
+    DestGuard, ExtractBudget,
+};
 use crate::model::*;
 use crate::volumes::{VolumeReader, VolumeSet};
 use crate::{CreateOptions, ExtractOptions, Level, ListOptions, ProgressFn, ReadOptions};
@@ -73,13 +76,16 @@ pub fn extract(
 ) -> Result<ExtractReport> {
     std::fs::create_dir_all(&opts.dest)?;
     let name = inner_name(path);
-    let out_path = opts.dest.join(&name);
+    let mut guard = DestGuard::new(&opts.dest);
+    let mut budget = ExtractBudget::new(opts.limits);
+    budget.record_entry(&name)?;
+    let out_path = guard.join(&name)?;
     ensure_parent(&out_path)?;
     let mut dec = decoder(path, fmt)?;
     let mut out = create_file(&out_path, opts.overwrite)?;
     // A single stream has no entry boundaries to report at, so the byte count
     // as it goes is the only progress there is — and the only chance to cancel.
-    let n = copy_watched(&mut dec, &mut out, |so_far| {
+    let copied = copy_watched_limited(&mut dec, &mut out, &mut budget, &name, |so_far| {
         progress(Progress {
             current_path: name.clone(),
             entries_done: 0,
@@ -87,8 +93,15 @@ pub fn extract(
             bytes_done: so_far,
             bytes_total: 0,
         })
-    })
-    .map_err(map_stream_err)?;
+    });
+    drop(out);
+    let n = match copied {
+        Ok(n) => n,
+        Err(e) => {
+            let _ = std::fs::remove_file(&out_path);
+            return Err(map_stream_err(e));
+        }
+    };
     report(
         progress,
         Progress {
@@ -235,7 +248,7 @@ pub fn create(
 /// the disk misbehaved — except for cancellation, which is the caller's doing.
 fn map_stream_err(e: Error) -> Error {
     match e {
-        Error::Cancelled => e,
+        Error::Cancelled | Error::ResourceLimit(_) | Error::PathTraversal(_) => e,
         other => Error::corrupt(other.to_string()),
     }
 }

@@ -8,13 +8,13 @@ pub fn run(args: &[String]) -> anyhow::Result<ExitCode> {
     match action {
         "install" => {
             shell::install()?;
-            println!("Ziplark right-click menu installed.");
+            println!("Ziplyn right-click menu installed.");
             #[cfg(target_os = "linux")]
             println!("(Log out/in or restart the file manager if items don't appear yet.)");
         }
         "uninstall" => {
             shell::uninstall()?;
-            println!("Ziplark right-click menu removed.");
+            println!("Ziplyn right-click menu removed.");
         }
         "status" => {
             let st = shell::status()?;

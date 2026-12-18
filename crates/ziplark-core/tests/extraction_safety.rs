@@ -270,3 +270,200 @@ fn write_zip(path: &Path, entries: &[(&str, &[u8])]) {
     }
     w.finish().unwrap();
 }
+
+// ─────────── Zip Bomb / resource limits, reserved names, tar streaming ───────────
+
+#[test]
+fn rejects_windows_reserved_device_names_and_ads() {
+    for bad in [
+        "CON",
+        "sub/NUL.txt",
+        "dir/com1.log",
+        "LPT9",
+        "aux.rs",
+        "file.txt:evil_stream",
+        "trailing_dot.",
+        "trailing_space ",
+    ] {
+        let sb = Sandbox::new(&format!("reserved-{}", bad.replace(['/', '.', ':', ' '], "_")));
+        let archive = sb.archive("bad.zip");
+        write_zip(&archive, &[(bad, b"payload")]);
+        let err = extract_into(&archive, &sb.dest);
+        assert!(
+            matches!(err, Err(Error::PathTraversal(_))),
+            "expected '{bad}' to be refused, got {err:?}"
+        );
+    }
+}
+
+#[test]
+fn allows_legitimate_dotfiles_and_nested_names() {
+    let sb = Sandbox::new("good-dotfiles");
+    let archive = sb.archive("good.zip");
+    write_zip(
+        &archive,
+        &[(".gitignore", b"target/\n"), ("src/.env.example", b"OK=1\n")],
+    );
+    let rep = extract_into(&archive, &sb.dest).unwrap();
+    assert_eq!(rep.files_written, 2);
+}
+
+#[test]
+fn enforces_zip_bomb_total_and_per_file_byte_limits_and_cleans_partial() {
+    let sb = Sandbox::new("zip-bomb-bytes");
+    let archive = sb.archive("bomb.zip");
+    let payload = vec![b'Z'; 512 * 1024]; // 512 KiB
+    write_zip(&archive, &[("a.bin", &payload), ("b.bin", &payload)]);
+
+    // Per-file limit: 256 KiB -> fails on first entry and removes partial a.bin.
+    let mut opts = ExtractOptions::new(&sb.dest);
+    opts.overwrite = true;
+    opts.limits = ExtractLimits {
+        max_total_bytes: Some(10 * 1024 * 1024),
+        max_file_bytes: Some(256 * 1024),
+        max_entries: Some(100),
+    };
+    let err = extract(&archive, &opts, None);
+    assert!(
+        matches!(err, Err(Error::ResourceLimit(_))),
+        "expected per-file ResourceLimit, got {err:?}"
+    );
+    assert!(!sb.dest.join("a.bin").exists(), "partial file must be removed");
+
+    // Cumulative limit: 700 KiB -> a.bin fits, b.bin exceeds total and is removed.
+    let mut opts2 = ExtractOptions::new(&sb.dest);
+    opts2.overwrite = true;
+    opts2.limits = ExtractLimits {
+        max_total_bytes: Some(700 * 1024),
+        max_file_bytes: Some(1024 * 1024),
+        max_entries: Some(100),
+    };
+    let err2 = extract(&archive, &opts2, None);
+    assert!(
+        matches!(err2, Err(Error::ResourceLimit(_))),
+        "expected total ResourceLimit, got {err2:?}"
+    );
+    assert!(!sb.dest.join("b.bin").exists(), "partial second file must be removed");
+}
+
+#[test]
+fn enforces_max_entries_limit() {
+    let sb = Sandbox::new("zip-bomb-entries");
+    let archive = sb.archive("many.zip");
+    write_zip(
+        &archive,
+        &[("1.txt", b"a"), ("2.txt", b"b"), ("3.txt", b"c"), ("4.txt", b"d")],
+    );
+    let mut opts = ExtractOptions::new(&sb.dest);
+    opts.overwrite = true;
+    opts.limits = ExtractLimits {
+        max_total_bytes: Some(1024 * 1024),
+        max_file_bytes: Some(1024 * 1024),
+        max_entries: Some(3),
+    };
+    let err = extract(&archive, &opts, None);
+    assert!(
+        matches!(err, Err(Error::ResourceLimit(_))),
+        "expected max_entries ResourceLimit, got {err:?}"
+    );
+}
+
+#[test]
+fn tar_rejects_fifo_and_supports_streaming_limits_and_cancel() {
+    let sb = Sandbox::new("tar-hardened");
+
+    // 1. FIFO special node is refused.
+    let fifo_tar = sb.archive("fifo.tar");
+    write_tar(&fifo_tar, |b| {
+        let mut h = tar::Header::new_gnu();
+        h.set_entry_type(tar::EntryType::Fifo);
+        h.set_size(0);
+        h.set_mode(0o644);
+        h.set_path("pipe").unwrap();
+        h.set_cksum();
+        b.append(&h, &[][..]).unwrap();
+    });
+    assert!(extract_into(&fifo_tar, &sb.dest).is_err());
+    assert!(!sb.dest.join("pipe").exists());
+
+    // 2. Large tar entry enforces mid-file cancellation and deletes partial file.
+    let big_tar = sb.archive("big.tar");
+    let data = vec![b'T'; 1024 * 1024]; // 1 MiB -> multiple 128 KiB chunks
+    write_tar(&big_tar, |b| {
+        b.append(&file_entry("big.bin", data.len() as u64), &data[..])
+            .unwrap();
+    });
+    let mut opts = ExtractOptions::new(&sb.dest);
+    opts.overwrite = true;
+    let mut ticks = 0usize;
+    let mut cancel_cb = |_p: Progress| -> bool {
+        ticks += 1;
+        ticks < 2
+    };
+    let err = extract(&big_tar, &opts, Some(&mut cancel_cb));
+    assert!(
+        matches!(err, Err(Error::Cancelled)),
+        "expected mid-file tar cancellation, got {err:?}"
+    );
+    assert!(ticks >= 2, "expected multiple intra-file progress ticks in tar");
+    assert!(!sb.dest.join("big.bin").exists(), "cancelled tar file must be cleaned");
+
+    // 3. Tar enforces ResourceLimit on uncompressed size.
+    let mut lim_opts = ExtractOptions::new(&sb.dest);
+    lim_opts.overwrite = true;
+    lim_opts.limits = ExtractLimits {
+        max_total_bytes: Some(256 * 1024),
+        max_file_bytes: Some(256 * 1024),
+        max_entries: Some(10),
+    };
+    let lim_err = extract(&big_tar, &lim_opts, None);
+    assert!(
+        matches!(lim_err, Err(Error::ResourceLimit(_))),
+        "expected tar ResourceLimit, got {lim_err:?}"
+    );
+    assert!(!sb.dest.join("big.bin").exists());
+}
+
+#[test]
+fn stream_extract_rejects_reserved_name_and_enforces_limits() {
+    use std::io::Write;
+    let sb = Sandbox::new("stream-safety");
+
+    // Reserved Windows device name via .gz stream: `NUL.gz` -> `NUL`.
+    let nul_gz = sb.archive("NUL.gz");
+    {
+        let mut enc =
+            flate2::write::GzEncoder::new(fs::File::create(&nul_gz).unwrap(), flate2::Compression::fast());
+        enc.write_all(b"hi").unwrap();
+        enc.finish().unwrap();
+    }
+    let err = extract_into(&nul_gz, &sb.dest);
+    assert!(
+        matches!(err, Err(Error::PathTraversal(_))),
+        "expected NUL.gz -> NUL to be refused, got {err:?}"
+    );
+
+    // Gz bomb exceeding limit is stopped & removed.
+    let bomb_gz = sb.archive("bomb.txt.gz");
+    {
+        let mut enc = flate2::write::GzEncoder::new(
+            fs::File::create(&bomb_gz).unwrap(),
+            flate2::Compression::best(),
+        );
+        enc.write_all(&vec![b'0'; 512 * 1024]).unwrap();
+        enc.finish().unwrap();
+    }
+    let mut opts = ExtractOptions::new(&sb.dest);
+    opts.overwrite = true;
+    opts.limits = ExtractLimits {
+        max_total_bytes: Some(128 * 1024),
+        max_file_bytes: Some(128 * 1024),
+        max_entries: Some(10),
+    };
+    let err2 = extract(&bomb_gz, &opts, None);
+    assert!(
+        matches!(err2, Err(Error::ResourceLimit(_))),
+        "expected gz ResourceLimit, got {err2:?}"
+    );
+    assert!(!sb.dest.join("bomb.txt").exists());
+}

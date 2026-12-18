@@ -11,11 +11,88 @@ pub mod zip;
 
 use crate::error::{Error, Result};
 use crate::model::{EntryContent, Progress};
-use crate::ReadOptions;
+use crate::{ExtractLimits, ReadOptions};
 use std::collections::HashSet;
-use std::fs::File;
+use std::fs::{File, Metadata};
 use std::io::{self, Read, Write};
 use std::path::{Component, Path, PathBuf};
+
+/// Windows `FILE_ATTRIBUTE_REPARSE_POINT` bit (covers NTFS junctions, mount points, symlinks).
+#[cfg(windows)]
+const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+
+/// Returns `true` if `md` represents a symbolic link or (on Windows) any NTFS
+/// reparse point (directory junction / mount point / symlink).
+pub fn is_symlink_or_reparse(md: &Metadata) -> bool {
+    if md.file_type().is_symlink() {
+        return true;
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        if (md.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+            return true;
+        }
+    }
+    false
+}
+
+/// Runtime extraction budget enforcing [`ExtractLimits`] across all backends.
+#[derive(Debug, Clone)]
+pub struct ExtractBudget {
+    limits: ExtractLimits,
+    entries: u64,
+    total_bytes: u64,
+}
+
+impl ExtractBudget {
+    pub fn new(limits: ExtractLimits) -> Self {
+        Self {
+            limits,
+            entries: 0,
+            total_bytes: 0,
+        }
+    }
+
+    /// Account for one extracted entry (file, directory, or link).
+    pub fn record_entry(&mut self, entry_path: &str) -> Result<()> {
+        self.entries = self.entries.saturating_add(1);
+        if let Some(max) = self.limits.max_entries {
+            if self.entries > max {
+                return Err(Error::ResourceLimit(format!(
+                    "entry count exceeds limit of {max} (at {entry_path})"
+                )));
+            }
+        }
+        Ok(())
+    }
+
+    /// Check whether writing `entry_bytes_so_far` bytes for the current entry stays
+    /// within both per-file and cumulative limits.
+    pub fn check_entry_bytes(&self, entry_path: &str, entry_bytes_so_far: u64) -> Result<()> {
+        if let Some(max_file) = self.limits.max_file_bytes {
+            if entry_bytes_so_far > max_file {
+                return Err(Error::ResourceLimit(format!(
+                    "entry '{entry_path}' exceeds per-file limit of {max_file} bytes"
+                )));
+            }
+        }
+        if let Some(max_total) = self.limits.max_total_bytes {
+            let projected = self.total_bytes.saturating_add(entry_bytes_so_far);
+            if projected > max_total {
+                return Err(Error::ResourceLimit(format!(
+                    "total extracted size exceeds limit of {max_total} bytes (at {entry_path})"
+                )));
+            }
+        }
+        Ok(())
+    }
+
+    /// Commit finished bytes for a completed entry.
+    pub fn commit_bytes(&mut self, bytes: u64) {
+        self.total_bytes = self.total_bytes.saturating_add(bytes);
+    }
+}
 
 /// How much we move per read/write when copying an entry. Small enough that a
 /// cancel is acted on promptly even inside a multi-gigabyte file.
@@ -28,6 +105,32 @@ pub fn report(progress: &mut dyn FnMut(Progress) -> bool, p: Progress) -> Result
         Ok(())
     } else {
         Err(Error::Cancelled)
+    }
+}
+
+/// Copy an entry while enforcing [`ExtractBudget`] limits and cancellation.
+pub fn copy_watched_limited<R: Read + ?Sized, W: Write + ?Sized>(
+    reader: &mut R,
+    writer: &mut W,
+    budget: &mut ExtractBudget,
+    entry_path: &str,
+    mut tick: impl FnMut(u64) -> bool,
+) -> Result<u64> {
+    let mut buf = vec![0u8; COPY_CHUNK];
+    let mut total = 0u64;
+    loop {
+        let n = reader.read(&mut buf)?;
+        if n == 0 {
+            budget.commit_bytes(total);
+            return Ok(total);
+        }
+        let next_total = total.saturating_add(n as u64);
+        budget.check_entry_bytes(entry_path, next_total)?;
+        writer.write_all(&buf[..n])?;
+        total = next_total;
+        if !tick(total) {
+            return Err(Error::Cancelled);
+        }
     }
 }
 
@@ -149,7 +252,7 @@ impl DestGuard {
                 continue;
             }
             match std::fs::symlink_metadata(&cur) {
-                Ok(md) if md.file_type().is_symlink() => {
+                Ok(md) if is_symlink_or_reparse(&md) => {
                     return Err(Error::PathTraversal(entry_path.to_string()));
                 }
                 // A real directory (or file — the write will fail on its own).
@@ -179,7 +282,7 @@ pub fn prepare_leaf(path: &Path, overwrite: bool) -> Result<()> {
                     path.display()
                 )));
             }
-            if md.file_type().is_symlink() {
+            if is_symlink_or_reparse(&md) {
                 std::fs::remove_file(path)?;
             }
             Ok(())
@@ -198,7 +301,7 @@ pub fn prepare_leaf(path: &Path, overwrite: bool) -> Result<()> {
 /// the same thing, so what is on disk is what gets checked.
 pub fn prepare_dir(path: &Path, entry_path: &str) -> Result<()> {
     match std::fs::symlink_metadata(path) {
-        Ok(md) if md.file_type().is_symlink() => Err(Error::PathTraversal(entry_path.to_string())),
+        Ok(md) if is_symlink_or_reparse(&md) => Err(Error::PathTraversal(entry_path.to_string())),
         // Already a real directory (or a file, in which case the create below
         // fails on its own terms).
         Ok(_) => Ok(()),
@@ -216,18 +319,77 @@ pub fn create_file(path: &Path, overwrite: bool) -> Result<File> {
     Ok(File::create(path)?)
 }
 
+/// Returns `true` if `component` is a Windows reserved DOS device name
+/// (`CON`, `PRN`, `AUX`, `NUL`, `COM1`..`COM9`, `LPT1`..`LPT9`, bare or with an extension).
+fn is_windows_reserved_name(component: &str) -> bool {
+    let stem = component.split('.').next().unwrap_or(component);
+    let upper = stem.to_ascii_uppercase();
+    matches!(
+        upper.as_str(),
+        "CON"
+            | "PRN"
+            | "AUX"
+            | "NUL"
+            | "COM1"
+            | "COM2"
+            | "COM3"
+            | "COM4"
+            | "COM5"
+            | "COM6"
+            | "COM7"
+            | "COM8"
+            | "COM9"
+            | "LPT1"
+            | "LPT2"
+            | "LPT3"
+            | "LPT4"
+            | "LPT5"
+            | "LPT6"
+            | "LPT7"
+            | "LPT8"
+            | "LPT9"
+    )
+}
+
+/// Validate a single normalized path component against cross-platform security hazards:
+/// control characters, NTFS Alternate Data Streams (`:`), Windows reserved device names,
+/// and trailing dots/spaces that Windows silently strips.
+fn validate_component(comp_str: &str, entry_path: &str) -> Result<()> {
+    if comp_str.bytes().any(|b| b < 0x20) {
+        return Err(Error::PathTraversal(entry_path.to_string()));
+    }
+    if comp_str.contains(':') {
+        return Err(Error::PathTraversal(entry_path.to_string()));
+    }
+    if comp_str.ends_with('.') || comp_str.ends_with(' ') {
+        return Err(Error::PathTraversal(entry_path.to_string()));
+    }
+    if is_windows_reserved_name(comp_str) {
+        return Err(Error::PathTraversal(entry_path.to_string()));
+    }
+    Ok(())
+}
+
 /// Join an archive-internal entry path onto `dest`, refusing anything that
-/// would escape `dest` (absolute paths, `..`, drive prefixes). This is the
-/// name-level half of the guard; extraction goes through [`DestGuard`], which
-/// adds the on-disk half.
+/// would escape `dest` (absolute paths, `..`, drive prefixes, reserved device
+/// names, NTFS ADS, or control characters). This is the name-level half of the
+/// guard; extraction goes through [`DestGuard`], which adds the on-disk half.
 pub fn safe_join(dest: &Path, entry_path: &str) -> Result<PathBuf> {
+    if entry_path.contains('\0') {
+        return Err(Error::PathTraversal(entry_path.to_string()));
+    }
     // Normalise separators; archives may use either.
     let normalized = entry_path.replace('\\', "/");
     let mut out = dest.to_path_buf();
 
     for comp in Path::new(&normalized).components() {
         match comp {
-            Component::Normal(c) => out.push(c),
+            Component::Normal(c) => {
+                if let Some(s) = c.to_str() {
+                    validate_component(s, entry_path)?;
+                }
+                out.push(c);
+            }
             Component::CurDir => {}
             // Reject anything that could climb out of `dest`.
             Component::ParentDir | Component::RootDir | Component::Prefix(_) => {

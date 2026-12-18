@@ -1,8 +1,8 @@
 use crate::encoding::NameDecoder;
 use crate::error::{Error, Result};
 use crate::formats::{
-    collect_inputs, copy_watched, create_file, create_symlink, ensure_parent, prepare_dir,
-    read_bounded, report, DestGuard, InputKind,
+    collect_inputs, copy_watched_limited, create_file, create_symlink, ensure_parent, prepare_dir,
+    read_bounded, report, DestGuard, ExtractBudget, InputKind,
 };
 use crate::model::*;
 use crate::volumes::{VolumeReader, VolumeSet};
@@ -173,6 +173,7 @@ pub fn extract(path: &Path, opts: &ExtractOptions, progress: ProgressFn) -> Resu
 
     let total = archive.len() as u64;
     let mut guard = DestGuard::new(&opts.dest);
+    let mut budget = ExtractBudget::new(opts.limits);
     let mut report = ExtractReport {
         files_written: 0,
         dirs_created: 0,
@@ -192,6 +193,7 @@ pub fn extract(path: &Path, opts: &ExtractOptions, progress: ProgressFn) -> Resu
         }
         .map_err(map_zip_err)?;
 
+        budget.record_entry(name)?;
         let out_path = guard.join(name)?;
 
         if entry.is_dir() {
@@ -233,7 +235,7 @@ pub fn extract(path: &Path, opts: &ExtractOptions, progress: ProgressFn) -> Resu
         let entry_encrypted = entry.encrypted();
         let mut out = create_file(&out_path, opts.overwrite)?;
         let done_before = report.bytes_written;
-        let copied = copy_watched(&mut entry, &mut out, |so_far| {
+        let copied = copy_watched_limited(&mut entry, &mut out, &mut budget, name, |so_far| {
             progress(Progress {
                 current_path: name.clone(),
                 entries_done: i as u64 + 1,

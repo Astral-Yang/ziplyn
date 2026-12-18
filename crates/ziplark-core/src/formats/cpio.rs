@@ -12,8 +12,8 @@
 
 use crate::error::{Error, Result};
 use crate::formats::{
-    copy_watched, create_file, create_symlink, ensure_parent, prepare_dir, prepare_leaf, report,
-    DestGuard,
+    copy_watched_limited, create_file, create_symlink, ensure_parent, prepare_dir, prepare_leaf,
+    report, DestGuard, ExtractBudget,
 };
 use crate::model::*;
 use crate::{ExtractOptions, ListOptions, ProgressFn, ReadOptions};
@@ -265,6 +265,7 @@ pub fn extract(
     std::fs::create_dir_all(&opts.dest)?;
     let selector = opts.selector();
     let mut guard = DestGuard::new(&opts.dest);
+    let mut budget = ExtractBudget::new(opts.limits);
     let mut report_out = ExtractReport {
         files_written: 0,
         dirs_created: 0,
@@ -281,6 +282,7 @@ pub fn extract(
             continue;
         }
         idx += 1;
+        budget.record_entry(&hdr.name)?;
         let out_path = guard.join(&hdr.name)?;
 
         if hdr.is_dir() {
@@ -312,16 +314,29 @@ pub fn extract(
         let mut out = create_file(&out_path, opts.overwrite)?;
         let done_before = report_out.bytes_written;
         let mut entry_reader = (&mut r).take(hdr.size);
-        let n = copy_watched(&mut entry_reader, &mut out, |so_far| {
-            progress(Progress {
-                current_path: hdr.name.clone(),
-                entries_done: idx,
-                entries_total: 0,
-                bytes_done: done_before + so_far,
-                bytes_total: 0,
-            })
-        })?;
+        let copied = copy_watched_limited(
+            &mut entry_reader,
+            &mut out,
+            &mut budget,
+            &hdr.name,
+            |so_far| {
+                progress(Progress {
+                    current_path: hdr.name.clone(),
+                    entries_done: idx,
+                    entries_total: 0,
+                    bytes_done: done_before + so_far,
+                    bytes_total: 0,
+                })
+            },
+        );
         drop(out);
+        let n = match copied {
+            Ok(n) => n,
+            Err(e) => {
+                let _ = std::fs::remove_file(&out_path);
+                return Err(e);
+            }
+        };
         skip_bytes(&mut r, hdr.data_pad as u64)?;
         restore_metadata(&out_path, Some(hdr.mode), Some(hdr.mtime));
         report_out.files_written += 1;

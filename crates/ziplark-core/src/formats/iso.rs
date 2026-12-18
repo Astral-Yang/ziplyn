@@ -13,7 +13,8 @@
 
 use crate::error::{Error, Result};
 use crate::formats::{
-    copy_watched, create_file, ensure_parent, prepare_dir, read_bounded, report, DestGuard,
+    copy_watched_limited, create_file, ensure_parent, prepare_dir, read_bounded, report, DestGuard,
+    ExtractBudget,
 };
 use crate::model::*;
 use crate::{ExtractOptions, ListOptions, ProgressFn, ReadOptions};
@@ -248,7 +249,21 @@ pub fn extract(path: &Path, opts: &ExtractOptions, progress: ProgressFn) -> Resu
     };
     let mut idx = 0u64;
     let mut guard = DestGuard::new(&opts.dest);
-    extract_dir(&mut f, lba, size, joliet, "", opts, &mut report, &mut idx, progress, 0, &mut guard)?;
+    let mut budget = ExtractBudget::new(opts.limits);
+    extract_dir(
+        &mut f,
+        lba,
+        size,
+        joliet,
+        "",
+        opts,
+        &mut report,
+        &mut idx,
+        progress,
+        0,
+        &mut guard,
+        &mut budget,
+    )?;
     Ok(report)
 }
 
@@ -265,6 +280,7 @@ fn extract_dir(
     progress: ProgressFn,
     depth: u32,
     guard: &mut DestGuard,
+    budget: &mut ExtractBudget,
 ) -> Result<()> {
     if depth > MAX_DEPTH {
         return Ok(());
@@ -272,17 +288,20 @@ fn extract_dir(
     for rec in read_dir(f, lba, size, joliet)? {
         let rel = child_rel(prefix, &rec.name);
         if rec.is_dir {
+            budget.record_entry(&rel)?;
             let out = guard.join(&rel)?;
             prepare_dir(&out, &rel)?;
             report.dirs_created += 1;
             extract_dir(
                 f, rec.lba, rec.size, joliet, &rel, opts, report, idx, progress, depth + 1, guard,
+                budget,
             )?;
             continue;
         }
         if !opts.selector().matches(&rel) {
             continue;
         }
+        budget.record_entry(&rel)?;
         let out = guard.join(&rel)?;
         ensure_parent(&out)?;
         let mut w = create_file(&out, opts.overwrite)?;
@@ -290,15 +309,29 @@ fn extract_dir(
         *idx += 1;
         let done_before = report.bytes_written;
         let entries_done = *idx;
-        let n = copy_watched(&mut f.take(rec.size as u64), &mut w, |so_far| {
-            progress(Progress {
-                current_path: rel.clone(),
-                entries_done,
-                entries_total: 0,
-                bytes_done: done_before + so_far,
-                bytes_total: 0,
-            })
-        })?;
+        let copied = copy_watched_limited(
+            &mut f.take(rec.size as u64),
+            &mut w,
+            budget,
+            &rel,
+            |so_far| {
+                progress(Progress {
+                    current_path: rel.clone(),
+                    entries_done,
+                    entries_total: 0,
+                    bytes_done: done_before + so_far,
+                    bytes_total: 0,
+                })
+            },
+        );
+        drop(w);
+        let n = match copied {
+            Ok(n) => n,
+            Err(e) => {
+                let _ = std::fs::remove_file(&out);
+                return Err(e);
+            }
+        };
         report.files_written += 1;
         report.bytes_written += n;
     }

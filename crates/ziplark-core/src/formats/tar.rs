@@ -1,8 +1,8 @@
 use crate::encoding::NameDecoder;
 use crate::error::{Error, Result};
 use crate::formats::{
-    collect_inputs, ensure_parent, prepare_dir, prepare_leaf, read_bounded, report, unpack_link,
-    DestGuard, Input, InputKind,
+    collect_inputs, copy_watched_limited, create_file, ensure_parent, prepare_dir, read_bounded,
+    report, unpack_link, DestGuard, ExtractBudget, Input, InputKind,
 };
 use crate::model::*;
 use crate::volumes::{VolumeReader, VolumeSet};
@@ -89,6 +89,7 @@ pub fn extract(
     };
 
     let mut guard = DestGuard::new(&opts.dest);
+    let mut budget = ExtractBudget::new(opts.limits);
     let mut names = NameDecoder::with_override(opts.encoding.as_deref())?;
     for (i, entry) in archive.entries()?.enumerate() {
         let mut entry = entry?;
@@ -99,6 +100,7 @@ pub fn extract(
         if !selector.matches(&name) {
             continue;
         }
+        budget.record_entry(&name)?;
         // Validates the name *and* refuses to descend through a symlink — tar
         // is the one format of ours that stores links, so an earlier entry can
         // have planted one right in our path.
@@ -133,13 +135,40 @@ pub fn extract(
             continue;
         }
 
-        // Regular file. `unpack` writes it (and restores the mtime), but it
-        // would happily write *through* a symlink already sitting at this path,
-        // so clear the leaf first.
-        prepare_leaf(&out_path, opts.overwrite)?;
-        entry.unpack(&out_path)?;
+        // Refuse special Unix device nodes and FIFOs in untrusted archives.
+        if !(kind.is_file() || kind.is_gnu_sparse()) {
+            return Err(Error::other(format!(
+                "refusing to extract unsupported special tar entry '{name}' ({kind:?})"
+            )));
+        }
+
+        let mode = entry.header().mode().ok();
+        let mtime = entry.header().mtime().ok().map(|m| m as i64);
+
+        // Stream through `copy_watched_limited` so large tar entries support
+        // mid-file cancellation, progress updates, and Zip Bomb limits.
+        let mut out = create_file(&out_path, opts.overwrite)?;
+        let done_before = report.bytes_written;
+        let copied = copy_watched_limited(&mut entry, &mut out, &mut budget, &name, |so_far| {
+            progress(Progress {
+                current_path: name.clone(),
+                entries_done: idx,
+                entries_total: 0,
+                bytes_done: done_before + so_far,
+                bytes_total: 0,
+            })
+        });
+        drop(out);
+        let n = match copied {
+            Ok(n) => n,
+            Err(e) => {
+                let _ = std::fs::remove_file(&out_path);
+                return Err(e);
+            }
+        };
+        restore_tar_metadata(&out_path, mode, mtime);
         report.files_written += 1;
-        report.bytes_written += entry.size();
+        report.bytes_written += n;
         crate::formats::report(
             progress,
             Progress {
@@ -152,6 +181,21 @@ pub fn extract(
         )?;
     }
     Ok(report)
+}
+
+fn restore_tar_metadata(path: &Path, mode: Option<u32>, mtime: Option<i64>) {
+    #[cfg(unix)]
+    if let Some(mode) = mode {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode & 0o7777));
+    }
+    #[cfg(not(unix))]
+    let _ = mode;
+
+    if let Some(secs) = mtime {
+        let t = filetime::FileTime::from_unix_time(secs, 0);
+        let _ = filetime::set_file_times(path, t, t);
+    }
 }
 
 pub fn test(path: &Path, fmt: Format, _opts: &ListOptions, progress: ProgressFn) -> Result<TestReport> {

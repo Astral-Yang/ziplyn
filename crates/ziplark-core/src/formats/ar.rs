@@ -14,8 +14,8 @@
 use crate::encoding::NameDecoder;
 use crate::error::{Error, Result};
 use crate::formats::{
-    copy_watched, create_file, ensure_parent, prepare_dir, prepare_leaf, report, unpack_link,
-    DestGuard,
+    copy_watched_limited, create_file, ensure_parent, prepare_dir, report, unpack_link, DestGuard,
+    ExtractBudget,
 };
 use crate::model::*;
 use crate::{ExtractOptions, ListOptions, ProgressFn, ReadOptions};
@@ -280,6 +280,7 @@ pub fn extract(
     std::fs::create_dir_all(&opts.dest)?;
     let selector = opts.selector();
     let mut guard = DestGuard::new(&opts.dest);
+    let mut budget = ExtractBudget::new(opts.limits);
     let mut report_out = ExtractReport {
         files_written: 0,
         dirs_created: 0,
@@ -315,6 +316,7 @@ pub fn extract(
                     continue;
                 }
                 idx += 1;
+                budget.record_entry(&name)?;
                 let out_path = guard.join(&name)?;
                 let kind = entry.header().entry_type();
                 if kind.is_dir() {
@@ -344,10 +346,36 @@ pub fn extract(
                     report_out.files_written += 1;
                     continue;
                 }
-                prepare_leaf(&out_path, opts.overwrite)?;
-                entry.unpack(&out_path)?;
+                if !(kind.is_file() || kind.is_gnu_sparse()) {
+                    return Err(Error::other(format!(
+                        "refusing to extract unsupported special deb/tar entry '{name}' ({kind:?})"
+                    )));
+                }
+                let mode = entry.header().mode().ok();
+                let mtime = entry.header().mtime().ok().map(|m| m as i64);
+                let mut out = create_file(&out_path, opts.overwrite)?;
+                let done_before = report_out.bytes_written;
+                let copied =
+                    copy_watched_limited(&mut entry, &mut out, &mut budget, &name, |so_far| {
+                        progress(Progress {
+                            current_path: name.clone(),
+                            entries_done: idx,
+                            entries_total: 0,
+                            bytes_done: done_before + so_far,
+                            bytes_total: 0,
+                        })
+                    });
+                drop(out);
+                let n = match copied {
+                    Ok(n) => n,
+                    Err(e) => {
+                        let _ = std::fs::remove_file(&out_path);
+                        return Err(e);
+                    }
+                };
+                restore_metadata(&out_path, mode, mtime);
                 report_out.files_written += 1;
-                report_out.bytes_written += entry.size();
+                report_out.bytes_written += n;
                 report(
                     progress,
                     Progress {
@@ -366,22 +394,31 @@ pub fn extract(
             if !selector.matches(&m.name) {
                 continue;
             }
+            budget.record_entry(&m.name)?;
             let out_path = guard.join(&m.name)?;
             ensure_parent(&out_path)?;
             let mut out = create_file(&out_path, opts.overwrite)?;
             f.seek(SeekFrom::Start(m.data_offset))?;
             let mut reader = (&mut f).take(m.size);
             let done_before = report_out.bytes_written;
-            let n = copy_watched(&mut reader, &mut out, |so_far| {
-                progress(Progress {
-                    current_path: m.name.clone(),
-                    entries_done: i as u64 + 1,
-                    entries_total: total,
-                    bytes_done: done_before + so_far,
-                    bytes_total: 0,
-                })
-            })?;
+            let copied =
+                copy_watched_limited(&mut reader, &mut out, &mut budget, &m.name, |so_far| {
+                    progress(Progress {
+                        current_path: m.name.clone(),
+                        entries_done: i as u64 + 1,
+                        entries_total: total,
+                        bytes_done: done_before + so_far,
+                        bytes_total: 0,
+                    })
+                });
             drop(out);
+            let n = match copied {
+                Ok(n) => n,
+                Err(e) => {
+                    let _ = std::fs::remove_file(&out_path);
+                    return Err(e);
+                }
+            };
             restore_metadata(&out_path, m.mode, m.mtime);
             report_out.files_written += 1;
             report_out.bytes_written += n;

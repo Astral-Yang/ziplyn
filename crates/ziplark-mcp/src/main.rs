@@ -590,6 +590,7 @@ fn call_extract(args: &Value) -> Result<String, String> {
         keep_broken: args.get("keep_broken").and_then(|v| v.as_bool()).unwrap_or(false),
         smart: args.get("smart").and_then(|v| v.as_bool()).unwrap_or(false),
         encoding: opt_str(args, "encoding"),
+        limits: ziplark_core::ExtractLimits::default(),
     };
     let report = extract(path, &opts, None).map_err(|e| e.to_string())?;
 

@@ -87,6 +87,46 @@ impl Default for ReadOptions {
     }
 }
 
+/// Default total uncompressed byte ceiling per extraction (64 GiB).
+pub const DEFAULT_MAX_EXTRACT_BYTES: u64 = 64 * 1024 * 1024 * 1024;
+/// Default per-file uncompressed byte ceiling per extraction (32 GiB).
+pub const DEFAULT_MAX_FILE_BYTES: u64 = 32 * 1024 * 1024 * 1024;
+/// Default maximum number of entries extracted in a single operation.
+pub const DEFAULT_MAX_EXTRACT_ENTRIES: u64 = 1_000_000;
+
+/// Resource ceilings enforced during extraction to mitigate Zip Bombs and
+/// runaway archive expansion across all archive backends.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ExtractLimits {
+    /// Maximum cumulative uncompressed bytes written during one extraction (`None` = unlimited).
+    pub max_total_bytes: Option<u64>,
+    /// Maximum uncompressed bytes written for a single entry (`None` = unlimited).
+    pub max_file_bytes: Option<u64>,
+    /// Maximum number of entries (files, dirs, links) processed (`None` = unlimited).
+    pub max_entries: Option<u64>,
+}
+
+impl Default for ExtractLimits {
+    fn default() -> Self {
+        Self {
+            max_total_bytes: Some(DEFAULT_MAX_EXTRACT_BYTES),
+            max_file_bytes: Some(DEFAULT_MAX_FILE_BYTES),
+            max_entries: Some(DEFAULT_MAX_EXTRACT_ENTRIES),
+        }
+    }
+}
+
+impl ExtractLimits {
+    /// Disable all extraction size/count limits (use only for trusted archives).
+    pub fn unlimited() -> Self {
+        Self {
+            max_total_bytes: None,
+            max_file_bytes: None,
+            max_entries: None,
+        }
+    }
+}
+
 /// Options for extracting an archive.
 #[derive(Debug, Clone)]
 pub struct ExtractOptions {
@@ -116,6 +156,8 @@ pub struct ExtractOptions {
     pub smart: bool,
     /// Optional explicit filename encoding override (e.g. `"gbk"`, `"shift_jis"`).
     pub encoding: Option<String>,
+    /// Safety limits enforced across every archive backend (Zip Bomb protection).
+    pub limits: ExtractLimits,
 }
 
 impl ExtractOptions {
@@ -129,6 +171,7 @@ impl ExtractOptions {
             keep_broken: false,
             smart: false,
             encoding: None,
+            limits: ExtractLimits::default(),
         }
     }
 

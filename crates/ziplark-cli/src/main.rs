@@ -317,6 +317,7 @@ fn cmd_extract(args: &[String]) -> anyhow::Result<ExitCode> {
         include: p.include,
         smart: p.smart,
         encoding: p.encoding,
+        limits: ziplark_core::ExtractLimits::default(),
     };
     let mut pr = progress_printer();
     let report = extract(&path, &opts, Some(&mut pr))?;

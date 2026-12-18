@@ -1,7 +1,7 @@
 use crate::error::{Error, Result};
 use crate::formats::{
-    collect_inputs, copy_watched, create_file, create_symlink, ensure_parent, prepare_dir,
-    prepare_leaf, read_bounded, report, DestGuard, InputKind,
+    collect_inputs, copy_watched, copy_watched_limited, create_file, create_symlink, ensure_parent,
+    prepare_dir, prepare_leaf, read_bounded, report, DestGuard, ExtractBudget, InputKind,
 };
 use crate::model::*;
 use crate::volumes::{VolumeReader, VolumeSet};
@@ -220,6 +220,7 @@ pub fn extract(path: &Path, opts: &ExtractOptions, progress: ProgressFn) -> Resu
     let mut first_error: Option<Error> = None;
     let mut idx = 0u64;
     let mut guard = DestGuard::new(&opts.dest);
+    let mut budget = ExtractBudget::new(opts.limits);
 
     reader
         .for_each_entries(|entry, rd| {
@@ -230,6 +231,10 @@ pub fn extract(path: &Path, opts: &ExtractOptions, progress: ProgressFn) -> Resu
                     std::io::copy(rd, &mut std::io::sink())?;
                 }
                 return Ok(true);
+            }
+            if let Err(e) = budget.record_entry(&name) {
+                first_error = Some(e);
+                return Ok(false);
             }
             // Funnel through the shared extraction guard.
             let out_path = match guard.join(&name) {
@@ -293,15 +298,16 @@ pub fn extract(path: &Path, opts: &ExtractOptions, progress: ProgressFn) -> Resu
                 inner: rd,
                 read_failed: false,
             };
-            let copied = copy_watched(&mut tracked, &mut out, |so_far| {
-                progress(Progress {
-                    current_path: name.clone(),
-                    entries_done: idx,
-                    entries_total: 0,
-                    bytes_done: done_before + so_far,
-                    bytes_total: 0,
-                })
-            });
+            let copied =
+                copy_watched_limited(&mut tracked, &mut out, &mut budget, &name, |so_far| {
+                    progress(Progress {
+                        current_path: name.clone(),
+                        entries_done: idx,
+                        entries_total: 0,
+                        bytes_done: done_before + so_far,
+                        bytes_total: 0,
+                    })
+                });
             drop(out);
             match copied {
                 Ok(n) => {

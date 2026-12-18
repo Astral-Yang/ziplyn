@@ -24,7 +24,9 @@ mod raw;
 mod volumes;
 
 use crate::error::{Error, Result};
-use crate::formats::{ensure_parent, prepare_dir, prepare_leaf, unpack_link, DestGuard};
+use crate::formats::{
+    ensure_parent, prepare_dir, prepare_leaf, unpack_link, DestGuard, ExtractBudget,
+};
 use crate::model::*;
 use crate::{ExtractOptions, ListOptions, ProgressFn, ReadOptions};
 use raw::{Archive, LinkKind, Mode};
@@ -178,6 +180,7 @@ pub fn extract(path: &Path, opts: &ExtractOptions, progress: ProgressFn) -> Resu
         partial: Vec::new(),
     };
     let mut guard = DestGuard::new(&opts.dest);
+    let mut budget = ExtractBudget::new(opts.limits);
     let mut archive = Archive::open(
         &first,
         Mode::Process,
@@ -206,6 +209,10 @@ pub fn extract(path: &Path, opts: &ExtractOptions, progress: ProgressFn) -> Resu
         if !selector.matches(&entry.name) {
             archive.skip()?;
             continue;
+        }
+
+        if let Err(e) = budget.record_entry(&entry.name) {
+            return Err(e);
         }
 
         // Nothing the guard rejects is handed to libunrar at all, so a refused
@@ -265,6 +272,9 @@ pub fn extract(path: &Path, opts: &ExtractOptions, progress: ProgressFn) -> Resu
             continue;
         }
 
+        // Enforce per-file and cumulative Zip Bomb ceilings before handing off to libunrar.
+        budget.check_entry_bytes(&entry.name, entry.size)?;
+
         // libunrar opens the destination itself, so a symlink sitting at the
         // leaf has to be cleared here rather than at the point of writing —
         // otherwise the write follows it out of the destination.
@@ -277,6 +287,7 @@ pub fn extract(path: &Path, opts: &ExtractOptions, progress: ProgressFn) -> Resu
         match archive.extract_to(&out_path) {
             Ok(()) => {
                 guard.forget(&out_path);
+                budget.commit_bytes(entry.size);
                 report.files_written += 1;
                 report.bytes_written += entry.size;
                 restore_metadata(&out_path, &entry);

@@ -1,5 +1,5 @@
 //! OS file-manager right-click integration (`Extract here` / `Compress to ZIP`),
-//! shared by both the `ziplark` CLI and the Ziplark desktop app.
+//! shared by the Ziplyn desktop app and `ziplark` CLI.
 //!
 //! Per platform:
 //!   • macOS   — Automator Quick Actions (Services) in `~/Library/Services`
@@ -62,6 +62,7 @@ pub fn extract_here_batch(
             keep_broken,
             smart: false,
             encoding: None,
+            limits: crate::ExtractLimits::default(),
         };
         match extract(path, &opts, None) {
             Ok(r) => reports.push(r),
@@ -70,11 +71,11 @@ pub fn extract_here_batch(
     }
 
     if errors.is_empty() {
-        notify("Ziplark", &format!("Extracted {} archive(s)", reports.len()));
+        notify("Ziplyn", &format!("Extracted {} archive(s)", reports.len()));
         Ok(reports)
     } else {
         let msg = errors.join("; ");
-        notify("Ziplark — extract failed", &msg);
+        notify("Ziplyn — extract failed", &msg);
         Err(Error::other(msg))
     }
 }
@@ -109,7 +110,7 @@ pub fn compress_zip_batch(
     };
     let report = create(&out, &inputs, &opts, None)?;
     notify(
-        "Ziplark",
+        "Ziplyn",
         &format!(
             "Created {}",
             out.file_name().and_then(|s| s.to_str()).unwrap_or("archive")
@@ -171,8 +172,10 @@ mod imp {
     use std::fs;
     use std::path::{Path, PathBuf};
 
-    const EXTRACT_WF: &str = "Extract here with Ziplark.workflow";
-    const COMPRESS_WF: &str = "Compress to ZIP with Ziplark.workflow";
+    const EXTRACT_WF: &str = "Extract here with Ziplyn.workflow";
+    const COMPRESS_WF: &str = "Compress to ZIP with Ziplyn.workflow";
+    const LEGACY_EXTRACT_WF: &str = "Extract here with Ziplark.workflow";
+    const LEGACY_COMPRESS_WF: &str = "Compress to ZIP with Ziplark.workflow";
 
     fn services_dir() -> Result<PathBuf> {
         let home = std::env::var("HOME").map_err(|_| Error::other("HOME is not set"))?;
@@ -287,13 +290,13 @@ mod imp {
         let dir = services_dir()?;
         write_workflow(
             &dir.join(EXTRACT_WF),
-            "Extract here with Ziplark",
+            "Extract here with Ziplyn",
             "public.data",
             &format!("\"{bin}\" extract-here \"$@\""),
         )?;
         write_workflow(
             &dir.join(COMPRESS_WF),
-            "Compress to ZIP with Ziplark",
+            "Compress to ZIP with Ziplyn",
             "public.item",
             &format!("\"{bin}\" compress-zip \"$@\""),
         )?;
@@ -303,7 +306,7 @@ mod imp {
 
     pub fn uninstall() -> Result<()> {
         let dir = services_dir()?;
-        for wf in [EXTRACT_WF, COMPRESS_WF] {
+        for wf in [EXTRACT_WF, COMPRESS_WF, LEGACY_EXTRACT_WF, LEGACY_COMPRESS_WF] {
             let p = dir.join(wf);
             if p.exists() {
                 fs::remove_dir_all(&p)?;
@@ -341,8 +344,10 @@ mod imp {
         ".whl", ".nupkg", ".crx", ".cbz", ".cbr", ".cb7", ".z01", ".001", ".r00", ".r01", ".r02",
         ".r03", ".r04", ".r05", ".r06", ".r07", ".r08", ".r09",
     ];
-    const EXTRACT_VERB: &str = "Ziplark.Extract";
-    const COMPRESS_VERB: &str = "Ziplark.Compress";
+    const EXTRACT_VERB: &str = "Ziplyn.Extract";
+    const COMPRESS_VERB: &str = "Ziplyn.Compress";
+    const LEGACY_EXTRACT_VERB: &str = "Ziplark.Extract";
+    const LEGACY_COMPRESS_VERB: &str = "Ziplark.Compress";
 
     fn reg_add(key: &str, value_name: Option<&str>, data: &str) -> Result<()> {
         let mut c = Command::new("reg");
@@ -373,7 +378,7 @@ mod imp {
             let base = format!(
                 "HKCU\\Software\\Classes\\SystemFileAssociations\\{ext}\\shell\\{EXTRACT_VERB}"
             );
-            reg_add(&base, None, "Extract here with Ziplark")?;
+            reg_add(&base, None, "Extract here with Ziplyn")?;
             reg_add(&base, Some("Icon"), &bin)?;
             reg_add(
                 &format!("{base}\\command"),
@@ -383,7 +388,7 @@ mod imp {
         }
         for root in ["*", "Directory"] {
             let base = format!("HKCU\\Software\\Classes\\{root}\\shell\\{COMPRESS_VERB}");
-            reg_add(&base, None, "Compress to ZIP with Ziplark")?;
+            reg_add(&base, None, "Compress to ZIP with Ziplyn")?;
             reg_add(&base, Some("Icon"), &bin)?;
             reg_add(
                 &format!("{base}\\command"),
@@ -396,14 +401,18 @@ mod imp {
 
     pub fn uninstall() -> Result<()> {
         for ext in EXTS {
-            reg_delete(&format!(
-                "HKCU\\Software\\Classes\\SystemFileAssociations\\{ext}\\shell\\{EXTRACT_VERB}"
-            ));
+            for verb in [EXTRACT_VERB, LEGACY_EXTRACT_VERB] {
+                reg_delete(&format!(
+                    "HKCU\\Software\\Classes\\SystemFileAssociations\\{ext}\\shell\\{verb}"
+                ));
+            }
         }
         for root in ["*", "Directory"] {
-            reg_delete(&format!(
-                "HKCU\\Software\\Classes\\{root}\\shell\\{COMPRESS_VERB}"
-            ));
+            for verb in [COMPRESS_VERB, LEGACY_COMPRESS_VERB] {
+                reg_delete(&format!(
+                    "HKCU\\Software\\Classes\\{root}\\shell\\{verb}"
+                ));
+            }
         }
         Ok(())
     }
@@ -456,41 +465,47 @@ application/vnd.debian.binary-package;application/x-rpm;application/x-cpio;appli
 
     pub fn install() -> Result<()> {
         let bin = current_exe_string()?;
+        let desktop_bin = super::quote_desktop_exec(&bin);
+        let shell_bin = super::quote_posix_shell(&bin);
         let kde = kde_dir();
         fs::create_dir_all(&kde)?;
         fs::write(
-            kde.join("ziplark-extract.desktop"),
+            kde.join("ziplyn-extract.desktop"),
             format!(
                 "[Desktop Entry]\nType=Service\nServiceTypes=KonqPopupMenu/Plugin\n\
-MimeType={ARCHIVE_MIMES}\nActions=ziplarkExtract;\nX-KDE-Priority=TopLevel\n\n\
-[Desktop Action ziplarkExtract]\nName=Extract here with Ziplark\nIcon=ziplark\n\
-Exec={bin} extract-here %F\n"
+MimeType={ARCHIVE_MIMES}\nActions=ziplynExtract;\nX-KDE-Priority=TopLevel\n\n\
+[Desktop Action ziplynExtract]\nName=Extract here with Ziplyn\nIcon=ziplyn\n\
+Exec={desktop_bin} extract-here %F\n"
             ),
         )?;
         fs::write(
-            kde.join("ziplark-compress.desktop"),
+            kde.join("ziplyn-compress.desktop"),
             format!(
                 "[Desktop Entry]\nType=Service\nServiceTypes=KonqPopupMenu/Plugin\n\
-MimeType=all/allfiles;inode/directory;\nActions=ziplarkCompress;\nX-KDE-Priority=TopLevel\n\n\
-[Desktop Action ziplarkCompress]\nName=Compress to ZIP with Ziplark\nIcon=ziplark\n\
-Exec={bin} compress-zip %F\n"
+MimeType=all/allfiles;inode/directory;\nActions=ziplynCompress;\nX-KDE-Priority=TopLevel\n\n\
+[Desktop Action ziplynCompress]\nName=Compress to ZIP with Ziplyn\nIcon=ziplyn\n\
+Exec={desktop_bin} compress-zip %F\n"
             ),
         )?;
 
         let naut = nautilus_dir();
         fs::create_dir_all(&naut)?;
         write_script(
-            &naut.join("Extract here with Ziplark"),
+            &naut.join("Extract here with Ziplyn"),
             &format!(
-                "#!/usr/bin/env bash\nIFS=$'\\n'\nexec {bin} extract-here \
-$NAUTILUS_SCRIPT_SELECTED_FILE_PATHS\n"
+                "#!/usr/bin/env bash\nset -euo pipefail\nargs=()\n\
+while IFS= read -r line; do\n  [ -n \"$line\" ] && args+=(\"$line\")\ndone <<< \"${{NAUTILUS_SCRIPT_SELECTED_FILE_PATHS:-}}\"\n\
+[ ${{#args[@]}} -gt 0 ] || exit 0\n\
+exec {shell_bin} extract-here \"${{args[@]}}\"\n"
             ),
         )?;
         write_script(
-            &naut.join("Compress to ZIP with Ziplark"),
+            &naut.join("Compress to ZIP with Ziplyn"),
             &format!(
-                "#!/usr/bin/env bash\nIFS=$'\\n'\nexec {bin} compress-zip \
-$NAUTILUS_SCRIPT_SELECTED_FILE_PATHS\n"
+                "#!/usr/bin/env bash\nset -euo pipefail\nargs=()\n\
+while IFS= read -r line; do\n  [ -n \"$line\" ] && args+=(\"$line\")\ndone <<< \"${{NAUTILUS_SCRIPT_SELECTED_FILE_PATHS:-}}\"\n\
+[ ${{#args[@]}} -gt 0 ] || exit 0\n\
+exec {shell_bin} compress-zip \"${{args[@]}}\"\n"
             ),
         )?;
         Ok(())
@@ -506,6 +521,10 @@ $NAUTILUS_SCRIPT_SELECTED_FILE_PATHS\n"
 
     pub fn uninstall() -> Result<()> {
         for p in [
+            kde_dir().join("ziplyn-extract.desktop"),
+            kde_dir().join("ziplyn-compress.desktop"),
+            nautilus_dir().join("Extract here with Ziplyn"),
+            nautilus_dir().join("Compress to ZIP with Ziplyn"),
             kde_dir().join("ziplark-extract.desktop"),
             kde_dir().join("ziplark-compress.desktop"),
             nautilus_dir().join("Extract here with Ziplark"),
@@ -519,8 +538,8 @@ $NAUTILUS_SCRIPT_SELECTED_FILE_PATHS\n"
     }
 
     pub fn status() -> Result<ShellStatus> {
-        let kde = kde_dir().join("ziplark-extract.desktop").exists();
-        let naut = nautilus_dir().join("Extract here with Ziplark").exists();
+        let kde = kde_dir().join("ziplyn-extract.desktop").exists();
+        let naut = nautilus_dir().join("Extract here with Ziplyn").exists();
         Ok(ShellStatus {
             supported: true,
             installed: kde && naut,
@@ -551,5 +570,70 @@ mod imp {
             platform: "unsupported",
             details: Vec::new(),
         })
+    }
+}
+
+/// Quote an executable path for a Freedesktop `.desktop` `Exec=` key.
+///
+/// Per the Desktop Entry Specification, reserved characters inside double quotes
+/// (`"`, `` ` ``, `$`, `\`) must be backslash-escaped, and literal `%` doubled as `%%`.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn quote_desktop_exec(arg: &str) -> String {
+    let mut out = String::with_capacity(arg.len() + 2);
+    out.push('"');
+    for ch in arg.chars() {
+        match ch {
+            '\\' | '"' | '$' | '`' => {
+                out.push('\\');
+                out.push(ch);
+            }
+            '%' => out.push_str("%%"),
+            _ => out.push(ch),
+        }
+    }
+    out.push('"');
+    out
+}
+
+/// Quote an argument safely for POSIX `/bin/sh` / `bash` using single quotes.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn quote_posix_shell(arg: &str) -> String {
+    let mut out = String::with_capacity(arg.len() + 2);
+    out.push('\'');
+    for ch in arg.chars() {
+        if ch == '\'' {
+            out.push_str("'\\''");
+        } else {
+            out.push(ch);
+        }
+    }
+    out.push('\'');
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{quote_desktop_exec, quote_posix_shell};
+
+    #[test]
+    fn desktop_exec_quoting_handles_spaces_and_special_chars() {
+        assert_eq!(quote_desktop_exec("/usr/bin/ziplyn"), "\"/usr/bin/ziplyn\"");
+        assert_eq!(
+            quote_desktop_exec("/opt/My Apps/ziplyn$100%/bin"),
+            "\"/opt/My Apps/ziplyn\\$100%%/bin\""
+        );
+        assert_eq!(
+            quote_desktop_exec("/tmp/a\"b`c\\d"),
+            "\"/tmp/a\\\"b\\`c\\\\d\""
+        );
+    }
+
+    #[test]
+    fn posix_shell_quoting_handles_spaces_and_single_quotes() {
+        assert_eq!(quote_posix_shell("/usr/bin/ziplyn"), "'/usr/bin/ziplyn'");
+        assert_eq!(
+            quote_posix_shell("/opt/Alice's Apps/ziplyn $(id)"),
+            "'/opt/Alice'\\''s Apps/ziplyn $(id)'"
+        );
     }
 }

@@ -26,6 +26,9 @@ pub enum Error {
     #[error("refusing to extract entry outside destination (path traversal): {0}")]
     PathTraversal(String),
 
+    #[error("extraction stopped by safety resource limit: {0}")]
+    ResourceLimit(String),
+
     #[error("creating this format is not supported (it is proprietary or read-only): {0}")]
     CreateUnsupported(String),
 

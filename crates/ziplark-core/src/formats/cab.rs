@@ -6,7 +6,9 @@
 
 use crate::encoding::NameDecoder;
 use crate::error::{Error, Result};
-use crate::formats::{copy_watched, create_file, ensure_parent, report, DestGuard};
+use crate::formats::{
+    copy_watched_limited, create_file, ensure_parent, report, DestGuard, ExtractBudget,
+};
 use crate::model::*;
 use crate::{ExtractOptions, ListOptions, ProgressFn, ReadOptions};
 use std::fs::File;
@@ -294,6 +296,7 @@ pub fn extract(path: &Path, opts: &ExtractOptions, progress: ProgressFn) -> Resu
     std::fs::create_dir_all(&opts.dest)?;
     let selector = opts.selector();
     let mut guard = DestGuard::new(&opts.dest);
+    let mut budget = ExtractBudget::new(opts.limits);
 
     let total = cab.files.len() as u64;
     let bytes_total: u64 = cab.files.iter().map(|c| c.size as u64).sum();
@@ -337,21 +340,30 @@ pub fn extract(path: &Path, opts: &ExtractOptions, progress: ProgressFn) -> Resu
             )));
         }
 
+        budget.record_entry(&cf.name)?;
         let out_path = guard.join(&cf.name)?;
         ensure_parent(&out_path)?;
         let mut out = create_file(&out_path, opts.overwrite)?;
         let mut slice = Cursor::new(&folder_buf[start..end]);
         let done_before = report_out.bytes_written;
-        let n = copy_watched(&mut slice, &mut out, |so_far| {
-            progress(Progress {
-                current_path: cf.name.clone(),
-                entries_done: i as u64 + 1,
-                entries_total: total,
-                bytes_done: done_before + so_far,
-                bytes_total,
-            })
-        })?;
+        let copied =
+            copy_watched_limited(&mut slice, &mut out, &mut budget, &cf.name, |so_far| {
+                progress(Progress {
+                    current_path: cf.name.clone(),
+                    entries_done: i as u64 + 1,
+                    entries_total: total,
+                    bytes_done: done_before + so_far,
+                    bytes_total,
+                })
+            });
         drop(out);
+        let n = match copied {
+            Ok(n) => n,
+            Err(e) => {
+                let _ = std::fs::remove_file(&out_path);
+                return Err(e);
+            }
+        };
         restore_metadata(&out_path, cf.readonly, cf.mtime);
         report_out.files_written += 1;
         report_out.bytes_written += n;
