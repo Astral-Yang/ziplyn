@@ -3,6 +3,8 @@ fn main() {
     println!("cargo:rerun-if-changed=../../packaging/icons/icon.ico");
     #[cfg(windows)]
     if std::env::var_os("CARGO_CFG_WINDOWS").is_some() {
-        let _ = embed_resource::compile("ziplyn.rc", embed_resource::NONE);
+        embed_resource::compile("ziplyn.rc", embed_resource::NONE)
+            .manifest_optional()
+            .unwrap();
     }
 }
