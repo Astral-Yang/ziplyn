@@ -26,6 +26,8 @@
 [CmdletBinding()]
 param(
     [string]$BinDir = "target/release",
+    # GUI binary filename to inspect & launch (defaults to ziplyn.exe).
+    [string]$GuiBin = "ziplyn.exe",
     # Skip the windowed launch (useful in a session with no desktop).
     [switch]$SkipGui
 )
@@ -192,7 +194,7 @@ function Test-Imports {
 # ---------------------------------------------------------------------------
 $root   = Split-Path $PSScriptRoot -Parent
 $bin    = Join-Path $root $BinDir
-$gui    = Join-Path $bin 'ziplark-gui.exe'
+$gui    = Join-Path $bin $GuiBin
 $cli    = Join-Path $bin 'ziplark.exe'
 $mcp    = Join-Path $bin 'ziplark-mcp.exe'
 
@@ -288,7 +290,7 @@ Section "4. GUI launches"
 if ($SkipGui) {
     Write-Host "  skipped (-SkipGui)" -ForegroundColor Yellow
 } elseif (-not (Test-Path $gui)) {
-    Fail "ziplark-gui.exe not built"
+    Fail "$GuiBin not built"
 } else {
     try {
         $proc = Start-Process -FilePath $gui -PassThru
@@ -297,12 +299,12 @@ if ($SkipGui) {
         if ($proc.HasExited) {
             $code = $proc.ExitCode
             if ($code -eq -1073741515) {
-                Fail "ziplark-gui.exe died with STATUS_DLL_NOT_FOUND (-1073741515) -- the winget failure is NOT fixed"
+                Fail "$GuiBin died with STATUS_DLL_NOT_FOUND (-1073741515) -- missing runtime DLL"
             } else {
-                Fail "ziplark-gui.exe exited early with code $code (0x{0:X8})" -f $code
+                Fail "$GuiBin exited early with code $code (0x{0:X8})" -f $code
             }
         } else {
-            Pass "ziplark-gui.exe still running after 10s (pid $($proc.Id))"
+            Pass "$GuiBin still running after 10s (pid $($proc.Id))"
             $proc.Kill()
             $proc.WaitForExit(5000) | Out-Null
         }

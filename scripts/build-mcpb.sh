@@ -70,8 +70,8 @@ manifest["version"] = version
 json.dump(manifest, open(dst, "w"), indent=2, ensure_ascii=False)
 PY
 
-cp "$repo/assets/icon.png" "$stage/icon.png" 2>/dev/null || cp "$repo/web/icon.png" "$stage/icon.png"
-cp "$repo/LICENSE" "$repo/THIRD_PARTY_LICENSES.md" "$stage/"
+cp "$repo/assets/icon.png" "$stage/icon.png"
+cp "$repo/LICENSE" "$repo/NOTICE" "$repo/THIRD_PARTY_LICENSES.md" "$stage/"
 
 mkdir -p "$out_dir"
 out="$out_dir/ziplark-mcp-$version.mcpb"
