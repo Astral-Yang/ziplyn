@@ -16,8 +16,10 @@ fn main() {
         let minor = nums.next().unwrap_or(0);
         let patch = nums.next().unwrap_or(0);
         let defines = [
-            format!("VER_NUM={major},{minor},{patch},0"),
-            format!("VER_STR=\"{ver}\""),
+            format!("VER_MAJOR={major}"),
+            format!("VER_MINOR={minor}"),
+            format!("VER_PATCH={patch}"),
+            format!("VER_STR={ver}"),
         ];
         embed_resource::compile("ziplyn.rc", &defines)
             .manifest_optional()
