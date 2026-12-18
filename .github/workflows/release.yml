@@ -1,59 +1,78 @@
 name: Release
-# Builds and attaches downloadable artifacts to a GitHub release:
-#   • CLI + MCP binaries for Linux, Windows, Intel-Mac and Apple-Silicon
-#   • Desktop installers for Linux (.deb/.AppImage) and Windows (.msi/.exe)
-# The macOS desktop app (.dmg) is built, signed and *notarized* on the
-# maintainer's Mac (see scripts/release-macos.sh) and uploaded separately.
+# Pure-Rust CPUI release workflow (zero Tauri / WebView2 / WebKitGTK / Node.js).
 on:
   push:
     tags: ["v*"]
   workflow_dispatch:
     inputs:
-      tag:
-        description: "Existing tag to build and attach artifacts to (e.g. v0.1.0)"
+      version:
+        description: "Release version (e.g. 1.0.0)"
         required: true
+        default: "1.0.0"
 
 permissions:
   contents: write
-  # The mcpb job authenticates to the MCP registry with an OIDC token rather
-  # than a stored secret.
-  id-token: write
 
 jobs:
-  create-release:
+  meta:
     runs-on: ubuntu-latest
     outputs:
-      tag: ${{ steps.tag.outputs.tag }}
+      tag: ${{ steps.v.outputs.tag }}
+      version: ${{ steps.v.outputs.version }}
     steps:
-      - uses: actions/checkout@v4
-      - id: tag
+      - id: v
         shell: bash
         run: |
           if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
-            echo "tag=${{ github.event.inputs.tag }}" >> "$GITHUB_OUTPUT"
+            ver="${{ github.event.inputs.version }}"
+            tag="v${ver#v}"
           else
-            echo "tag=${GITHUB_REF#refs/tags/}" >> "$GITHUB_OUTPUT"
+            tag="${GITHUB_REF#refs/tags/}"
+            ver="${tag#v}"
           fi
-      - name: Ensure release exists
-        uses: softprops/action-gh-release@v2
-        with:
-          tag_name: ${{ steps.tag.outputs.tag }}
-          name: Ziplark ${{ steps.tag.outputs.tag }}
-          draft: false
-          fail_on_unmatched_files: false
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          echo "version=$ver" >> "$GITHUB_OUTPUT"
 
-  cli:
-    needs: create-release
-    name: cli ${{ matrix.target }}
-    runs-on: ${{ matrix.os }}
+  linux:
+    needs: meta
+    name: package linux (deb + AppImage + CLI/MCP)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Install Linux CPUI build deps
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libfontconfig1-dev libdbus-1-dev libxkbcommon-dev libx11-dev libwayland-dev
+      - name: Build release binaries
+        run: cargo build --release -p ziplyn-desktop -p ziplark-cli -p ziplark-mcp
+      - name: Package .deb, AppImage/tarball, and CLI+MCP
+        run: |
+          VER="${{ needs.meta.outputs.version }}"
+          TAG="${{ needs.meta.outputs.tag }}"
+          bash packaging/linux/package-deb.sh target/release/ziplyn "$VER" dist
+          bash packaging/linux/package-appimage.sh target/release/ziplyn "$VER" dist
+          cli_dir="ziplyn-cli-${TAG}-x86_64-unknown-linux-gnu"
+          mkdir -p "$cli_dir"
+          cp target/release/ziplark target/release/ziplark-mcp README.md LICENSE NOTICE THIRD_PARTY_LICENSES.md "$cli_dir/"
+          tar czf "dist/${cli_dir}.tar.gz" "$cli_dir"
+          (cd dist && sha256sum * > SHA256SUMS-linux.txt)
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ziplyn-linux
+          path: dist/*
+
+  macos:
+    needs: meta
+    name: package macOS (${{ matrix.target }})
+    runs-on: macos-latest
     strategy:
       fail-fast: false
       matrix:
         include:
-          - { os: ubuntu-latest, target: x86_64-unknown-linux-gnu }
-          - { os: macos-latest, target: x86_64-apple-darwin }
-          - { os: macos-latest, target: aarch64-apple-darwin }
-          - { os: windows-latest, target: x86_64-pc-windows-msvc }
+          - { target: aarch64-apple-darwin, arch: arm64 }
+          - { target: x86_64-apple-darwin, arch: x64 }
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -62,153 +81,65 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           key: ${{ matrix.target }}
-      - name: Build CLI + MCP (release)
-        run: cargo build --release --target ${{ matrix.target }} -p ziplark-cli -p ziplark-mcp
-      - name: Package (unix)
-        if: matrix.os != 'windows-latest'
-        shell: bash
+      - name: Build release binaries
+        run: cargo build --release --target ${{ matrix.target }} -p ziplyn-desktop -p ziplark-cli -p ziplark-mcp
+      - name: Package .app/.dmg and CLI+MCP
         run: |
-          tag="${{ needs.create-release.outputs.tag }}"
-          dir="ziplark-${tag}-${{ matrix.target }}"
-          mkdir "$dir"
-          cp "target/${{ matrix.target }}/release/ziplark" \
-             "target/${{ matrix.target }}/release/ziplark-mcp" \
-             README.md LICENSE THIRD_PARTY_LICENSES.md "$dir/"
-          tar czf "$dir.tar.gz" "$dir"
-          shasum -a 256 "$dir.tar.gz" > "$dir.tar.gz.sha256"
-      - name: Clean-machine smoke test (windows)
-        if: matrix.os == 'windows-latest'
-        shell: pwsh
-        run: pwsh scripts/windows-smoke.ps1 -BinDir target/${{ matrix.target }}/release -SkipGui
-
-      - name: Package (windows)
-        if: matrix.os == 'windows-latest'
-        shell: pwsh
-        run: |
-          $tag = "${{ needs.create-release.outputs.tag }}"
-          $dir = "ziplark-$tag-${{ matrix.target }}"
-          New-Item -ItemType Directory -Path $dir | Out-Null
-          Copy-Item "target/${{ matrix.target }}/release/ziplark.exe",
-                    "target/${{ matrix.target }}/release/ziplark-mcp.exe",
-                    README.md, LICENSE, THIRD_PARTY_LICENSES.md $dir
-          Compress-Archive -Path $dir -DestinationPath "$dir.zip"
-          (Get-FileHash "$dir.zip" -Algorithm SHA256).Hash.ToLower() + "  $dir.zip" |
-            Out-File -Encoding ascii "$dir.zip.sha256"
-      - name: Upload to release
-        uses: softprops/action-gh-release@v2
+          VER="${{ needs.meta.outputs.version }}"
+          TAG="${{ needs.meta.outputs.tag }}"
+          bash packaging/macos/package-macos.sh "target/${{ matrix.target }}/release/ziplyn" "$VER" dist "${{ matrix.arch }}"
+          cli_dir="ziplyn-cli-${TAG}-${{ matrix.target }}"
+          mkdir -p "$cli_dir"
+          cp "target/${{ matrix.target }}/release/ziplark" "target/${{ matrix.target }}/release/ziplark-mcp" README.md LICENSE NOTICE THIRD_PARTY_LICENSES.md "$cli_dir/"
+          tar czf "dist/${cli_dir}.tar.gz" "$cli_dir"
+          (cd dist && shasum -a 256 * > "SHA256SUMS-macos-${{ matrix.arch }}.txt")
+      - uses: actions/upload-artifact@v4
         with:
-          tag_name: ${{ needs.create-release.outputs.tag }}
-          files: |
-            ziplark-*.tar.gz
-            ziplark-*.tar.gz.sha256
-            ziplark-*.zip
-            ziplark-*.zip.sha256
+          name: ziplyn-macos-${{ matrix.arch }}
+          path: dist/*
 
-  desktop:
-    needs: create-release
-    name: desktop ${{ matrix.os }}
-    runs-on: ${{ matrix.os }}
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - { os: ubuntu-latest, bundles: "deb,appimage", extraArgs: "" }
-          - { os: windows-latest, bundles: "msi,nsis", extraArgs: "--target x86_64-pc-windows-msvc" }
+  windows:
+    needs: meta
+    name: package windows (MSI + NSIS + portable zip)
+    runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc
       - uses: Swatinem/rust-cache@v2
-      - name: Install Linux webkit deps
-        if: matrix.os == 'ubuntu-latest'
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y libwebkit2gtk-4.1-dev libappindicator3-dev librsvg2-dev patchelf
-      # `tauri build` recompiles the GUI with the `custom-protocol` feature and
-      # overwrites whatever a plain `cargo build` produced, so smoke-testing a
-      # cargo-built exe would verify a binary we never ship. Do the tauri build
-      # here, verify *that* exe, and let tauri-action's own build below land on
-      # the same fingerprint (a cache hit) before it bundles and uploads.
-      - name: Build GUI + clean-machine smoke test (windows)
-        if: matrix.os == 'windows-latest'
+      - name: Build release binaries (+crt-static)
+        run: cargo build --release --target x86_64-pc-windows-msvc -p ziplyn-desktop -p ziplark-cli -p ziplark-mcp
+      - name: Clean-machine PE import smoke test
+        run: pwsh scripts/windows-smoke.ps1 -BinDir target/x86_64-pc-windows-msvc/release -GuiBin ziplyn.exe
+      - name: Package NSIS, WiX MSI, and portable ZIP
         shell: pwsh
         run: |
-          npm install -g @tauri-apps/cli@v2
-          cargo build --release --target x86_64-pc-windows-msvc -p ziplark-cli -p ziplark-mcp
-          tauri build --no-bundle --target x86_64-pc-windows-msvc
-          pwsh scripts/windows-smoke.ps1 -BinDir target/x86_64-pc-windows-msvc/release
+          $ver = "${{ needs.meta.outputs.version }}"
+          $tag = "${{ needs.meta.outputs.tag }}"
+          New-Item -ItemType Directory -Force -Path dist | Out-Null
 
-      - name: Build & upload desktop installers
-        uses: tauri-apps/tauri-action@v0
-        env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          $stage = "dist\ziplyn-$ver-windows-x64"
+          New-Item -ItemType Directory -Force -Path $stage | Out-Null
+          Copy-Item target\x86_64-pc-windows-msvc\release\ziplyn.exe,
+                    target\x86_64-pc-windows-msvc\release\ziplark.exe,
+                    target\x86_64-pc-windows-msvc\release\ziplark-mcp.exe,
+                    LICENSE, NOTICE, THIRD_PARTY_LICENSES.md, README.md $stage
+          Compress-Archive -Path $stage -DestinationPath "dist\Ziplyn-$ver-windows-x64-portable.zip" -Force
+          Remove-Item -Recurse -Force $stage
+
+          if (Get-Command makensis -ErrorAction SilentlyContinue) {
+            makensis "/DVERSION=$ver" "/DBIN_PATH=..\..\target\x86_64-pc-windows-msvc\release\ziplyn.exe" "/DOUT_FILE=..\..\dist\Ziplyn-$ver-x64-setup.exe" packaging\windows\ziplyn.nsi
+          }
+
+          dotnet tool install --global wix --version 5.*
+          wix build packaging\windows\ziplyn.wxs -d "Version=$ver" -d "BinPath=target\x86_64-pc-windows-msvc\release\ziplyn.exe" -o "dist\Ziplyn-$ver-x64.msi"
+
+          Get-ChildItem dist -File | ForEach-Object {
+            $h = (Get-FileHash $_.FullName -Algorithm SHA256).Hash.ToLower()
+            "$h  $($_.Name)"
+          } | Out-File -Encoding ascii dist\SHA256SUMS-windows.txt
+      - uses: actions/upload-artifact@v4
         with:
-          tagName: ${{ needs.create-release.outputs.tag }}
-          releaseName: Ziplark ${{ needs.create-release.outputs.tag }}
-          args: --bundles ${{ matrix.bundles }} ${{ matrix.extraArgs }}
-
-  # The MCP Bundle: one artifact carrying the server for all three platforms.
-  # It is how the official MCP registry accepts a compiled server — and being
-  # listed there is what feeds the MCP directories. Runs after the CLI jobs,
-  # since it packs the very binaries they published.
-  mcpb:
-    needs: [create-release, cli]
-    name: mcpb bundle
-    # macOS, because the bundle carries a universal macOS binary and `lipo`
-    # is what makes one.
-    runs-on: macos-latest
-    steps:
-      - uses: actions/checkout@v4
-      - name: Fetch the published CLI archives
-        env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: |
-          tag="${{ needs.create-release.outputs.tag }}"
-          mkdir -p dist
-          gh release download "$tag" --repo "$GITHUB_REPOSITORY" --dir dist \
-            --pattern "ziplark-$tag-*.tar.gz" --pattern "ziplark-$tag-*.zip"
-          ls -l dist
-      - name: Build the bundle
-        run: bash scripts/build-mcpb.sh dist dist/mcpb
-      - name: Upload to release
-        uses: softprops/action-gh-release@v2
-        with:
-          tag_name: ${{ needs.create-release.outputs.tag }}
-          files: |
-            dist/mcpb/*.mcpb
-            dist/mcpb/*.mcpb.sha256
-
-      # Then tell the official MCP registry about it. server.json in the repo
-      # points at whatever release it was last published for, so it is rewritten
-      # here from the bundle that was just built — the registry rejects an entry
-      # whose fileSha256 does not match what the URL serves.
-      - name: Point server.json at this release
-        run: |
-          tag="${{ needs.create-release.outputs.tag }}"
-          version="${tag#v}"
-          bundle="dist/mcpb/ziplark-mcp-$version.mcpb"
-          sha="$(shasum -a 256 "$bundle" | cut -d' ' -f1)"
-          python3 - "$version" "$tag" "$sha" <<'PY'
-          import json, sys
-          version, tag, sha = sys.argv[1:4]
-          manifest = json.load(open("server.json"))
-          manifest["version"] = version
-          pkg = manifest["packages"][0]
-          pkg["identifier"] = (
-              "https://github.com/zhitongblog/ziplark/releases/download/"
-              f"{tag}/ziplark-mcp-{version}.mcpb"
-          )
-          pkg["fileSha256"] = sha
-          json.dump(manifest, open("server.json", "w"), indent=2, ensure_ascii=False)
-          print(json.dumps(pkg, indent=2))
-          PY
-      - name: Install mcp-publisher
-        run: |
-          curl -fsSL "https://github.com/modelcontextprotocol/registry/releases/latest/download/mcp-publisher_$(uname -s | tr '[:upper:]' '[:lower:]')_$(uname -m | sed 's/x86_64/amd64/;s/aarch64/arm64/').tar.gz" | tar xz mcp-publisher
-      - name: Publish to the MCP registry
-        # Best-effort: the bundle is already attached to the release by now, and
-        # a registry hiccup should not turn a good release red. Re-runnable by
-        # hand with `mcp-publisher login github && mcp-publisher publish`.
-        continue-on-error: true
-        run: |
-          ./mcp-publisher login github-oidc
-          ./mcp-publisher publish server.json
+          name: ziplyn-windows
+          path: dist/*

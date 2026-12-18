@@ -5,15 +5,11 @@ on:
   pull_request:
 
 env:
-  # Windows work always names the target explicitly. Without --target, Cargo
-  # applies the crt-static rustflags from .cargo/config.toml to build scripts
-  # and proc-macros too; with it, they stay host-native and only the shipped
-  # artifacts get the static CRT.
   WIN_TARGET: x86_64-pc-windows-msvc
 
 jobs:
-  test:
-    name: test (${{ matrix.os }})
+  unix:
+    name: ziplyn (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
@@ -22,54 +18,43 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
       - uses: Swatinem/rust-cache@v2
-      - name: Test engine + CLI + MCP
-        run: cargo test -p ziplark-core -p ziplark-cli -p ziplark-mcp
-      - name: Build CLI + MCP (release)
-        run: cargo build --release -p ziplark-cli -p ziplark-mcp
-
-  desktop:
-    name: desktop build (${{ matrix.os }})
-    runs-on: ${{ matrix.os }}
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [ubuntu-latest, macos-latest]
-    steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
-      - name: Install Linux webkit deps
+      - name: Install Linux CPUI system libs (no WebKitGTK/Tauri)
         if: matrix.os == 'ubuntu-latest'
         run: |
           sudo apt-get update
-          sudo apt-get install -y libwebkit2gtk-4.1-dev libappindicator3-dev librsvg2-dev patchelf
-      - name: Build desktop app
-        run: cargo build -p ziplark-gui
+          sudo apt-get install -y libfontconfig1-dev libdbus-1-dev libxkbcommon-dev libx11-dev libwayland-dev
+      - name: Format check
+        run: cargo fmt -p ziplyn-desktop -- --check
+      - name: Clippy check (zero warnings)
+        run: cargo clippy -p ziplyn-desktop --all-targets --no-deps -- -D warnings
+      - name: Test engine + CLI + MCP + Ziplyn Desktop
+        run: cargo test -p ziplark-core -p ziplark-cli -p ziplark-mcp -p ziplyn-desktop
+      - name: Build release binaries
+        run: cargo build --release -p ziplyn-desktop -p ziplark-cli -p ziplark-mcp
+      - name: Verify Linux .deb packaging
+        if: matrix.os == 'ubuntu-latest'
+        run: |
+          bash packaging/linux/package-deb.sh target/release/ziplyn 1.0.0 dist
+          dpkg-deb --info dist/ziplyn_1.0.0_*.deb
 
-  # Windows gets its own job because it carries an extra obligation: the
-  # binaries must run on a *clean* Windows install. CI runners are not clean
-  # (they ship the VC++ redistributable), so scripts/windows-smoke.ps1 proves
-  # the property from the PE import tables instead of by running the binary.
-  # See microsoft/winget-pkgs#395332 for what happens when we don't.
   windows:
-    name: windows (clean-machine smoke)
+    name: ziplyn windows (+crt-static clean-machine smoke)
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: ${{ env.WIN_TARGET }}
+          components: clippy
       - uses: Swatinem/rust-cache@v2
-      - name: Test engine + CLI + MCP
-        run: cargo test --target ${{ env.WIN_TARGET }} -p ziplark-core -p ziplark-cli -p ziplark-mcp
-      # Build the GUI the way `tauri build` does (it recompiles with the
-      # `custom-protocol` feature), so the smoke test below inspects the same
-      # binary shape that ends up in the installers.
-      - name: Build GUI + CLI + MCP (release)
-        run: |
-          npm install -g @tauri-apps/cli@v2
-          cargo build --release --target ${{ env.WIN_TARGET }} -p ziplark-cli -p ziplark-mcp
-          tauri build --no-bundle --target ${{ env.WIN_TARGET }}
-      - name: Clean-machine smoke test
-        run: pwsh scripts/windows-smoke.ps1 -BinDir target/${{ env.WIN_TARGET }}/release
+      - name: Clippy check (Windows)
+        run: cargo clippy --target ${{ env.WIN_TARGET }} -p ziplyn-desktop --all-targets --no-deps -- -D warnings
+      - name: Test workspace (Windows)
+        run: cargo test --target ${{ env.WIN_TARGET }} -p ziplark-core -p ziplark-cli -p ziplark-mcp -p ziplyn-desktop
+      - name: Build Ziplyn + CLI + MCP (release, static CRT)
+        run: cargo build --release --target ${{ env.WIN_TARGET }} -p ziplyn-desktop -p ziplark-cli -p ziplark-mcp
+      - name: Clean-machine PE import & runtime smoke test
+        run: pwsh scripts/windows-smoke.ps1 -BinDir target/${{ env.WIN_TARGET }}/release -GuiBin ziplyn.exe
