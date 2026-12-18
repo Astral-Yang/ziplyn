@@ -3,6 +3,21 @@
 All notable changes to Ziplyn (forked from **Ziplark v0.7.0**, powered by `ziplark-core`) are documented here.
 This project adheres to [Semantic Versioning](https://semver.org).
 
+## [1.0.1] — 2026-12
+
+### Added
+- **Integrated Title Bar**: Merged window title bar and navigation toolbar into a single 42px row on Windows (retaining native DWM shadow, rounded corners, 8-edge resize, drag/Aero Snap, double-click maximize/restore, Windows 11 Snap Layouts `HTMAXBUTTON`, and red-hover close button) and macOS (`integrated_title_bar` with native traffic lights); removed duplicate brand header on Linux.
+- **Direct Row Drag-Out**: Drag any file or folder row directly out of the archive file list into Windows Explorer or other apps without manually staging first; self-drops back into the same window are cleanly ignored.
+- **Selective Per-Format Windows File Associations**: Check specific archive formats in Settings and apply registrations directly (immediately binding unclaimed formats while respecting Windows `UserChoice` protection).
+
+### Changed
+- **Left-Aligned Collapsible Folder Tree**: Rebuilt the archive sidebar as a left-aligned tree with indent guides, defaulting to level-1 expansion.
+- **Settings & Dialog Polish**: Widened Settings sheet with scrollbar clearance and increased section spacing, removed Safety Limits UI clutter, unified encoding selector height, and fixed modal dialog sizing & centered empty-state hint in full-text search, diff, and checksums dialogs.
+- **Complete zh-CN / en i18n**: Synced CPUI built-in `Locale` (`zh_cn`/`en`), added Windows UI language auto-detection, and localized remaining dropdowns, task status labels, file dialog titles, toasts, and confirmation dialogs.
+
+### Fixed
+- **Blank Second Window on Multi-Window Open**: Protected newly queued windows (`pending_open_windows`) from premature state pruning before the OS finishes opening them.
+
 ## [1.0.0] — 2026-12
 
 Built atop upstream **Ziplark v0.7.0** (`ziplark-core`, MIT) — with deep gratitude to the Ziplark project — Ziplyn v1.0.0 replaces the Tauri / WebView2 / WebKitGTK shell with a pure-Rust CPU-rendered **CPUI v0.4.0** desktop app.
