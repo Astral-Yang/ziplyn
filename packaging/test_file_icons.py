@@ -26,6 +26,27 @@ class FileIcons(unittest.TestCase):
                 logo = item.findtext("{*}Logo").replace("\\", "/")
                 self.assertEqual((stage / logo).read_bytes(), frames(ext)[256])
 
+    def test_msix_unplated_app_icons(self):
+        assets = ROOT / "windows/msix/Assets"
+        expected = {}
+        for size in (16, 24, 32, 48, 256):
+            expected[f"Square44x44Logo.targetsize-{size}_altform-unplated.png"] = (size, size)
+            expected[f"Square44x44Logo.targetsize-{size}_altform-lightunplated.png"] = (size, size)
+        expected["Square44x44Logo.scale-200.png"] = (88, 88)
+        expected["Square150x150Logo.scale-200.png"] = (300, 300)
+        expected["StoreLogo.scale-200.png"] = (100, 100)
+        for name, (exp_w, exp_h) in expected.items():
+            data = (assets / name).read_bytes()
+            self.assertEqual(data[:8], b"\x89PNG\r\n\x1a\n", name)
+            self.assertEqual(data[12:16], b"IHDR", name)
+            w, h, bit_depth, color_type = struct.unpack_from(">IIBB", data, 16)
+            self.assertEqual((w, h), (exp_w, exp_h), name)
+            self.assertEqual(bit_depth, 8, name)
+            self.assertEqual(color_type, 6, f"{name} must be RGBA")
+        script = (ROOT / "windows/msix/package-msix.ps1").read_text(encoding="utf-8")
+        self.assertIn("makepri.exe", script)
+        self.assertIn("resources.pri", script)
+
     def test_platform_mappings(self):
         crates = ROOT.parent / "crates"
         shell = (crates / "ziplark-core/src/shell_windows.rs").read_text(encoding="utf8")
