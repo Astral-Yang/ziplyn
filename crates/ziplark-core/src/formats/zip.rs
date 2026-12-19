@@ -3102,9 +3102,10 @@ mod tests {
 
         let (cg_w, cg_cb) = (cancel_gate.clone(), cancel_gate.clone());
         let (rm_f2, rm_s) = (f1_rm_gate.clone(), f1_rm_gate.clone());
-        let (pre_c, len_c, wr_c, req_c, rme_c, rmf_c) = (
+        let (pre_c, len_c, wr_c, wr_cb, req_c, rme_c, rmf_c) = (
             f1_prealloc_ok.clone(),
             f1_len_before_write.clone(),
+            f1_write_entered.clone(),
             f1_write_entered.clone(),
             cancel_requested.clone(),
             f1_rm_entered.clone(),
@@ -3134,6 +3135,7 @@ mod tests {
                             let (lk, cv) = &*cg_w;
                             let g = lk.lock().unwrap();
                             let _ = cv.wait_timeout_while(g, Duration::from_secs(2), |c| !*c);
+                            std::thread::sleep(Duration::from_millis(5));
                         }
                     }
                     None
@@ -3163,6 +3165,9 @@ mod tests {
                 };
                 crate::formats::with_worker_threads(4, || {
                     let mut cb = |_: Progress| {
+                        if !wr_cb.load(Ordering::Acquire) {
+                            return true;
+                        }
                         req_c.store(true, Ordering::Release);
                         let (lk, cv) = &*cg_cb;
                         *lk.lock().unwrap() = true;
@@ -3202,7 +3207,7 @@ mod tests {
         let (cg2_w, cg2_cb) = (cg2.clone(), cg2.clone());
         let (rm2_f2, rm2_s) = (f1_rm_clean.clone(), f1_rm_clean.clone());
         let wrote_clean = Arc::new(AtomicBool::new(false));
-        let wr2 = wrote_clean.clone();
+        let (wr2, wr2_cb) = (wrote_clean.clone(), wrote_clean.clone());
         let res_clean = with_fault_injector(
             FaultInjector {
                 before_prealloc: Some(Box::new(move |p| {
@@ -3219,6 +3224,7 @@ mod tests {
                         let (lk, cv) = &*cg2_w;
                         let g = lk.lock().unwrap();
                         let _ = cv.wait_timeout_while(g, Duration::from_secs(2), |c| !*c);
+                        std::thread::sleep(Duration::from_millis(5));
                     }
                     None
                 })),
@@ -3240,6 +3246,9 @@ mod tests {
                 };
                 crate::formats::with_worker_threads(4, || {
                     let mut cb = |_: Progress| {
+                        if !wr2_cb.load(Ordering::Acquire) {
+                            return true;
+                        }
                         let (lk, cv) = &*cg2_cb;
                         *lk.lock().unwrap() = true;
                         cv.notify_all();
@@ -3489,8 +3498,7 @@ mod tests {
                     if p.file_name().is_some_and(|n| n == "s2.bin") {
                         let (lk, cv) = &*p_w;
                         let g = lk.lock().unwrap();
-                        let _ =
-                            cv.wait_timeout_while(g, Duration::from_millis(500), |ready| !*ready);
+                        let _ = cv.wait_timeout_while(g, Duration::from_secs(2), |ready| !*ready);
                     }
                 })),
                 on_set_len: Some(Box::new(move |p, _len, is_final| {
@@ -3503,7 +3511,7 @@ mod tests {
                     if is_final && p.file_name().is_some_and(|n| n == "s1.bin") {
                         let (lk, cv) = &*g_t;
                         let g = lk.lock().unwrap();
-                        let _ = cv.wait_timeout_while(g, Duration::from_millis(500), |st| !st.0);
+                        let _ = cv.wait_timeout_while(g, Duration::from_secs(2), |st| !st.0);
                         t_c.store(true, Ordering::Release);
                         return Some(Err(io::Error::from_raw_os_error(libc_eio())));
                     }
@@ -3518,7 +3526,7 @@ mod tests {
                         g.0 = true;
                         cv.notify_all();
                         let (g2, _) = cv
-                            .wait_timeout_while(g, Duration::from_millis(500), |st| !st.1)
+                            .wait_timeout_while(g, Duration::from_secs(2), |st| !st.1)
                             .unwrap();
                         g = g2;
                         g.2 = true;
@@ -3536,8 +3544,7 @@ mod tests {
                         }
                         {
                             let g = lk.lock().unwrap();
-                            let _ =
-                                cv.wait_timeout_while(g, Duration::from_millis(500), |st| !st.2);
+                            let _ = cv.wait_timeout_while(g, Duration::from_secs(2), |st| !st.2);
                         }
                         return None; // s1 cleans up successfully
                     }
@@ -3619,7 +3626,7 @@ mod tests {
         let (p_w, p_s) = (f1_pre_ready.clone(), f1_pre_ready.clone());
         let (c_w, c_cb) = (cancel_gate.clone(), cancel_gate.clone());
         let (rm_f2, rm_s) = (f1_rm_gate.clone(), f1_rm_gate.clone());
-        let (rm_c, wr_c) = (f1_rm_hit.clone(), f1_wrote.clone());
+        let (rm_c, wr_c, wr_cb) = (f1_rm_hit.clone(), f1_wrote.clone(), f1_wrote.clone());
 
         let res = with_fault_injector(
             FaultInjector {
@@ -3651,6 +3658,7 @@ mod tests {
                         let (lk, cv) = &*c_w;
                         let g = lk.lock().unwrap();
                         let _ = cv.wait_timeout_while(g, Duration::from_secs(2), |c| !*c);
+                        std::thread::sleep(Duration::from_millis(5));
                     }
                     None
                 })),
@@ -3677,6 +3685,9 @@ mod tests {
                 };
                 crate::formats::with_worker_threads(4, || {
                     let mut cb = |_: Progress| {
+                        if !wr_cb.load(Ordering::Acquire) {
+                            return true;
+                        }
                         let (lk, cv) = &*c_cb;
                         *lk.lock().unwrap() = true;
                         cv.notify_all();
@@ -3745,8 +3756,7 @@ mod tests {
                     if p.file_name().is_some_and(|n| n == "s2.bin") {
                         let (lk, cv) = &*p_w;
                         let g = lk.lock().unwrap();
-                        let _ =
-                            cv.wait_timeout_while(g, Duration::from_millis(500), |ready| !*ready);
+                        let _ = cv.wait_timeout_while(g, Duration::from_secs(2), |ready| !*ready);
                     }
                 })),
                 on_set_len: Some(Box::new(move |p, _len, is_final| {
@@ -3763,7 +3773,7 @@ mod tests {
                     {
                         let (lk, cv) = &*g_w;
                         let g = lk.lock().unwrap();
-                        let _ = cv.wait_timeout_while(g, Duration::from_millis(500), |st| !st.0);
+                        let _ = cv.wait_timeout_while(g, Duration::from_secs(2), |st| !st.0);
                         e_c.store(true, Ordering::Release);
                         return Some(Err(io::Error::from_raw_os_error(enospc_code())));
                     }
@@ -3774,7 +3784,7 @@ mod tests {
                         let mut g = lk.lock().unwrap();
                         g.0 = true;
                         cv.notify_all();
-                        let _ = cv.wait_timeout_while(g, Duration::from_millis(500), |st| !st.1);
+                        let _ = cv.wait_timeout_while(g, Duration::from_secs(2), |st| !st.1);
                         i_c.store(true, Ordering::Release);
                         return Some(Err(io::Error::from_raw_os_error(libc_eio())));
                     }
@@ -3791,8 +3801,7 @@ mod tests {
                         }
                         {
                             let g = lk.lock().unwrap();
-                            let _ =
-                                cv.wait_timeout_while(g, Duration::from_millis(500), |st| !st.2);
+                            let _ = cv.wait_timeout_while(g, Duration::from_secs(2), |st| !st.2);
                         }
                         return Some(Err(io::Error::new(
                             io::ErrorKind::PermissionDenied,
@@ -4063,8 +4072,7 @@ mod tests {
                     if p.file_name().is_some_and(|n| n == "s2.bin") {
                         let (lk, cv) = &*pr_w;
                         let g = lk.lock().unwrap();
-                        let _ =
-                            cv.wait_timeout_while(g, Duration::from_millis(500), |ready| !*ready);
+                        let _ = cv.wait_timeout_while(g, Duration::from_secs(2), |ready| !*ready);
                     }
                 })),
                 on_set_len: Some(Box::new(move |p, _len, is_final| {
@@ -4095,7 +4103,7 @@ mod tests {
                     {
                         let (lk, cv) = &*rd_w;
                         let g = lk.lock().unwrap();
-                        let _ = cv.wait_timeout_while(g, Duration::from_millis(500), |d| !*d);
+                        let _ = cv.wait_timeout_while(g, Duration::from_secs(2), |d| !*d);
                     }
                     None
                 })),
@@ -4166,7 +4174,13 @@ mod tests {
         let rm_b = Arc::new(AtomicBool::new(false));
         let rc_b = Arc::new(AtomicI32::new(0));
         let wr_b = Arc::new(AtomicBool::new(false));
-        let (lhb_c, rmb_c, rcb_c, wrb_c) = (lh_b.clone(), rm_b.clone(), rc_b.clone(), wr_b.clone());
+        let (lhb_c, rmb_c, rcb_c, wrb_c, wrb_cb) = (
+            lh_b.clone(),
+            rm_b.clone(),
+            rc_b.clone(),
+            wr_b.clone(),
+            wr_b.clone(),
+        );
         let (cg_w, cg_cb) = (cancel_gate.clone(), cancel_gate.clone());
         let (rm_f2, rm_s) = (s1_rm_gate.clone(), s1_rm_gate.clone());
         let res_b = with_fault_injector(
@@ -4196,6 +4210,7 @@ mod tests {
                         let (lk, cv) = &*cg_w;
                         let g = lk.lock().unwrap();
                         let _ = cv.wait_timeout_while(g, Duration::from_secs(2), |c| !*c);
+                        std::thread::sleep(Duration::from_millis(5));
                     }
                     None
                 })),
@@ -4223,6 +4238,9 @@ mod tests {
                 };
                 crate::formats::with_worker_threads(4, || {
                     let mut cb = |_: Progress| {
+                        if !wrb_cb.load(Ordering::Acquire) {
+                            return true;
+                        }
                         let (lk, cv) = &*cg_cb;
                         *lk.lock().unwrap() = true;
                         cv.notify_all();
@@ -4374,9 +4392,10 @@ mod tests {
         let rm_b2 = Arc::new(AtomicBool::new(false));
         let (cg_w, cg_cb) = (cancel_gate.clone(), cancel_gate.clone());
         let (rm_f2, rm_s) = (f1_rm_gate.clone(), f1_rm_gate.clone());
-        let (po2, l2, w2, r2) = (
+        let (po2, l2, w2, w2_cb, r2) = (
             pre_ok_b2.clone(),
             len_b2.clone(),
+            wr_b2.clone(),
             wr_b2.clone(),
             rm_b2.clone(),
         );
@@ -4413,6 +4432,7 @@ mod tests {
                             let (lk, cv) = &*cg_w;
                             let g = lk.lock().unwrap();
                             let _ = cv.wait_timeout_while(g, Duration::from_secs(2), |c| !*c);
+                            std::thread::sleep(Duration::from_millis(5));
                         }
                     }
                     None
@@ -4439,6 +4459,9 @@ mod tests {
                 };
                 crate::formats::with_worker_threads(4, || {
                     let mut cb = |_: Progress| {
+                        if !w2_cb.load(Ordering::Acquire) {
+                            return true;
+                        }
                         let (lk, cv) = &*cg_cb;
                         *lk.lock().unwrap() = true;
                         cv.notify_all();
