@@ -144,7 +144,21 @@ Native installer scripts (zero Tauri/WebView dependencies) live under [`packagin
 
 - **Linux**: [`packaging/linux/package-deb.sh`](packaging/linux/package-deb.sh) & [`packaging/linux/package-appimage.sh`](packaging/linux/package-appimage.sh)
 - **macOS**: [`packaging/macos/package-macos.sh`](packaging/macos/package-macos.sh) (`.app` bundle + `.dmg`)
-- **Windows**: [`packaging/windows/ziplyn.nsi`](packaging/windows/ziplyn.nsi) (NSIS) & [`packaging/windows/ziplyn.wxs`](packaging/windows/ziplyn.wxs) (WiX v4 MSI), plus clean-machine PE verification in [`scripts/windows-smoke.ps1`](scripts/windows-smoke.ps1)
+- **Windows**: [`packaging/windows/ziplyn.nsi`](packaging/windows/ziplyn.nsi) (NSIS), [`packaging/windows/ziplyn.wxs`](packaging/windows/ziplyn.wxs) (WiX v4 MSI), and [`packaging/windows/msix/`](packaging/windows/msix) (Microsoft Store MSIX & Sparse MSIX for Windows 11 top-level context menu), plus clean-machine PE verification in [`scripts/windows-smoke.ps1`](scripts/windows-smoke.ps1)
+
+---
+
+## Code Signing Policy
+
+Free code signing for official Windows GitHub Releases is provided by [SignPath.io](https://about.signpath.io/), certificate by [SignPath Foundation](https://signpath.org/). Microsoft Store MSIX packages (`AstralLab.Ziplyn`) are signed by Microsoft upon Store certification.
+
+- **Build Provenance**: Signed Windows release artifacts (`ziplyn.exe`, `ziplyn_shell_ext.dll`, `ZiplynShell.msix`, `Ziplyn-*-x64-setup.exe`, and `Ziplyn-*-x64.msi`) are built exclusively by automated public GitHub Actions workflows ([`.github/workflows/release.yml`](.github/workflows/release.yml)) from tagged commits in [`Astral-Yang/ziplyn`](https://github.com/Astral-Yang/ziplyn). Locally built developer binaries are never submitted for release signing.
+- **Team Roles**:
+  - **Committers & Reviewers**: Repository maintainers (`@Astral-Yang`).
+  - **Approvers**: Repository maintainers authenticated with mandatory Multi-Factor Authentication (MFA).
+- **Privacy Policy**: Ziplyn does not collect, store, or transmit any user telemetry, file paths, archive contents, or passwords. The optional release check (**Settings → Check for updates**) performs only a read-only HTTPS GET request against GitHub Releases and sends no user or archive data.
+
+See [`docs/SECURITY.md`](docs/SECURITY.md) for the full security baseline and signing policy details.
 
 ---
 

@@ -46,3 +46,21 @@
 1. **引擎层一票否决**：所有路径、链接、资源限制与特殊文件类型防护必须在 `ziplark-core`（Archive Core）中完成，GUI / CLI / MCP 共享同等安全保障，绝不依赖 GUI 层“额外检查”。
 2. **禁止静默覆盖**：默认 `overwrite = false`，由应用层接收冲突错误或前置冲突检查后交由用户确认。
 3. **测试驱动回归**：每修复一项安全缺陷，必须在 `crates/ziplark-core/tests/extraction_safety.rs` 补充对应的跨平台或平台条件回归测试。
+
+---
+
+## 4. Code Signing Policy（公开代码签名政策）
+
+> Free code signing for official Windows GitHub Releases is provided by [SignPath.io](https://about.signpath.io/), certificate by [SignPath Foundation](https://signpath.org/). Microsoft Store packages (`AstralLab.Ziplyn`) are signed by Microsoft upon Store certification.
+
+1. **适用范围与产物来源（Build Provenance）**：
+   - 仅对由公开 GitHub Actions 发布流水线（[`.github/workflows/release.yml`](../.github/workflows/release.yml)）从 [`https://github.com/Astral-Yang/ziplyn`](https://github.com/Astral-Yang/ziplyn) 的正式版本标签（`vMAJOR.MINOR.PATCH`）构建生成的 Windows 产物执行代码签名，包括：`ziplyn.exe`、`ziplyn_shell_ext.dll`、`ZiplynShell.msix`、`Ziplyn-*-x64-setup.exe` 与 `Ziplyn-*-x64.msi`。
+   - 严禁对任何个人开发机本地编译的二进制文件提交正式签名请求。
+2. **角色与审批治理（Roles & Governance）**：
+   - **Committers / Reviewers**：仓库维护者（`@Astral-Yang`）。
+   - **Approvers**：启用强制多因素认证（MFA / 2FA）的仓库维护者，负责在发布签名触发前核对构建来源与标签一致性。
+3. **无遥测与隐私承诺（Privacy Policy）**：
+   - Ziplyn 不包含任何遥测、广告或数据上报代码，不会收集或上传文件路径、归档内容、密码或使用行为。
+   - 可选的版本检查功能（**Settings → Check for updates**）仅向 GitHub Releases 公开接口发起只读 HTTPS GET 请求以比对最新正式版本号，不发送任何用户数据。
+4. **漏洞响应**：
+   - 如发现归档引擎安全漏洞或签名异常，请通过 GitHub Security Advisories 私有渠道报告。
