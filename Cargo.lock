@@ -4128,7 +4128,7 @@ dependencies = [
 
 [[package]]
 name = "ziplark-cli"
-version = "1.0.1"
+version = "1.0.5"
 dependencies = [
  "anyhow",
  "serde",
@@ -4138,7 +4138,7 @@ dependencies = [
 
 [[package]]
 name = "ziplark-core"
-version = "1.0.1"
+version = "1.0.5"
 dependencies = [
  "bzip2 0.4.4",
  "chardetng",
@@ -4166,7 +4166,7 @@ dependencies = [
 
 [[package]]
 name = "ziplark-mcp"
-version = "1.0.1"
+version = "1.0.5"
 dependencies = [
  "serde",
  "serde_json",
@@ -4175,7 +4175,7 @@ dependencies = [
 
 [[package]]
 name = "ziplyn-desktop"
-version = "1.0.1"
+version = "1.0.5"
 dependencies = [
  "cpui",
  "cpui-desktop",
@@ -4195,7 +4195,7 @@ dependencies = [
 
 [[package]]
 name = "ziplyn-shell-ext"
-version = "1.0.1"
+version = "1.0.5"
 dependencies = [
  "windows",
  "windows-core",
