@@ -9,8 +9,8 @@
 use crate::error::{Error, Result};
 use crate::model::{CreateReport, ExtractReport, Format};
 use crate::{
-    create, extract, list, smart_dest, unique_sibling_dir, CreateOptions, ExtractOptions, Level,
-    ListOptions, MatchMode,
+    CreateOptions, ExtractOptions, Level, ListOptions, MatchMode, create, extract, list,
+    smart_dest, unique_sibling_dir,
 };
 use serde::Serialize;
 use std::path::{Path, PathBuf};
@@ -95,7 +95,10 @@ pub fn compress_zip_batch(
     let first = Path::new(&items[0]);
     let parent = first.parent().unwrap_or(Path::new(".")).to_path_buf();
     let out = if items.len() == 1 {
-        let base = first.file_name().and_then(|s| s.to_str()).unwrap_or("Archive");
+        let base = first
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("Archive");
         parent.join(format!("{base}.zip"))
     } else {
         parent.join("Archive.zip")
@@ -113,7 +116,9 @@ pub fn compress_zip_batch(
         "Ziplyn",
         &format!(
             "Created {}",
-            out.file_name().and_then(|s| s.to_str()).unwrap_or("archive")
+            out.file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or("archive")
         ),
     );
     Ok(report)
@@ -124,7 +129,10 @@ fn unique_file_path(path: PathBuf) -> PathBuf {
         return path;
     }
     let parent = path.parent().unwrap_or(Path::new("."));
-    let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or("output");
+    let stem = path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("output");
     let ext = path.extension().and_then(|s| s.to_str());
     for n in 2..1000 {
         let name = match ext {
@@ -168,12 +176,14 @@ pub fn status() -> Result<ShellStatus> {
 // ───────────────────────────── macOS ─────────────────────────────
 #[cfg(target_os = "macos")]
 mod imp {
-    use super::{current_exe_string, Error, Result, ShellStatus};
+    use super::{Error, Result, ShellStatus, current_exe_string};
     use std::fs;
     use std::path::{Path, PathBuf};
 
     const EXTRACT_WF: &str = "Extract here with Ziplyn.workflow";
+    const EXTRACT_TO_WF: &str = "Extract to with Ziplyn.workflow";
     const COMPRESS_WF: &str = "Compress to ZIP with Ziplyn.workflow";
+    const COMPRESS_TO_WF: &str = "Compress to with Ziplyn.workflow";
     const LEGACY_EXTRACT_WF: &str = "Extract here with Ziplark.workflow";
     const LEGACY_COMPRESS_WF: &str = "Compress to ZIP with Ziplark.workflow";
 
@@ -188,12 +198,7 @@ mod imp {
             .replace('>', "&gt;")
     }
 
-    fn write_workflow(
-        dir: &Path,
-        menu_name: &str,
-        send_type: &str,
-        command: &str,
-    ) -> Result<()> {
+    fn write_workflow(dir: &Path, menu_name: &str, send_type: &str, command: &str) -> Result<()> {
         let contents = dir.join("Contents");
         fs::create_dir_all(&contents)?;
         let info = format!(
@@ -295,10 +300,22 @@ mod imp {
             &format!("\"{bin}\" extract-here \"$@\""),
         )?;
         write_workflow(
+            &dir.join(EXTRACT_TO_WF),
+            "Extract to with Ziplyn",
+            "public.data",
+            &format!("\"{bin}\" extract-to \"$@\""),
+        )?;
+        write_workflow(
             &dir.join(COMPRESS_WF),
             "Compress to ZIP with Ziplyn",
             "public.item",
             &format!("\"{bin}\" compress-zip \"$@\""),
+        )?;
+        write_workflow(
+            &dir.join(COMPRESS_TO_WF),
+            "Compress to with Ziplyn",
+            "public.item",
+            &format!("\"{bin}\" compress-to \"$@\""),
         )?;
         refresh();
         Ok(())
@@ -306,7 +323,14 @@ mod imp {
 
     pub fn uninstall() -> Result<()> {
         let dir = services_dir()?;
-        for wf in [EXTRACT_WF, COMPRESS_WF, LEGACY_EXTRACT_WF, LEGACY_COMPRESS_WF] {
+        for wf in [
+            EXTRACT_WF,
+            EXTRACT_TO_WF,
+            COMPRESS_WF,
+            COMPRESS_TO_WF,
+            LEGACY_EXTRACT_WF,
+            LEGACY_COMPRESS_WF,
+        ] {
             let p = dir.join(wf);
             if p.exists() {
                 fs::remove_dir_all(&p)?;
@@ -319,14 +343,18 @@ mod imp {
     pub fn status() -> Result<ShellStatus> {
         let dir = services_dir()?;
         let ex = dir.join(EXTRACT_WF).exists();
+        let ex_to = dir.join(EXTRACT_TO_WF).exists();
         let cm = dir.join(COMPRESS_WF).exists();
+        let cm_to = dir.join(COMPRESS_TO_WF).exists();
         Ok(ShellStatus {
             supported: true,
-            installed: ex && cm,
+            installed: ex && ex_to && cm && cm_to,
             platform: "macOS Finder Quick Actions",
             details: vec![
-                ("Extract here".into(), ex),
-                ("Compress to ZIP".into(), cm),
+                ("compress-zip".into(), cm),
+                ("compress-to".into(), cm_to),
+                ("extract-here".into(), ex),
+                ("extract-to".into(), ex_to),
             ],
         })
     }
@@ -342,7 +370,7 @@ use windows as imp;
 // ───────────────────────────── Linux ─────────────────────────────
 #[cfg(target_os = "linux")]
 mod imp {
-    use super::{current_exe_string, Result, ShellStatus};
+    use super::{Result, ShellStatus, current_exe_string};
     use std::fs;
     use std::os::unix::fs::PermissionsExt;
     use std::path::PathBuf;
@@ -377,41 +405,43 @@ application/vnd.debian.binary-package;application/x-rpm;application/x-cpio;appli
             kde.join("ziplyn-extract.desktop"),
             format!(
                 "[Desktop Entry]\nType=Service\nServiceTypes=KonqPopupMenu/Plugin\n\
-MimeType={ARCHIVE_MIMES}\nActions=ziplynExtract;\nX-KDE-Priority=TopLevel\n\n\
+MimeType={ARCHIVE_MIMES}\nActions=ziplynExtract;ziplynExtractTo;\nX-KDE-Priority=TopLevel\n\n\
 [Desktop Action ziplynExtract]\nName=Extract here with Ziplyn\nIcon=ziplyn\n\
-Exec={desktop_bin} extract-here %F\n"
+Exec={desktop_bin} extract-here %F\n\n\
+[Desktop Action ziplynExtractTo]\nName=Extract to… with Ziplyn\nIcon=ziplyn\n\
+Exec={desktop_bin} extract-to %F\n"
             ),
         )?;
         fs::write(
             kde.join("ziplyn-compress.desktop"),
             format!(
                 "[Desktop Entry]\nType=Service\nServiceTypes=KonqPopupMenu/Plugin\n\
-MimeType=all/allfiles;inode/directory;\nActions=ziplynCompress;\nX-KDE-Priority=TopLevel\n\n\
+MimeType=all/allfiles;inode/directory;\nActions=ziplynCompress;ziplynCompressTo;\nX-KDE-Priority=TopLevel\n\n\
 [Desktop Action ziplynCompress]\nName=Compress to ZIP with Ziplyn\nIcon=ziplyn\n\
-Exec={desktop_bin} compress-zip %F\n"
+Exec={desktop_bin} compress-zip %F\n\n\
+[Desktop Action ziplynCompressTo]\nName=Compress to… with Ziplyn\nIcon=ziplyn\n\
+Exec={desktop_bin} compress-to %F\n"
             ),
         )?;
 
         let naut = nautilus_dir();
         fs::create_dir_all(&naut)?;
-        write_script(
-            &naut.join("Extract here with Ziplyn"),
-            &format!(
-                "#!/usr/bin/env bash\nset -euo pipefail\nargs=()\n\
+        for (name, action) in [
+            ("Extract here with Ziplyn", "extract-here"),
+            ("Extract to with Ziplyn", "extract-to"),
+            ("Compress to ZIP with Ziplyn", "compress-zip"),
+            ("Compress to with Ziplyn", "compress-to"),
+        ] {
+            write_script(
+                &naut.join(name),
+                &format!(
+                    "#!/usr/bin/env bash\nset -euo pipefail\nargs=()\n\
 while IFS= read -r line; do\n  [ -n \"$line\" ] && args+=(\"$line\")\ndone <<< \"${{NAUTILUS_SCRIPT_SELECTED_FILE_PATHS:-}}\"\n\
 [ ${{#args[@]}} -gt 0 ] || exit 0\n\
-exec {shell_bin} extract-here \"${{args[@]}}\"\n"
-            ),
-        )?;
-        write_script(
-            &naut.join("Compress to ZIP with Ziplyn"),
-            &format!(
-                "#!/usr/bin/env bash\nset -euo pipefail\nargs=()\n\
-while IFS= read -r line; do\n  [ -n \"$line\" ] && args+=(\"$line\")\ndone <<< \"${{NAUTILUS_SCRIPT_SELECTED_FILE_PATHS:-}}\"\n\
-[ ${{#args[@]}} -gt 0 ] || exit 0\n\
-exec {shell_bin} compress-zip \"${{args[@]}}\"\n"
-            ),
-        )?;
+exec {shell_bin} {action} \"${{args[@]}}\"\n"
+                ),
+            )?;
+        }
         Ok(())
     }
 
@@ -428,7 +458,9 @@ exec {shell_bin} compress-zip \"${{args[@]}}\"\n"
             kde_dir().join("ziplyn-extract.desktop"),
             kde_dir().join("ziplyn-compress.desktop"),
             nautilus_dir().join("Extract here with Ziplyn"),
+            nautilus_dir().join("Extract to with Ziplyn"),
             nautilus_dir().join("Compress to ZIP with Ziplyn"),
+            nautilus_dir().join("Compress to with Ziplyn"),
             kde_dir().join("ziplark-extract.desktop"),
             kde_dir().join("ziplark-compress.desktop"),
             nautilus_dir().join("Extract here with Ziplark"),
@@ -442,8 +474,12 @@ exec {shell_bin} compress-zip \"${{args[@]}}\"\n"
     }
 
     pub fn status() -> Result<ShellStatus> {
-        let kde = kde_dir().join("ziplyn-extract.desktop").exists();
-        let naut = nautilus_dir().join("Extract here with Ziplyn").exists();
+        let kde = kde_dir().join("ziplyn-extract.desktop").exists()
+            && kde_dir().join("ziplyn-compress.desktop").exists();
+        let naut = nautilus_dir().join("Extract here with Ziplyn").exists()
+            && nautilus_dir().join("Extract to with Ziplyn").exists()
+            && nautilus_dir().join("Compress to ZIP with Ziplyn").exists()
+            && nautilus_dir().join("Compress to with Ziplyn").exists();
         Ok(ShellStatus {
             supported: true,
             installed: kde && naut,

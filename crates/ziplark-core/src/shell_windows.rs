@@ -1,11 +1,11 @@
 //! Per-user Explorer verbs and application capabilities. Respects Windows UserChoice protection.
-use super::{current_exe_string, Result, ShellStatus};
-use crate::{detect_by_extension, Format};
+use super::{Result, ShellStatus, current_exe_string};
+use crate::{Format, detect_by_extension};
 use std::{collections::HashSet, io, ptr};
 use windows_sys::Win32::UI::Shell::*;
 use winreg::{
-    enums::{HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, KEY_WRITE},
     RegKey,
+    enums::{HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, KEY_WRITE},
 };
 
 // Only archive extensions, not every ZIP-based document the detector can inspect.
@@ -34,6 +34,33 @@ const MENU: &str = r"Software\Classes\AllFilesystemObjects\shell\Ziplyn";
 const APP: &str = r"Software\Classes\Applications\ziplyn.exe";
 const CAPS: &str = r"Software\Ziplyn\Capabilities";
 const REGISTERED: &str = r"Software\RegisteredApplications";
+
+/// Context menu sub-commands under the `Ziplyn` cascade menu:
+/// `(verb_key, cli_action, label_zh, label_en, archive_only)`.
+const MENU_VERBS: &[(&str, &str, &str, &str, bool)] = &[
+    (
+        "01Compress",
+        "compress-zip",
+        "压缩为 ZIP",
+        "Compress to ZIP",
+        false,
+    ),
+    (
+        "02CompressTo",
+        "compress-to",
+        "压缩为…",
+        "Compress to…",
+        false,
+    ),
+    (
+        "03Extract",
+        "extract-here",
+        "解压到此处",
+        "Extract here",
+        true,
+    ),
+    ("04ExtractTo", "extract-to", "解压到…", "Extract to…", true),
+];
 fn root() -> RegKey {
     RegKey::predef(HKEY_CURRENT_USER)
 }
@@ -152,32 +179,15 @@ fn write_menu(bin: &str, zh: bool) -> io::Result<()> {
         .map(|e| format!(r#"System.FileExtension:="{e}""#))
         .collect::<Vec<_>>()
         .join(" OR ");
-    for (verb, action, label) in [
-        (
-            "01Compress",
-            "compress-zip",
-            if zh {
-                "压缩为 ZIP"
-            } else {
-                "Compress to ZIP"
-            },
-        ),
-        (
-            "02Extract",
-            "extract-here",
-            if zh {
-                "解压到此处"
-            } else {
-                "Extract here"
-            },
-        ),
-    ] {
+    // Remove old 2-verb extract key from <= v1.0.1 so upgrading doesn't duplicate "Extract here".
+    remove(&format!(r"{MENU}\shell\02Extract"), None)?;
+    for &(verb, action, label_zh, label_en, archive_only) in MENU_VERBS {
         let key = format!(r"{MENU}\shell\{verb}");
-        put(&key, "MUIVerb", label)?;
+        put(&key, "MUIVerb", if zh { label_zh } else { label_en })?;
         put(&key, "Icon", &icon)?;
-        // Each selected item gets its own quoted argument and independent job.
+        // Each selected item gets its own quoted argument and independent job (or single-instance hand-over).
         put(&key, "MultiSelectModel", "Document")?;
-        if action == "extract-here" {
+        if archive_only {
             put(&key, "AppliesTo", &filter)?;
         }
         put(
@@ -217,10 +227,7 @@ pub fn uninstall() -> Result<()> {
 pub fn status() -> Result<ShellStatus> {
     let bin = current_exe_string()?;
     let mut details = Vec::new();
-    for (verb, action) in [
-        ("01Compress", "compress-zip"),
-        ("02Extract", "extract-here"),
-    ] {
+    for &(verb, action, _, _, _) in MENU_VERBS {
         let cmd = get(&format!(r"{MENU}\shell\{verb}\command"), "")?;
         details.push((
             action.to_owned(),
@@ -416,10 +423,11 @@ pub fn unregister() -> Result<()> {
     // Legacy or incomplete uninstalls can leave the menu container without verbs.
     let mut owns_menu =
         get(MENU, "Icon")?.is_some_and(|icon| icon.eq_ignore_ascii_case(&format!(r#""{bin}",0"#)));
-    for (verb, action) in [
-        ("01Compress", "compress-zip"),
-        ("02Extract", "extract-here"),
-    ] {
+    for (verb, action) in MENU_VERBS
+        .iter()
+        .map(|&(v, a, _, _, _)| (v, a))
+        .chain([("02Extract", "extract-here")])
+    {
         if let Some(cmd) = get(&format!(r"{MENU}\shell\{verb}\command"), "")? {
             if !cmd.eq_ignore_ascii_case(&format!(r#""{bin}" {action} "%1""#)) {
                 owns_menu = false;
@@ -515,4 +523,9 @@ fn registered_extensions_are_supported() {
         assert!(detect_by_extension(ext).is_some(), "{ext}");
     }
     assert_eq!(type_name(".tgz"), "GZIP Compressed TAR Archive");
+    let actions: Vec<_> = MENU_VERBS.iter().map(|&(_, a, _, _, _)| a).collect();
+    assert_eq!(
+        actions,
+        vec!["compress-zip", "compress-to", "extract-here", "extract-to"]
+    );
 }
