@@ -1,7 +1,9 @@
 pub mod ar;
+pub mod async_writer;
 pub mod cab;
 pub mod cpio;
 pub mod iso;
+pub mod par_gzip;
 pub mod rar;
 pub mod sevenz;
 pub mod stream;
@@ -16,6 +18,64 @@ use std::collections::HashSet;
 use std::fs::{File, Metadata};
 use std::io::{self, Read, Write};
 use std::path::{Component, Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Condvar, Mutex};
+
+/// Recommended buffered I/O size for archive readers and writers (1 MiB).
+pub const IO_BUF_BYTES: usize = 1024 * 1024;
+/// Minimum declared entry size before issuing a `set_len` preallocation hint.
+pub const PREALLOC_MIN_BYTES: u64 = 1024 * 1024;
+/// Safety ceiling for `set_len` preallocation when no explicit extraction limits are set.
+pub const PREALLOC_MAX_UNLIMITED: u64 = 1024 * 1024 * 1024;
+
+thread_local! {
+    static THREAD_OVERRIDE: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
+}
+
+/// Temporarily override `worker_threads()` on the current thread (used by tests to
+/// verify single-core vs multi-core parity deterministically without env races).
+#[doc(hidden)]
+pub fn with_worker_threads<R>(threads: usize, f: impl FnOnce() -> R) -> R {
+    struct Reset(Option<usize>);
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            THREAD_OVERRIDE.with(|c| c.set(self.0));
+        }
+    }
+    let prev = THREAD_OVERRIDE.with(|c| c.replace(Some(threads.max(1))));
+    let _reset = Reset(prev);
+    f()
+}
+
+/// Number of logical CPU cores available for parallel compression/extraction.
+pub fn worker_threads() -> usize {
+    if let Some(n) = THREAD_OVERRIDE.with(|c| c.get()) {
+        return n.max(1);
+    }
+    if let Some(n) = std::env::var("ZIPLYN_THREADS")
+        .ok()
+        .and_then(|v| v.parse::<usize>().ok())
+        .filter(|&n| n >= 1)
+    {
+        return n;
+    }
+    std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(1)
+}
+
+/// Canonical conflict-detection key for a destination path.
+/// Windows NTFS/FAT are case-insensitive by default, so compare lowercased paths there.
+pub fn path_conflict_key(path: &Path) -> String {
+    #[cfg(windows)]
+    {
+        path.to_string_lossy().to_lowercase()
+    }
+    #[cfg(not(windows))]
+    {
+        path.to_string_lossy().into_owned()
+    }
+}
 
 /// Windows `FILE_ATTRIBUTE_REPARSE_POINT` bit (covers NTFS junctions, mount points, symlinks).
 #[cfg(windows)]
@@ -92,11 +152,240 @@ impl ExtractBudget {
     pub fn commit_bytes(&mut self, bytes: u64) {
         self.total_bytes = self.total_bytes.saturating_add(bytes);
     }
+
+    /// Return `true` if issuing `set_len(declared_size)` stays within configured limits.
+    pub fn can_prealloc(&self, declared_size: u64) -> bool {
+        if declared_size < PREALLOC_MIN_BYTES {
+            return false;
+        }
+        if let Some(max_file) = self.limits.max_file_bytes {
+            if declared_size > max_file {
+                return false;
+            }
+        }
+        if let Some(max_total) = self.limits.max_total_bytes {
+            if self.total_bytes.saturating_add(declared_size) > max_total {
+                return false;
+            }
+        } else if self.limits.max_file_bytes.is_none() && declared_size > PREALLOC_MAX_UNLIMITED {
+            return false;
+        }
+        true
+    }
 }
 
-/// How much we move per read/write when copying an entry. Small enough that a
-/// cancel is acted on promptly even inside a multi-gigabyte file.
-const COPY_CHUNK: usize = 128 * 1024;
+/// RAII preallocation reservation tracked inside [`AtomicExtractBudget::accounted_bytes`].
+///
+/// As real bytes are written, [`AtomicExtractBudget::reserve_bytes`] consumes from
+/// `remaining` so preallocated bytes are converted into committed bytes without double-counting.
+///
+/// This guard is **fail-closed** (`retain_on_drop = true` by default): callers must explicitly
+/// call [`Self::release`] once the file is confirmed written/truncated to its final length or
+/// deleted from disk. If an error path skips cleanup or deletion fails, the remaining reservation
+/// stays charged in `accounted_bytes` so peer workers cannot overshoot `max_total_bytes`.
+pub struct PreallocReservation<'a> {
+    budget: &'a AtomicExtractBudget,
+    remaining: u64,
+    retain_on_drop: bool,
+}
+
+impl PreallocReservation<'_> {
+    /// Release unused reserved bytes after confirming the file was truncated or removed.
+    pub fn release(mut self) {
+        self.retain_on_drop = false;
+        let rem = std::mem::take(&mut self.remaining);
+        if rem > 0 {
+            self.budget
+                .accounted_bytes
+                .fetch_sub(rem, Ordering::Release);
+        }
+    }
+
+    /// Explicitly retain unused reserved bytes in `accounted_bytes` (for example when
+    /// deleting a failed preallocated file fails and the file still occupies disk length).
+    pub fn retain(mut self) {
+        self.retain_on_drop = true;
+    }
+}
+
+impl Drop for PreallocReservation<'_> {
+    fn drop(&mut self) {
+        if !self.retain_on_drop && self.remaining > 0 {
+            self.budget
+                .accounted_bytes
+                .fetch_sub(self.remaining, Ordering::Release);
+            self.remaining = 0;
+        }
+    }
+}
+
+/// Thread-safe extraction budget enforcing [`ExtractLimits`] across parallel worker threads.
+///
+/// `accounted_bytes` is the single source of truth for `committed_bytes + sum(active remaining
+/// preallocation reservations)`, keeping preallocation and streaming writes consistent.
+pub struct AtomicExtractBudget {
+    limits: ExtractLimits,
+    entries: AtomicU64,
+    committed_bytes: AtomicU64,
+    accounted_bytes: AtomicU64,
+}
+
+impl AtomicExtractBudget {
+    pub fn new(limits: ExtractLimits) -> Self {
+        Self {
+            limits,
+            entries: AtomicU64::new(0),
+            committed_bytes: AtomicU64::new(0),
+            accounted_bytes: AtomicU64::new(0),
+        }
+    }
+
+    #[cfg(test)]
+    pub fn committed_bytes(&self) -> u64 {
+        self.committed_bytes.load(Ordering::Acquire)
+    }
+
+    #[cfg(test)]
+    pub fn accounted_bytes(&self) -> u64 {
+        self.accounted_bytes.load(Ordering::Acquire)
+    }
+
+    #[cfg(test)]
+    pub fn reserved_bytes(&self) -> u64 {
+        self.accounted_bytes()
+            .saturating_sub(self.committed_bytes())
+    }
+
+    /// Reserve budget for an optional `set_len(declared_size)` preallocation hint inside
+    /// `accounted_bytes`. Returns `None` when preallocation should be skipped (small file,
+    /// spoofed size, overflow, or would exceed configured limits).
+    pub fn try_reserve_prealloc(&self, declared_size: u64) -> Option<PreallocReservation<'_>> {
+        if declared_size < PREALLOC_MIN_BYTES {
+            return None;
+        }
+        if let Some(max_file) = self.limits.max_file_bytes {
+            if declared_size > max_file {
+                return None;
+            }
+        }
+        if self.limits.max_total_bytes.is_none()
+            && self.limits.max_file_bytes.is_none()
+            && declared_size > PREALLOC_MAX_UNLIMITED
+        {
+            return None;
+        }
+        loop {
+            let cur = self.accounted_bytes.load(Ordering::Acquire);
+            let next = cur.checked_add(declared_size)?;
+            if let Some(max_total) = self.limits.max_total_bytes {
+                if next > max_total {
+                    return None;
+                }
+            }
+            if self
+                .accounted_bytes
+                .compare_exchange_weak(cur, next, Ordering::AcqRel, Ordering::Acquire)
+                .is_ok()
+            {
+                return Some(PreallocReservation {
+                    budget: self,
+                    remaining: declared_size,
+                    retain_on_drop: true,
+                });
+            }
+        }
+    }
+
+    pub fn record_entry(&self, entry_path: &str) -> Result<()> {
+        let next = self
+            .entries
+            .fetch_add(1, Ordering::Relaxed)
+            .saturating_add(1);
+        if let Some(max) = self.limits.max_entries {
+            if next > max {
+                return Err(Error::ResourceLimit(format!(
+                    "entry count exceeds limit of {max} (at {entry_path})"
+                )));
+            }
+        }
+        Ok(())
+    }
+
+    /// Atomically account for `delta` bytes about to be written, converting any active
+    /// [`PreallocReservation`] for this file into committed bytes without double-counting
+    /// and charging only the uncovered excess against `accounted_bytes`.
+    pub fn reserve_bytes(
+        &self,
+        entry_path: &str,
+        delta: u64,
+        entry_total_so_far: u64,
+        prealloc: Option<&mut PreallocReservation<'_>>,
+    ) -> Result<()> {
+        if let Some(max_file) = self.limits.max_file_bytes {
+            if entry_total_so_far > max_file {
+                return Err(Error::ResourceLimit(format!(
+                    "entry '{entry_path}' exceeds per-file limit of {max_file} bytes"
+                )));
+            }
+        }
+        let covered = prealloc.as_deref().map_or(0, |r| delta.min(r.remaining));
+        let extra = delta - covered;
+        if extra > 0 {
+            if let Some(max_total) = self.limits.max_total_bytes {
+                loop {
+                    let cur = self.accounted_bytes.load(Ordering::Acquire);
+                    let Some(next) = cur.checked_add(extra) else {
+                        return Err(Error::ResourceLimit(format!(
+                            "total extracted size exceeds limit of {max_total} bytes (at {entry_path})"
+                        )));
+                    };
+                    if next > max_total {
+                        return Err(Error::ResourceLimit(format!(
+                            "total extracted size exceeds limit of {max_total} bytes (at {entry_path})"
+                        )));
+                    }
+                    if self
+                        .accounted_bytes
+                        .compare_exchange_weak(cur, next, Ordering::AcqRel, Ordering::Acquire)
+                        .is_ok()
+                    {
+                        break;
+                    }
+                }
+            } else {
+                self.accounted_bytes.fetch_add(extra, Ordering::Relaxed);
+            }
+        }
+        if covered > 0 {
+            if let Some(r) = prealloc {
+                r.remaining -= covered;
+            }
+        }
+        self.committed_bytes.fetch_add(delta, Ordering::Relaxed);
+        Ok(())
+    }
+}
+
+/// Apply mode and modification time directly to an open file handle before closing,
+/// eliminating a redundant second open/stat (and duplicate AV scan on Windows NTFS).
+pub fn restore_file_metadata_handle(file: &File, mode: Option<u32>, mtime: Option<i64>) {
+    #[cfg(unix)]
+    if let Some(mode) = mode {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = file.set_permissions(std::fs::Permissions::from_mode(mode & 0o7777));
+    }
+    #[cfg(not(unix))]
+    let _ = mode;
+
+    if let Some(secs) = mtime {
+        let t = filetime::FileTime::from_unix_time(secs, 0);
+        let _ = filetime::set_file_handle_times(file, Some(t), Some(t));
+    }
+}
+
+/// How much we move per read/write when copying an entry. Large enough for high
+/// sequential/SIMD throughput while keeping cancel latency well under 20 ms.
+pub const COPY_CHUNK: usize = 256 * 1024;
 
 /// Hand a progress report to the caller, turning a "stop" answer into the
 /// cancellation error so call sites can just use `?`.
@@ -108,18 +397,19 @@ pub fn report(progress: &mut dyn FnMut(Progress) -> bool, p: Progress) -> Result
     }
 }
 
-/// Copy an entry while enforcing [`ExtractBudget`] limits and cancellation.
-pub fn copy_watched_limited<R: Read + ?Sized, W: Write + ?Sized>(
+/// Copy an entry using a caller-owned reusable scratch buffer while enforcing
+/// [`ExtractBudget`] limits and cancellation.
+pub fn copy_watched_limited_with_buf<R: Read + ?Sized, W: Write + ?Sized>(
     reader: &mut R,
     writer: &mut W,
+    buf: &mut [u8],
     budget: &mut ExtractBudget,
     entry_path: &str,
     mut tick: impl FnMut(u64) -> bool,
 ) -> Result<u64> {
-    let mut buf = vec![0u8; COPY_CHUNK];
     let mut total = 0u64;
     loop {
-        let n = reader.read(&mut buf)?;
+        let n = reader.read(buf)?;
         if n == 0 {
             budget.commit_bytes(total);
             return Ok(total);
@@ -132,6 +422,18 @@ pub fn copy_watched_limited<R: Read + ?Sized, W: Write + ?Sized>(
             return Err(Error::Cancelled);
         }
     }
+}
+
+/// Copy an entry while enforcing [`ExtractBudget`] limits and cancellation.
+pub fn copy_watched_limited<R: Read + ?Sized, W: Write + ?Sized>(
+    reader: &mut R,
+    writer: &mut W,
+    budget: &mut ExtractBudget,
+    entry_path: &str,
+    tick: impl FnMut(u64) -> bool,
+) -> Result<u64> {
+    let mut buf = vec![0u8; COPY_CHUNK];
+    copy_watched_limited_with_buf(reader, writer, &mut buf, budget, entry_path, tick)
 }
 
 /// Copy an entry, reporting progress as it goes and stopping when asked.
@@ -233,6 +535,17 @@ impl DestGuard {
     /// something that is no longer a plain directory (a symlink, say).
     pub fn forget(&mut self, path: &Path) {
         self.verified.remove(path);
+    }
+
+    /// Create parent directories for `out_path` only when not already verified/created.
+    pub fn ensure_parent_cached(&mut self, out_path: &Path) -> Result<()> {
+        if let Some(parent) = out_path.parent() {
+            if !self.verified.contains(parent) {
+                std::fs::create_dir_all(parent)?;
+                self.verified.insert(parent.to_path_buf());
+            }
+        }
+        Ok(())
     }
 
     /// Refuse if any directory between `dest` and the entry is a symlink.
@@ -423,6 +736,8 @@ pub struct Input {
     /// marks an empty directory).
     pub rel: String,
     pub kind: InputKind,
+    /// Cached file size in bytes (0 for directories and symlinks).
+    pub size: u64,
 }
 
 /// Walk a set of input files/dirs into the entries an archive should contain.
@@ -447,11 +762,21 @@ pub fn collect_inputs(inputs: &[PathBuf]) -> Result<Vec<Input>> {
 
         let ty = meta.file_type();
         if ty.is_symlink() {
-            out.push(Input { path: input.to_path_buf(), rel, kind: InputKind::Symlink });
+            out.push(Input {
+                path: input.to_path_buf(),
+                rel,
+                kind: InputKind::Symlink,
+                size: 0,
+            });
         } else if ty.is_dir() {
             walk_dir(input, &rel, &mut out)?;
         } else {
-            out.push(Input { path: input.to_path_buf(), rel, kind: InputKind::File });
+            out.push(Input {
+                path: input.to_path_buf(),
+                rel,
+                kind: InputKind::File,
+                size: meta.len(),
+            });
         }
     }
     Ok(out)
@@ -465,6 +790,7 @@ fn walk_dir(dir: &Path, prefix: &str, out: &mut Vec<Input>) -> Result<()> {
             path: dir.to_path_buf(),
             rel: format!("{prefix}/"),
             kind: InputKind::EmptyDir,
+            size: 0,
         });
         return Ok(());
     }
@@ -477,11 +803,22 @@ fn walk_dir(dir: &Path, prefix: &str, out: &mut Vec<Input>) -> Result<()> {
         // a link pointing back up the tree from recursing forever.
         let ty = entry.file_type()?;
         if ty.is_symlink() {
-            out.push(Input { path: child, rel, kind: InputKind::Symlink });
+            out.push(Input {
+                path: child,
+                rel,
+                kind: InputKind::Symlink,
+                size: 0,
+            });
         } else if ty.is_dir() {
             walk_dir(&child, &rel, out)?;
         } else {
-            out.push(Input { path: child, rel, kind: InputKind::File });
+            let size = entry.metadata().map(|m| m.len()).unwrap_or(0);
+            out.push(Input {
+                path: child,
+                rel,
+                kind: InputKind::File,
+                size,
+            });
         }
     }
     Ok(())
@@ -552,4 +889,612 @@ pub fn ensure_parent(path: &Path) -> Result<()> {
         std::fs::create_dir_all(parent)?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+pub(crate) mod test_hooks {
+    use std::io;
+    use std::path::Path;
+    use std::sync::{Arc, Mutex, MutexGuard};
+
+    type BeforePreallocHook = dyn Fn(&Path) + Send + Sync;
+    type SetLenHook = dyn Fn(&Path, u64, bool) -> Option<io::Result<()>> + Send + Sync;
+    type AfterSetLenHook = dyn Fn(&Path, u64, bool, &io::Result<()>) + Send + Sync;
+    type WriteAllHook = dyn Fn(&Path, &[u8], u64) -> Option<io::Result<()>> + Send + Sync;
+    type RemoveHook = dyn Fn(&Path) -> Option<io::Result<()>> + Send + Sync;
+
+    #[derive(Default)]
+    pub(crate) struct FaultInjector {
+        pub before_prealloc: Option<Box<BeforePreallocHook>>,
+        pub on_set_len: Option<Box<SetLenHook>>,
+        pub after_set_len: Option<Box<AfterSetLenHook>>,
+        pub on_write_all: Option<Box<WriteAllHook>>,
+        pub on_remove: Option<Box<RemoveHook>>,
+    }
+
+    static TEST_LOCK: Mutex<()> = Mutex::new(());
+    static INJECTOR: Mutex<Option<Arc<FaultInjector>>> = Mutex::new(None);
+
+    pub(crate) fn with_fault_injector<R>(injector: FaultInjector, f: impl FnOnce() -> R) -> R {
+        let _serial: MutexGuard<'_, ()> = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        struct Reset;
+        impl Drop for Reset {
+            fn drop(&mut self) {
+                *INJECTOR.lock().unwrap_or_else(|e| e.into_inner()) = None;
+            }
+        }
+        *INJECTOR.lock().unwrap_or_else(|e| e.into_inner()) = Some(Arc::new(injector));
+        let _reset = Reset;
+        f()
+    }
+
+    pub(crate) fn hook_before_prealloc(path: &Path) {
+        let Some(inj) = INJECTOR.lock().unwrap_or_else(|e| e.into_inner()).clone() else {
+            return;
+        };
+        if let Some(cb) = inj.before_prealloc.as_ref() {
+            cb(path);
+        }
+    }
+
+    pub(crate) fn hook_set_len(
+        path: &Path,
+        len: u64,
+        is_final_truncate: bool,
+    ) -> Option<io::Result<()>> {
+        let inj = INJECTOR.lock().unwrap_or_else(|e| e.into_inner()).clone()?;
+        inj.on_set_len.as_ref()?(path, len, is_final_truncate)
+    }
+
+    pub(crate) fn hook_after_set_len(
+        path: &Path,
+        len: u64,
+        is_final_truncate: bool,
+        res: &io::Result<()>,
+    ) {
+        let Some(inj) = INJECTOR.lock().unwrap_or_else(|e| e.into_inner()).clone() else {
+            return;
+        };
+        if let Some(cb) = inj.after_set_len.as_ref() {
+            cb(path, len, is_final_truncate, res);
+        }
+    }
+
+    pub(crate) fn hook_write_all(
+        path: &Path,
+        buf: &[u8],
+        written_so_far: u64,
+    ) -> Option<io::Result<()>> {
+        let inj = INJECTOR.lock().unwrap_or_else(|e| e.into_inner()).clone()?;
+        inj.on_write_all.as_ref()?(path, buf, written_so_far)
+    }
+
+    pub(crate) fn hook_remove(path: &Path) -> Option<io::Result<()>> {
+        let inj = INJECTOR.lock().unwrap_or_else(|e| e.into_inner()).clone()?;
+        inj.on_remove.as_ref()?(path)
+    }
+}
+
+#[inline]
+pub(crate) fn before_prealloc_hook(path: &Path) {
+    #[cfg(test)]
+    test_hooks::hook_before_prealloc(path);
+    let _ = path;
+}
+
+#[inline]
+pub(crate) fn file_set_len(
+    file: &File,
+    path: &Path,
+    len: u64,
+    is_final_truncate: bool,
+) -> io::Result<()> {
+    #[cfg(test)]
+    {
+        let res = match test_hooks::hook_set_len(path, len, is_final_truncate) {
+            Some(r) => r,
+            None => file.set_len(len),
+        };
+        test_hooks::hook_after_set_len(path, len, is_final_truncate, &res);
+        res
+    }
+    #[cfg(not(test))]
+    {
+        let _ = (path, is_final_truncate);
+        file.set_len(len)
+    }
+}
+
+#[inline]
+pub(crate) fn file_write_all(
+    file: &mut File,
+    path: &Path,
+    buf: &[u8],
+    written_so_far: u64,
+) -> io::Result<()> {
+    #[cfg(test)]
+    if let Some(res) = test_hooks::hook_write_all(path, buf, written_so_far) {
+        return res;
+    }
+    let _ = (path, written_so_far);
+    file.write_all(buf)
+}
+
+#[inline]
+pub(crate) fn file_remove(path: &Path) -> io::Result<()> {
+    #[cfg(test)]
+    if let Some(res) = test_hooks::hook_remove(path) {
+        return res;
+    }
+    std::fs::remove_file(path)
+}
+
+const MAX_CLEANUP_FAILURES: usize = 32;
+
+#[derive(Debug)]
+struct IoWithCleanup {
+    source: io::Error,
+    cleanup: String,
+}
+
+impl std::fmt::Display for IoWithCleanup {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{} ({})", self.source, self.cleanup)
+    }
+}
+
+impl std::error::Error for IoWithCleanup {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(&self.source)
+    }
+}
+
+fn format_cleanup_summary(failures: &[(PathBuf, io::Error)], suppressed: usize) -> String {
+    let mut summary = String::from("cleanup failed (incomplete files may remain): ");
+    for (idx, (path, rm_err)) in failures.iter().enumerate() {
+        if idx > 0 {
+            summary.push_str("; ");
+        }
+        use std::fmt::Write as _;
+        let _ = write!(summary, "remove_file {}: {rm_err}", path.display());
+    }
+    if suppressed > 0 {
+        use std::fmt::Write as _;
+        let _ = write!(summary, "; and {suppressed} more cleanup failures");
+    }
+    summary
+}
+
+fn attach_cleanup_summary(err: Error, summary: String) -> Error {
+    match err {
+        Error::Io(orig) => Error::Io(io::Error::new(
+            orig.kind(),
+            IoWithCleanup {
+                source: orig,
+                cleanup: summary,
+            },
+        )),
+        Error::ResourceLimit(msg) => Error::ResourceLimit(format!("{msg} ({summary})")),
+        Error::Corrupt(msg) => Error::Corrupt(format!("{msg} ({summary})")),
+        Error::PathTraversal(msg) => Error::PathTraversal(format!("{msg} ({summary})")),
+        Error::Other(msg) => Error::Other(format!("{msg} ({summary})")),
+        Error::Cancelled => Error::CancelledWithCleanup(summary),
+        Error::CancelledWithCleanup(prev) => {
+            Error::CancelledWithCleanup(format!("{prev}; {summary}"))
+        }
+        other => Error::Other(format!("{other} ({summary})")),
+    }
+}
+
+/// Attach cleanup failure diagnostics to `err` while preserving the original error variant,
+/// `io::ErrorKind`, and original `io::Error` via `std::error::Error::source()`.
+pub(crate) fn attach_cleanup_error(err: Error, path: &Path, rm_err: io::Error) -> Error {
+    let summary = format_cleanup_summary(&[(path.to_path_buf(), rm_err)], 0);
+    attach_cleanup_summary(err, summary)
+}
+
+struct ExtractErrorState {
+    primary: Option<Error>,
+    cleanup_failures: Vec<(PathBuf, io::Error)>,
+    suppressed_cleanup_failures: usize,
+}
+
+/// Coordinates primary error ownership and bounded cleanup-failure diagnostics across
+/// parallel extraction workers. Performs zero allocations on error-free runs and never
+/// holds its mutex across filesystem I/O.
+pub(crate) struct ExtractErrorCollector {
+    state: Mutex<ExtractErrorState>,
+}
+
+impl ExtractErrorCollector {
+    pub(crate) fn new() -> Self {
+        Self {
+            state: Mutex::new(ExtractErrorState {
+                primary: None,
+                cleanup_failures: Vec::new(),
+                suppressed_cleanup_failures: 0,
+            }),
+        }
+    }
+
+    /// Record the earliest primary error immediately (before closing or deleting output
+    /// files) and broadcast abort to all workers. A real error always overrides an earlier
+    /// `Error::Cancelled`, and the first recorded real error is never overwritten.
+    pub(crate) fn record_primary(&self, err: Error, aborted: &AtomicBool, done_cv: &Condvar) {
+        {
+            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            if st.primary.is_none()
+                || (matches!(st.primary.as_ref(), Some(Error::Cancelled))
+                    && !matches!(err, Error::Cancelled))
+            {
+                st.primary = Some(err);
+            }
+        }
+        aborted.store(true, Ordering::Release);
+        done_cv.notify_all();
+    }
+
+    pub(crate) fn record_cleanup_failure(&self, path: &Path, rm_err: io::Error) {
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if st.cleanup_failures.len() < MAX_CLEANUP_FAILURES {
+            st.cleanup_failures.push((path.to_path_buf(), rm_err));
+        } else {
+            st.suppressed_cleanup_failures += 1;
+        }
+    }
+
+    /// Remove a failed/partial output file before updating its [`PreallocReservation`].
+    ///
+    /// Releases the reservation only after deletion succeeds (or returns `NotFound`).
+    /// On deletion failure, retains the reservation in `accounted_bytes` and records
+    /// a bounded cleanup diagnostic independently of primary error ownership.
+    pub(crate) fn cleanup_failed_file(
+        &self,
+        path: &Path,
+        prealloc: Option<PreallocReservation<'_>>,
+    ) {
+        match file_remove(path) {
+            Ok(()) => {
+                if let Some(p) = prealloc {
+                    p.release();
+                }
+            }
+            Err(rm_err) if rm_err.kind() == io::ErrorKind::NotFound => {
+                if let Some(p) = prealloc {
+                    p.release();
+                }
+            }
+            Err(rm_err) => {
+                if let Some(p) = prealloc {
+                    p.retain();
+                }
+                self.record_cleanup_failure(path, rm_err);
+            }
+        }
+    }
+
+    /// Synthesize the final error after all worker threads have exited.
+    pub(crate) fn into_error(self) -> Option<Error> {
+        let st = self.state.into_inner().unwrap_or_else(|e| e.into_inner());
+        if st.cleanup_failures.is_empty() && st.suppressed_cleanup_failures == 0 {
+            return st.primary;
+        }
+        let summary = format_cleanup_summary(&st.cleanup_failures, st.suppressed_cleanup_failures);
+        match st.primary {
+            Some(err) => Some(attach_cleanup_summary(err, summary)),
+            None => Some(Error::Other(summary)),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::{Arc, Barrier};
+
+    const MIB: u64 = 1024 * 1024;
+
+    #[test]
+    fn atomic_extract_budget_unifies_prealloc_and_streaming_writes() {
+        // Exact scenario from P0-02: 100 MiB total limit, file A preallocates 80 MiB,
+        // file B's 80 MiB preallocation is denied and falls back to streaming writes.
+        let budget = Arc::new(AtomicExtractBudget::new(ExtractLimits {
+            max_total_bytes: Some(100 * MIB),
+            max_file_bytes: Some(100 * MIB),
+            max_entries: None,
+        }));
+        let b_after_prealloc = Arc::new(Barrier::new(2));
+        let b_after_b_stream = Arc::new(Barrier::new(2));
+
+        let ba = budget.clone();
+        let ba_p = b_after_prealloc.clone();
+        let ba_s = b_after_b_stream.clone();
+        let t_a = std::thread::spawn(move || {
+            let mut res_a = ba
+                .try_reserve_prealloc(80 * MIB)
+                .expect("A prealloc 80 MiB");
+            assert_eq!(ba.accounted_bytes(), 80 * MIB);
+            assert_eq!(ba.committed_bytes(), 0);
+            assert_eq!(ba.reserved_bytes(), 80 * MIB);
+            ba_p.wait();
+
+            // Wait until B has streamed the remaining 20 MiB and hit the limit.
+            ba_s.wait();
+            assert_eq!(ba.accounted_bytes(), 100 * MIB);
+            assert_eq!(ba.committed_bytes(), 20 * MIB);
+            assert_eq!(ba.reserved_bytes(), 80 * MIB);
+
+            // Writing inside A's own reservation converts reserved -> committed without double-counting.
+            ba.reserve_bytes("a.bin", 30 * MIB, 30 * MIB, Some(&mut res_a))
+                .expect("A converts 30 MiB");
+            assert_eq!(ba.accounted_bytes(), 100 * MIB);
+            assert_eq!(ba.committed_bytes(), 50 * MIB);
+            assert_eq!(ba.reserved_bytes(), 50 * MIB);
+
+            ba.reserve_bytes("a.bin", 50 * MIB, 80 * MIB, Some(&mut res_a))
+                .expect("A converts remaining 50 MiB");
+            assert_eq!(ba.accounted_bytes(), 100 * MIB);
+            assert_eq!(ba.committed_bytes(), 100 * MIB);
+            assert_eq!(ba.reserved_bytes(), 0);
+
+            // Extra byte past declared size must be rejected against max_total_bytes.
+            assert!(matches!(
+                ba.reserve_bytes("a.bin", 1, 80 * MIB + 1, Some(&mut res_a)),
+                Err(Error::ResourceLimit(_))
+            ));
+            res_a.release();
+        });
+
+        let bb = budget.clone();
+        let bb_p = b_after_prealloc;
+        let bb_s = b_after_b_stream;
+        let t_b = std::thread::spawn(move || {
+            bb_p.wait();
+            assert!(
+                bb.try_reserve_prealloc(80 * MIB).is_none(),
+                "B prealloc 80 MiB must be denied while A holds 80 MiB"
+            );
+            // B must NOT be able to stream 40 MiB (would push total logical size to 120 MiB).
+            assert!(matches!(
+                bb.reserve_bytes("b.bin", 40 * MIB, 40 * MIB, None),
+                Err(Error::ResourceLimit(_))
+            ));
+            // Streaming the exact remaining 20 MiB succeeds.
+            bb.reserve_bytes("b.bin", 20 * MIB, 20 * MIB, None)
+                .expect("B streams 20 MiB");
+            assert!(matches!(
+                bb.reserve_bytes("b.bin", 1, 20 * MIB + 1, None),
+                Err(Error::ResourceLimit(_))
+            ));
+            bb_s.wait();
+        });
+
+        t_a.join().unwrap();
+        t_b.join().unwrap();
+        assert_eq!(budget.committed_bytes(), 100 * MIB);
+        assert_eq!(budget.accounted_bytes(), 100 * MIB);
+        assert_eq!(budget.reserved_bytes(), 0);
+
+        // Actual < declared: explicit release after confirmed truncate returns unused tail.
+        let b2 = AtomicExtractBudget::new(ExtractLimits {
+            max_total_bytes: Some(50 * MIB),
+            ..Default::default()
+        });
+        {
+            let mut r = b2.try_reserve_prealloc(40 * MIB).unwrap();
+            b2.reserve_bytes("short.bin", 10 * MIB, 10 * MIB, Some(&mut r))
+                .unwrap();
+            assert_eq!(b2.accounted_bytes(), 40 * MIB);
+            assert_eq!(b2.reserved_bytes(), 30 * MIB);
+            r.release();
+        }
+        assert_eq!(b2.committed_bytes(), 10 * MIB);
+        assert_eq!(b2.accounted_bytes(), 10 * MIB);
+        assert_eq!(b2.reserved_bytes(), 0);
+
+        // Simulated `set_len` failure releases reservation explicitly with zero leak.
+        {
+            let r = b2.try_reserve_prealloc(40 * MIB).unwrap();
+            assert_eq!(b2.accounted_bytes(), 50 * MIB);
+            r.release();
+        }
+        assert_eq!(b2.accounted_bytes(), 10 * MIB);
+        assert_eq!(b2.reserved_bytes(), 0);
+
+        // Fail-closed: dropping without release() OR calling retain() keeps reservation charged
+        // so peer threads cannot re-allocate space still held by a lingering file.
+        {
+            let mut r = b2.try_reserve_prealloc(40 * MIB).unwrap();
+            b2.reserve_bytes("stuck.bin", 10 * MIB, 10 * MIB, Some(&mut r))
+                .unwrap();
+            // Implicit Drop must retain the remaining 30 MiB.
+        }
+        assert_eq!(b2.committed_bytes(), 20 * MIB);
+        assert_eq!(b2.reserved_bytes(), 30 * MIB);
+        assert_eq!(b2.accounted_bytes(), 50 * MIB);
+        assert!(b2.try_reserve_prealloc(MIB).is_none());
+        assert!(matches!(
+            b2.reserve_bytes("peer.bin", 1, 1, None),
+            Err(Error::ResourceLimit(_))
+        ));
+
+        // Explicit retain() behaves identically (simulating unlink EACCES after truncate EIO).
+        let b3 = AtomicExtractBudget::new(ExtractLimits {
+            max_total_bytes: Some(5 * MIB),
+            ..Default::default()
+        });
+        {
+            let mut r = b3.try_reserve_prealloc(4 * MIB).unwrap();
+            b3.reserve_bytes("s1.bin", 2 * MIB, 2 * MIB, Some(&mut r))
+                .unwrap();
+            r.retain();
+        }
+        assert_eq!(b3.accounted_bytes(), 4 * MIB);
+        assert_eq!(b3.reserved_bytes(), 2 * MIB);
+        b3.reserve_bytes("s2.bin", MIB, MIB, None)
+            .expect("only 1 MiB remains");
+        assert!(matches!(
+            b3.reserve_bytes("s2.bin", 1, MIB + 1, None),
+            Err(Error::ResourceLimit(_))
+        ));
+
+        // Concurrent stress across 8 threads mixing normal release, early truncate release,
+        // failed cleanup retain(), and removal release(); zero underflow / double-free / overshoot.
+        let stress_limit = 32 * MIB;
+        let sb = Arc::new(AtomicExtractBudget::new(ExtractLimits {
+            max_total_bytes: Some(stress_limit),
+            ..Default::default()
+        }));
+        let retained_total = Arc::new(AtomicU64::new(0));
+        let mut handles = Vec::new();
+        for tid in 0..8usize {
+            let b = sb.clone();
+            let rt = retained_total.clone();
+            handles.push(std::thread::spawn(move || {
+                for round in 0..50usize {
+                    let decl = 2 * MIB;
+                    let mut pre = b.try_reserve_prealloc(decl);
+                    let mut written = 0u64;
+                    let actual = if round % 3 == 0 {
+                        MIB
+                    } else if round % 3 == 1 {
+                        decl
+                    } else {
+                        decl + 512 * 1024
+                    };
+                    let mut failed = false;
+                    while written < actual {
+                        let step = (256 * 1024).min(actual - written);
+                        if b.reserve_bytes(
+                            &format!("t{tid}_{round}"),
+                            step,
+                            written + step,
+                            pre.as_mut(),
+                        )
+                        .is_err()
+                        {
+                            failed = true;
+                            break;
+                        }
+                        written += step;
+                        assert!(b.accounted_bytes() <= stress_limit);
+                        assert!(b.committed_bytes() <= b.accounted_bytes());
+                    }
+                    if let Some(p) = pre.take() {
+                        if failed && round % 10 == 0 && p.remaining > 0 {
+                            rt.fetch_add(p.remaining, Ordering::Relaxed);
+                            p.retain();
+                        } else {
+                            p.release();
+                        }
+                    }
+                }
+            }));
+        }
+        for h in handles {
+            h.join().unwrap();
+        }
+        assert_eq!(sb.reserved_bytes(), retained_total.load(Ordering::Acquire));
+        assert_eq!(
+            sb.accounted_bytes(),
+            sb.committed_bytes() + retained_total.load(Ordering::Acquire)
+        );
+        assert!(sb.accounted_bytes() <= stress_limit);
+    }
+
+    #[test]
+    fn extract_error_collector_semantics_and_bounds() {
+        let aborted = AtomicBool::new(false);
+        let cv = Condvar::new();
+
+        // 1. First real error wins regardless of order; real error overrides earlier Cancelled.
+        let c1 = ExtractErrorCollector::new();
+        c1.record_primary(Error::Cancelled, &aborted, &cv);
+        assert!(aborted.load(Ordering::Acquire));
+        c1.record_primary(Error::Io(io::Error::from_raw_os_error(5)), &aborted, &cv);
+        c1.record_primary(Error::Io(io::Error::from_raw_os_error(28)), &aborted, &cv);
+        match c1.into_error() {
+            Some(Error::Io(e)) => assert_eq!(e.raw_os_error(), Some(5)),
+            other => panic!("expected raw Io(5), got {other:?}"),
+        }
+
+        // 2. Clean cancel with zero cleanup failures stays Error::Cancelled.
+        let c2 = ExtractErrorCollector::new();
+        c2.record_primary(Error::Cancelled, &aborted, &cv);
+        assert!(matches!(c2.into_error(), Some(Error::Cancelled)));
+
+        // 3. Cancel + cleanup failure returns CancelledWithCleanup and keeps is_cancelled().
+        let c3 = ExtractErrorCollector::new();
+        c3.record_primary(Error::Cancelled, &aborted, &cv);
+        c3.record_cleanup_failure(
+            Path::new("/tmp/f1.bin"),
+            io::Error::new(io::ErrorKind::PermissionDenied, "denied"),
+        );
+        match c3.into_error() {
+            Some(err @ Error::CancelledWithCleanup(_)) => {
+                assert!(err.is_cancelled());
+                let s = err.to_string();
+                assert!(
+                    s.contains("f1.bin") && s.contains("cleanup failed") && s.contains("denied")
+                );
+            }
+            other => panic!("expected CancelledWithCleanup, got {other:?}"),
+        }
+
+        // 4. Io + cleanup failure preserves kind(), source() raw_os_error(), and Display.
+        let c4 = ExtractErrorCollector::new();
+        let orig = io::Error::from_raw_os_error(5);
+        let orig_kind = orig.kind();
+        c4.record_primary(Error::Io(orig), &aborted, &cv);
+        c4.record_cleanup_failure(
+            Path::new("/tmp/s2.bin"),
+            io::Error::new(io::ErrorKind::PermissionDenied, "EACCES"),
+        );
+        match c4.into_error() {
+            Some(Error::Io(e)) => {
+                assert_eq!(e.kind(), orig_kind);
+                let src_code = std::error::Error::source(&e)
+                    .and_then(|s| s.downcast_ref::<io::Error>())
+                    .and_then(|s| s.raw_os_error());
+                assert_eq!(src_code, Some(5));
+                let s = e.to_string();
+                assert!(
+                    s.contains("s2.bin") && s.contains("cleanup failed") && s.contains("EACCES")
+                );
+            }
+            other => panic!("expected IoWithCleanup, got {other:?}"),
+        }
+
+        // 5. NotFound releases PreallocReservation and produces no cleanup failure.
+        let budget = AtomicExtractBudget::new(ExtractLimits {
+            max_total_bytes: Some(MIB),
+            ..Default::default()
+        });
+        let pre = budget.try_reserve_prealloc(MIB).unwrap();
+        let c5 = ExtractErrorCollector::new();
+        c5.record_primary(Error::Cancelled, &aborted, &cv);
+        let missing = std::env::temp_dir().join(format!(
+            "ziplyn-nonexistent-cleanup-{}.bin",
+            std::process::id()
+        ));
+        c5.cleanup_failed_file(&missing, Some(pre));
+        assert_eq!(budget.reserved_bytes(), 0);
+        assert_eq!(budget.accounted_bytes(), 0);
+        assert!(matches!(c5.into_error(), Some(Error::Cancelled)));
+
+        // 6. Bounded collection caps entries at MAX_CLEANUP_FAILURES and summarizes overflow.
+        let c6 = ExtractErrorCollector::new();
+        c6.record_primary(Error::Cancelled, &aborted, &cv);
+        for i in 0..(MAX_CLEANUP_FAILURES + 5) {
+            c6.record_cleanup_failure(
+                Path::new(&format!("f{i}.bin")),
+                io::Error::new(io::ErrorKind::PermissionDenied, "denied"),
+            );
+        }
+        let s6 = c6.into_error().unwrap().to_string();
+        assert!(s6.contains("f0.bin"));
+        assert!(s6.contains(&format!("f{}.bin", MAX_CLEANUP_FAILURES - 1)));
+        assert!(!s6.contains(&format!("f{MAX_CLEANUP_FAILURES}.bin")));
+        assert!(s6.contains("and 5 more cleanup failures"));
+    }
 }

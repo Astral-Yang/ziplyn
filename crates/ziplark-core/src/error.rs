@@ -35,6 +35,9 @@ pub enum Error {
     #[error("cancelled")]
     Cancelled,
 
+    #[error("cancelled ({0})")]
+    CancelledWithCleanup(String),
+
     #[error("this multi-volume archive is incomplete — {} is missing", .0.display())]
     MissingVolume(PathBuf),
 
@@ -48,5 +51,10 @@ impl Error {
     }
     pub fn corrupt(msg: impl Into<String>) -> Self {
         Error::Corrupt(msg.into())
+    }
+    /// Returns true when the operation was cancelled (whether cleanup succeeded
+    /// cleanly or left uncleaned residual files).
+    pub fn is_cancelled(&self) -> bool {
+        matches!(self, Error::Cancelled | Error::CancelledWithCleanup(_))
     }
 }

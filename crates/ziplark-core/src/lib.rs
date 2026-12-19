@@ -29,6 +29,8 @@ pub mod volumes;
 
 pub use detect::{detect, detect_by_extension};
 pub use error::{Error, Result};
+#[doc(hidden)]
+pub use formats::with_worker_threads;
 pub use matcher::{MatchMode, Selector};
 pub use model::{
     ArchiveAttributes, ArchiveEntry, ArchiveInfo, ConvertReport, CreateReport, DiffEntry,
@@ -213,11 +215,23 @@ pub fn parse_byte_size(s: &str) -> Result<u64> {
         return Err(Error::other("split size must not be empty"));
     }
     let upper = s.to_ascii_uppercase();
-    let (num_str, mult): (&str, f64) = if let Some(n) = upper.strip_suffix("GIB").or_else(|| upper.strip_suffix("GB")).or_else(|| upper.strip_suffix('G')) {
+    let (num_str, mult): (&str, f64) = if let Some(n) = upper
+        .strip_suffix("GIB")
+        .or_else(|| upper.strip_suffix("GB"))
+        .or_else(|| upper.strip_suffix('G'))
+    {
         (n.trim(), 1024.0 * 1024.0 * 1024.0)
-    } else if let Some(n) = upper.strip_suffix("MIB").or_else(|| upper.strip_suffix("MB")).or_else(|| upper.strip_suffix('M')) {
+    } else if let Some(n) = upper
+        .strip_suffix("MIB")
+        .or_else(|| upper.strip_suffix("MB"))
+        .or_else(|| upper.strip_suffix('M'))
+    {
         (n.trim(), 1024.0 * 1024.0)
-    } else if let Some(n) = upper.strip_suffix("KIB").or_else(|| upper.strip_suffix("KB")).or_else(|| upper.strip_suffix('K')) {
+    } else if let Some(n) = upper
+        .strip_suffix("KIB")
+        .or_else(|| upper.strip_suffix("KB"))
+        .or_else(|| upper.strip_suffix('K'))
+    {
         (n.trim(), 1024.0)
     } else if let Some(n) = upper.strip_suffix('B') {
         (n.trim(), 1.0)
@@ -350,7 +364,6 @@ impl DiffOptions {
     }
 }
 
-
 /// A progress callback. The engine calls it as work proceeds — between entries,
 /// and part-way through large ones — and **returning `false` asks it to stop**,
 /// which surfaces to the caller as [`Error::Cancelled`]. Use `|_| true` if you
@@ -372,15 +385,26 @@ pub fn archive_stem(name: &str) -> String {
 
     // Strip `.001` .. `.9999` suffix if preceded by another dot.
     if let Some((base, ext)) = work.rsplit_once('.') {
-        if (2..=4).contains(&ext.len()) && ext.chars().all(|c| c.is_ascii_digit()) && base.contains('.') {
+        if (2..=4).contains(&ext.len())
+            && ext.chars().all(|c| c.is_ascii_digit())
+            && base.contains('.')
+        {
             work = base;
         }
     }
 
     let l = work.to_ascii_lowercase();
     for ext in [
-        ".tar.gz", ".tar.bz2", ".tar.xz", ".tar.zst", ".tar.lz4", ".cpio.gz", ".cpio.bz2",
-        ".cpio.xz", ".cpio.zst", ".cpio.lz4",
+        ".tar.gz",
+        ".tar.bz2",
+        ".tar.xz",
+        ".tar.zst",
+        ".tar.lz4",
+        ".cpio.gz",
+        ".cpio.bz2",
+        ".cpio.xz",
+        ".cpio.zst",
+        ".cpio.lz4",
     ] {
         if l.ends_with(ext) {
             return work[..work.len() - ext.len()].to_string();
@@ -495,7 +519,10 @@ pub fn unique_sibling_dir(path: PathBuf) -> PathBuf {
         return path;
     }
     let parent = path.parent().unwrap_or(Path::new("."));
-    let name = path.file_name().and_then(|s| s.to_str()).unwrap_or("Archive");
+    let name = path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("Archive");
     for n in 2..1000 {
         let cand = parent.join(format!("{name} ({n})"));
         if !cand.exists() {
@@ -661,7 +688,10 @@ pub fn create(
 fn strip_volume_suffix(path: &Path) -> PathBuf {
     if let Some(name) = path.file_name().and_then(|n| n.to_str()) {
         if let Some((base, ext)) = name.rsplit_once('.') {
-            if (2..=4).contains(&ext.len()) && ext.chars().all(|c| c.is_ascii_digit()) && base.contains('.') {
+            if (2..=4).contains(&ext.len())
+                && ext.chars().all(|c| c.is_ascii_digit())
+                && base.contains('.')
+            {
                 return path.with_file_name(base);
             }
         }
@@ -866,7 +896,8 @@ pub fn remove(
             "refusing to remove entries without at least one pattern",
         ));
     }
-    let fmt = detect(archive).ok_or_else(|| Error::UnsupportedFormat(Some(archive.to_path_buf())))?;
+    let fmt =
+        detect(archive).ok_or_else(|| Error::UnsupportedFormat(Some(archive.to_path_buf())))?;
     if !fmt.can_modify() {
         return Err(Error::CreateUnsupported(fmt.label().to_string()));
     }
@@ -956,7 +987,12 @@ pub fn remove(
             password: opts.password.clone(),
             split_size: None,
         };
-        let rep = create(&tmp_archive, &remaining_inputs, &create_opts, Some(progress))?;
+        let rep = create(
+            &tmp_archive,
+            &remaining_inputs,
+            &create_opts,
+            Some(progress),
+        )?;
         formats::zip::replace_archive_file(&tmp_archive, archive)?;
         let bytes_out = std::fs::metadata(archive)?.len();
         Ok(RemoveReport {
@@ -1147,9 +1183,13 @@ pub fn grep(
     };
 
     match fmt {
-        Format::Zip => {
-            formats::zip::scan_files(path, &opts.password, &selector, max_file_size, &mut scan_one)?
-        }
+        Format::Zip => formats::zip::scan_files(
+            path,
+            &opts.password,
+            &selector,
+            max_file_size,
+            &mut scan_one,
+        )?,
         Format::Tar
         | Format::TarGz
         | Format::TarBz2
@@ -1158,15 +1198,13 @@ pub fn grep(
         | Format::TarLz4 => {
             formats::tar::scan_files(path, fmt, &selector, max_file_size, &mut scan_one)?
         }
-        Format::SevenZ => {
-            formats::sevenz::scan_files(
-                path,
-                &opts.password,
-                &selector,
-                max_file_size,
-                &mut scan_one,
-            )?
-        }
+        Format::SevenZ => formats::sevenz::scan_files(
+            path,
+            &opts.password,
+            &selector,
+            max_file_size,
+            &mut scan_one,
+        )?,
         _ => {
             let info = list(
                 path,
@@ -1235,10 +1273,13 @@ pub fn rename(
     let to_clean = to.replace('\\', "/");
     let to_clean = to_clean.trim_start_matches("./").trim_matches('/');
     if from_clean.is_empty() || to_clean.is_empty() {
-        return Err(Error::other("rename source and destination paths must not be empty"));
+        return Err(Error::other(
+            "rename source and destination paths must not be empty",
+        ));
     }
 
-    let fmt = detect(archive).ok_or_else(|| Error::UnsupportedFormat(Some(archive.to_path_buf())))?;
+    let fmt =
+        detect(archive).ok_or_else(|| Error::UnsupportedFormat(Some(archive.to_path_buf())))?;
     if !fmt.can_modify() {
         return Err(Error::CreateUnsupported(fmt.label().to_string()));
     }
@@ -1267,7 +1308,9 @@ pub fn rename(
         .count() as u64;
 
     if entries_renamed == 0 {
-        return Err(Error::other(format!("entry not found in archive: {from_clean}")));
+        return Err(Error::other(format!(
+            "entry not found in archive: {from_clean}"
+        )));
     }
 
     let stage = std::env::temp_dir().join(format!(
@@ -1308,7 +1351,12 @@ pub fn rename(
             password: opts.password.clone(),
             split_size: None,
         };
-        create(&tmp_archive, &remaining_inputs, &create_opts, Some(progress))?;
+        create(
+            &tmp_archive,
+            &remaining_inputs,
+            &create_opts,
+            Some(progress),
+        )?;
         formats::zip::replace_archive_file(&tmp_archive, archive)?;
         let bytes_out = std::fs::metadata(archive)?.len();
         Ok(RenameReport {
@@ -1343,83 +1391,102 @@ pub fn hash(
     let mut files_hashed = 0u64;
     let mut total_bytes = 0u64;
 
-    let mut hash_one = |entry_path: &str, _size: u64, rd: &mut dyn std::io::Read| -> Result<bool> {
-        formats::report(
-            progress,
-            Progress {
-                current_path: entry_path.to_string(),
-                entries_done: files_hashed,
-                entries_total: 0,
-                bytes_done: total_bytes,
-                bytes_total: 0,
-            },
-        )?;
-        let (digest, n) = compute_stream_digest(rd, algo)?;
-        files_hashed += 1;
-        total_bytes += n;
-        entries.push(EntryHash {
-            path: entry_path.to_string(),
-            size: n,
-            digest,
-        });
-        Ok(true)
+    let zip_parallel_items = if fmt == Format::Zip {
+        formats::zip::hash_files_parallel(path, &opts.password, &selector, progress, |rd| {
+            compute_stream_digest(rd, algo)
+        })?
+    } else {
+        None
     };
 
-    match fmt {
-        Format::Zip => {
-            formats::zip::scan_files(path, &opts.password, &selector, u64::MAX, &mut hash_one)?
+    if let Some(items) = zip_parallel_items {
+        for (entry_path, digest, n) in items {
+            files_hashed += 1;
+            total_bytes += n;
+            entries.push(EntryHash {
+                path: entry_path,
+                size: n,
+                digest,
+            });
         }
-        Format::Tar
-        | Format::TarGz
-        | Format::TarBz2
-        | Format::TarXz
-        | Format::TarZst
-        | Format::TarLz4 => {
-            formats::tar::scan_files(path, fmt, &selector, u64::MAX, &mut hash_one)?
-        }
-        Format::SevenZ => {
-            formats::sevenz::scan_files(
+    } else {
+        let mut hash_one =
+            |entry_path: &str, _size: u64, rd: &mut dyn std::io::Read| -> Result<bool> {
+                formats::report(
+                    progress,
+                    Progress {
+                        current_path: entry_path.to_string(),
+                        entries_done: files_hashed,
+                        entries_total: 0,
+                        bytes_done: total_bytes,
+                        bytes_total: 0,
+                    },
+                )?;
+                let (digest, n) = compute_stream_digest(rd, algo)?;
+                files_hashed += 1;
+                total_bytes += n;
+                entries.push(EntryHash {
+                    path: entry_path.to_string(),
+                    size: n,
+                    digest,
+                });
+                Ok(true)
+            };
+
+        match fmt {
+            Format::Zip => {
+                formats::zip::scan_files(path, &opts.password, &selector, u64::MAX, &mut hash_one)?
+            }
+            Format::Tar
+            | Format::TarGz
+            | Format::TarBz2
+            | Format::TarXz
+            | Format::TarZst
+            | Format::TarLz4 => {
+                formats::tar::scan_files(path, fmt, &selector, u64::MAX, &mut hash_one)?
+            }
+            Format::SevenZ => formats::sevenz::scan_files(
                 path,
                 &opts.password,
                 &selector,
                 u64::MAX,
                 &mut hash_one,
-            )?
-        }
-        _ => {
-            let info = list(
-                path,
-                &ListOptions {
-                    password: opts.password.clone(),
-                    encoding: None,
-                },
-            )?;
-            for entry in &info.entries {
-                if entry.is_dir || !selector.matches(&entry.path) {
-                    continue;
-                }
-                if entry.size == 0
-                    && !matches!(
-                        fmt,
-                        Format::Gz | Format::Bz2 | Format::Xz | Format::Zst | Format::Lz4
-                    )
-                {
-                    let mut empty = std::io::empty();
-                    hash_one(&entry.path, 0, &mut empty)?;
-                    continue;
-                }
-                let content = read_entry(
+            )?,
+            _ => {
+                let info = list(
                     path,
-                    &entry.path,
-                    &ReadOptions {
+                    &ListOptions {
                         password: opts.password.clone(),
-                        offset: 0,
-                        max_bytes: 64 * 1024 * 1024,
                         encoding: None,
                     },
                 )?;
-                let mut cursor = std::io::Cursor::new(&content.bytes);
-                hash_one(&entry.path, content.size, &mut cursor)?;
+                for entry in &info.entries {
+                    if entry.is_dir || !selector.matches(&entry.path) {
+                        continue;
+                    }
+                    if entry.size == 0
+                        && !matches!(
+                            fmt,
+                            Format::Gz | Format::Bz2 | Format::Xz | Format::Zst | Format::Lz4
+                        )
+                    {
+                        let mut empty = std::io::empty();
+                        hash_one(&entry.path, 0, &mut empty)?;
+                        continue;
+                    }
+                    let content = read_entry(
+                        path,
+                        &entry.path,
+                        &ReadOptions {
+                            password: opts.password.clone(),
+                            offset: 0,
+                            max_bytes: 64 * 1024 * 1024,
+                            encoding: None,
+                        },
+                    )?;
+                    let mut cursor = std::io::Cursor::new(&content.bytes);
+                    hash_one(&entry.path, content.size, &mut cursor)?;
+                }
             }
         }
     }
@@ -1470,10 +1537,7 @@ pub fn hash(
     })
 }
 
-fn compute_stream_digest(
-    rd: &mut dyn std::io::Read,
-    algo: HashAlgorithm,
-) -> Result<(String, u64)> {
+fn compute_stream_digest(rd: &mut dyn std::io::Read, algo: HashAlgorithm) -> Result<(String, u64)> {
     let mut buf = [0u8; 64 * 1024];
     let mut total = 0u64;
     match algo {
@@ -1571,11 +1635,7 @@ pub fn diff(
         }
     }
 
-    let mut all_paths: Vec<String> = left_map
-        .keys()
-        .chain(right_map.keys())
-        .cloned()
-        .collect();
+    let mut all_paths: Vec<String> = left_map.keys().chain(right_map.keys()).cloned().collect();
     all_paths.sort();
     all_paths.dedup();
 
@@ -1657,8 +1717,14 @@ pub fn diff(
                     } else if l.size > 0 && l.size <= 16 * 1024 * 1024 {
                         // Formats like tar (and RAR5 BLAKE2sp entries) don't store
                         // per-entry CRC32 in headers; compare bytes directly when sizes match.
-                        let lb = read_diff_entry(left, &l.path, &opts.left_password, 16 * 1024 * 1024)?;
-                        let rb = read_diff_entry(right, &r.path, &opts.right_password, 16 * 1024 * 1024)?;
+                        let lb =
+                            read_diff_entry(left, &l.path, &opts.left_password, 16 * 1024 * 1024)?;
+                        let rb = read_diff_entry(
+                            right,
+                            &r.path,
+                            &opts.right_password,
+                            16 * 1024 * 1024,
+                        )?;
                         if let (Some(lb), Some(rb)) = (lb, rb) {
                             is_mod = lb != rb;
                             left_bytes_cache = Some(lb);
@@ -1676,11 +1742,21 @@ pub fn diff(
                     {
                         let lb = match left_bytes_cache {
                             Some(b) => Some(b),
-                            None => read_diff_entry(left, &l.path, &opts.left_password, 4 * 1024 * 1024)?,
+                            None => read_diff_entry(
+                                left,
+                                &l.path,
+                                &opts.left_password,
+                                4 * 1024 * 1024,
+                            )?,
                         };
                         let rb = match right_bytes_cache {
                             Some(b) => Some(b),
-                            None => read_diff_entry(right, &r.path, &opts.right_password, 4 * 1024 * 1024)?,
+                            None => read_diff_entry(
+                                right,
+                                &r.path,
+                                &opts.right_password,
+                                4 * 1024 * 1024,
+                            )?,
                         };
                         match (lb, rb) {
                             (Some(lb), Some(rb)) => unified_text_diff(p, &lb, &rb),
@@ -1844,4 +1920,3 @@ fn unified_text_diff(path: &str, old_bytes: &[u8], new_bytes: &[u8]) -> Option<S
     }
     Some(out)
 }
-

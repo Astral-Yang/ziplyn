@@ -1,23 +1,27 @@
 use crate::encoding::NameDecoder;
 use crate::error::{Error, Result};
+use crate::formats::async_writer::{AsyncFileWriter, WriteJob, ASYNC_MAX_FILE_BYTES};
+use crate::formats::par_gzip::ParGzEncoder;
 use crate::formats::{
-    collect_inputs, copy_watched_limited, create_file, ensure_parent, prepare_dir, read_bounded,
-    report, unpack_link, DestGuard, ExtractBudget, Input, InputKind,
+    collect_inputs, copy_watched_limited_with_buf, create_file, prepare_dir, read_bounded, report,
+    restore_file_metadata_handle, unpack_link, worker_threads, DestGuard, ExtractBudget, Input,
+    InputKind, COPY_CHUNK, IO_BUF_BYTES,
 };
 use crate::model::*;
 use crate::volumes::{VolumeReader, VolumeSet};
 use crate::{CreateOptions, ExtractOptions, Level, ListOptions, ProgressFn, ReadOptions};
+use std::collections::HashSet;
 use std::fs::File;
-use std::io::{self, Read, Write};
+use std::io::{self, BufReader, BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
 
 /// Build a decompressing reader for any tar variant (single-file or `.001` split set).
 fn open_reader(path: &Path, fmt: Format) -> Result<Box<dyn Read>> {
     let set = VolumeSet::inspect(path);
-    let f = VolumeReader::open(&set)?;
+    let f = BufReader::with_capacity(IO_BUF_BYTES, VolumeReader::open(&set)?);
     Ok(match fmt {
         Format::Tar => Box::new(f),
-        Format::TarGz => Box::new(flate2::read::GzDecoder::new(f)),
+        Format::TarGz => Box::new(flate2::read::MultiGzDecoder::new(f)),
         Format::TarBz2 => Box::new(bzip2::read::BzDecoder::new(f)),
         Format::TarXz => Box::new(xz2::read::XzDecoder::new(f)),
         Format::TarZst => Box::new(zstd::stream::read::Decoder::new(f)?),
@@ -91,37 +95,158 @@ pub fn extract(
     let mut guard = DestGuard::new(&opts.dest);
     let mut budget = ExtractBudget::new(opts.limits);
     let mut names = NameDecoder::with_override(opts.encoding.as_deref())?;
-    for (i, entry) in archive.entries()?.enumerate() {
-        let mut entry = entry?;
-        let idx = i as u64 + 1;
-        let raw = entry.path_bytes().into_owned();
-        names.sample(&raw);
-        let name = names.decode(&raw);
-        if !selector.matches(&name) {
-            continue;
-        }
-        budget.record_entry(&name)?;
-        // Validates the name *and* refuses to descend through a symlink — tar
-        // is the one format of ours that stores links, so an earlier entry can
-        // have planted one right in our path.
-        let out_path = guard.join(&name)?;
+    let mut scratch = vec![0u8; COPY_CHUNK];
+    let use_async = worker_threads() > 1;
+    let mut async_writer = use_async.then(AsyncFileWriter::new);
+    let mut queued_paths: HashSet<PathBuf> = HashSet::new();
 
-        let kind = entry.header().entry_type();
-        if kind.is_dir() {
-            prepare_dir(&out_path, &name)?;
-            report.dirs_created += 1;
-            continue;
-        }
-        ensure_parent(&out_path)?;
+    let iter_res = (|| -> Result<()> {
+        for (i, entry) in archive.entries()?.enumerate() {
+            let mut entry = entry?;
+            let idx = i as u64 + 1;
+            let raw = entry.path_bytes().into_owned();
+            names.sample(&raw);
+            let name = names.decode(&raw);
+            if !selector.matches(&name) {
+                continue;
+            }
+            budget.record_entry(&name)?;
+            // Validates the name *and* refuses to descend through a symlink — tar
+            // is the one format of ours that stores links, so an earlier entry can
+            // have planted one right in our path.
+            let out_path = guard.join(&name)?;
 
-        if kind.is_symlink() || kind.is_hard_link() {
-            let target_raw = entry
-                .link_name_bytes()
-                .ok_or_else(|| Error::corrupt(format!("{name}: link entry with no target")))?
-                .into_owned();
-            let target = names.decode(&target_raw);
-            unpack_link(&mut guard, kind.is_symlink(), &target, &out_path, opts.overwrite)?;
+            let kind = entry.header().entry_type();
+            if kind.is_dir() {
+                prepare_dir(&out_path, &name)?;
+                report.dirs_created += 1;
+                continue;
+            }
+            guard.ensure_parent_cached(&out_path)?;
+
+            if kind.is_symlink() || kind.is_hard_link() {
+                if let Some(w) = async_writer.as_mut() {
+                    w.drain_barrier()?;
+                    queued_paths.clear();
+                }
+                let target_raw = entry
+                    .link_name_bytes()
+                    .ok_or_else(|| Error::corrupt(format!("{name}: link entry with no target")))?
+                    .into_owned();
+                let target = names.decode(&target_raw);
+                unpack_link(
+                    &mut guard,
+                    kind.is_symlink(),
+                    &target,
+                    &out_path,
+                    opts.overwrite,
+                )?;
+                report.files_written += 1;
+                crate::formats::report(
+                    progress,
+                    Progress {
+                        current_path: name,
+                        entries_done: idx,
+                        entries_total: 0,
+                        bytes_done: report.bytes_written,
+                        bytes_total: 0,
+                    },
+                )?;
+                continue;
+            }
+
+            // Refuse special Unix device nodes and FIFOs in untrusted archives.
+            if !(kind.is_file() || kind.is_gnu_sparse()) {
+                return Err(Error::other(format!(
+                    "refusing to extract unsupported special tar entry '{name}' ({kind:?})"
+                )));
+            }
+
+            let mode = entry.header().mode().ok();
+            let mtime = entry.header().mtime().ok().map(|m| m as i64);
+            let entry_size = entry.size();
+
+            if let Some(w) = async_writer.as_mut() {
+                if entry_size <= ASYNC_MAX_FILE_BYTES as u64 {
+                    if !queued_paths.insert(out_path.clone()) {
+                        w.drain_barrier()?;
+                        queued_paths.clear();
+                        queued_paths.insert(out_path.clone());
+                    }
+                    let mut data = Vec::with_capacity(entry_size as usize);
+                    let mut total = 0u64;
+                    loop {
+                        let n = entry.read(&mut scratch)?;
+                        if n == 0 {
+                            break;
+                        }
+                        let next_total = total.saturating_add(n as u64);
+                        budget.check_entry_bytes(&name, next_total)?;
+                        data.extend_from_slice(&scratch[..n]);
+                        total = next_total;
+                    }
+                    budget.commit_bytes(total);
+                    w.submit(WriteJob {
+                        path: out_path,
+                        data,
+                        overwrite: opts.overwrite,
+                        mode,
+                        mtime,
+                    })?;
+                    report.files_written += 1;
+                    report.bytes_written += total;
+                    crate::formats::report(
+                        progress,
+                        Progress {
+                            current_path: name,
+                            entries_done: idx,
+                            entries_total: 0,
+                            bytes_done: report.bytes_written,
+                            bytes_total: 0,
+                        },
+                    )?;
+                    continue;
+                } else {
+                    w.drain_barrier()?;
+                    queued_paths.clear();
+                }
+            }
+
+            // Stream large entries directly through `copy_watched_limited_with_buf`
+            // so they support mid-file cancellation, progress updates, and Zip Bomb limits.
+            let mut out = create_file(&out_path, opts.overwrite)?;
+            let done_before = report.bytes_written;
+            let copied = copy_watched_limited_with_buf(
+                &mut entry,
+                &mut out,
+                &mut scratch,
+                &mut budget,
+                &name,
+                |so_far| {
+                    progress(Progress {
+                        current_path: name.clone(),
+                        entries_done: idx,
+                        entries_total: 0,
+                        bytes_done: done_before + so_far,
+                        bytes_total: 0,
+                    })
+                },
+            );
+            let n = match copied {
+                Ok(n) => {
+                    let _ = out.flush();
+                    restore_file_metadata_handle(&out, mode, mtime);
+                    drop(out);
+                    n
+                }
+                Err(e) => {
+                    drop(out);
+                    let _ = std::fs::remove_file(&out_path);
+                    return Err(e);
+                }
+            };
             report.files_written += 1;
+            report.bytes_written += n;
             crate::formats::report(
                 progress,
                 Progress {
@@ -132,73 +257,28 @@ pub fn extract(
                     bytes_total: 0,
                 },
             )?;
-            continue;
         }
+        Ok(())
+    })();
 
-        // Refuse special Unix device nodes and FIFOs in untrusted archives.
-        if !(kind.is_file() || kind.is_gnu_sparse()) {
-            return Err(Error::other(format!(
-                "refusing to extract unsupported special tar entry '{name}' ({kind:?})"
-            )));
+    if let Some(w) = async_writer {
+        if let Err(e) = iter_res {
+            w.abort();
+            return Err(e);
         }
-
-        let mode = entry.header().mode().ok();
-        let mtime = entry.header().mtime().ok().map(|m| m as i64);
-
-        // Stream through `copy_watched_limited` so large tar entries support
-        // mid-file cancellation, progress updates, and Zip Bomb limits.
-        let mut out = create_file(&out_path, opts.overwrite)?;
-        let done_before = report.bytes_written;
-        let copied = copy_watched_limited(&mut entry, &mut out, &mut budget, &name, |so_far| {
-            progress(Progress {
-                current_path: name.clone(),
-                entries_done: idx,
-                entries_total: 0,
-                bytes_done: done_before + so_far,
-                bytes_total: 0,
-            })
-        });
-        drop(out);
-        let n = match copied {
-            Ok(n) => n,
-            Err(e) => {
-                let _ = std::fs::remove_file(&out_path);
-                return Err(e);
-            }
-        };
-        restore_tar_metadata(&out_path, mode, mtime);
-        report.files_written += 1;
-        report.bytes_written += n;
-        crate::formats::report(
-            progress,
-            Progress {
-                current_path: name,
-                entries_done: idx,
-                entries_total: 0,
-                bytes_done: report.bytes_written,
-                bytes_total: 0,
-            },
-        )?;
+        w.finish()?;
+    } else {
+        iter_res?;
     }
     Ok(report)
 }
 
-fn restore_tar_metadata(path: &Path, mode: Option<u32>, mtime: Option<i64>) {
-    #[cfg(unix)]
-    if let Some(mode) = mode {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode & 0o7777));
-    }
-    #[cfg(not(unix))]
-    let _ = mode;
-
-    if let Some(secs) = mtime {
-        let t = filetime::FileTime::from_unix_time(secs, 0);
-        let _ = filetime::set_file_times(path, t, t);
-    }
-}
-
-pub fn test(path: &Path, fmt: Format, _opts: &ListOptions, progress: ProgressFn) -> Result<TestReport> {
+pub fn test(
+    path: &Path,
+    fmt: Format,
+    _opts: &ListOptions,
+    progress: ProgressFn,
+) -> Result<TestReport> {
     let reader = open_reader(path, fmt)?;
     let mut archive = tar::Archive::new(reader);
     let mut tested = 0u64;
@@ -217,7 +297,10 @@ pub fn test(path: &Path, fmt: Format, _opts: &ListOptions, progress: ProgressFn)
             continue;
         }
         tested += 1;
-        let name = entry.path().map(|p| p.to_string_lossy().to_string()).unwrap_or_default();
+        let name = entry
+            .path()
+            .map(|p| p.to_string_lossy().to_string())
+            .unwrap_or_default();
         if let Err(e) = io::copy(&mut entry, &mut sink) {
             bad.push(format!("{name}: {e}"));
         }
@@ -261,7 +344,9 @@ pub fn read_entry(
             return read_bounded(&mut entry, name, size, opts);
         }
     }
-    Err(Error::other(format!("entry not found in archive: {entry_path}")))
+    Err(Error::other(format!(
+        "entry not found in archive: {entry_path}"
+    )))
 }
 
 /// Stream every matching regular file in the tar archive through `on_file` in a
@@ -300,7 +385,6 @@ pub fn scan_files(
     Ok(())
 }
 
-
 pub fn create(
     output: &Path,
     inputs: &[PathBuf],
@@ -308,7 +392,8 @@ pub fn create(
     progress: ProgressFn,
 ) -> Result<CreateReport> {
     let files = collect_inputs(inputs)?;
-    let out = File::create(output)?;
+    let out = BufWriter::with_capacity(IO_BUF_BYTES, File::create(output)?);
+    let threads = worker_threads();
 
     let (entries_added, bytes_in) = match opts.format {
         Format::Tar => {
@@ -318,31 +403,34 @@ pub fn create(
             r
         }
         Format::TarGz => {
-            let enc = flate2::write::GzEncoder::new(out, gz_level(opts.level));
+            let enc = ParGzEncoder::new(out, gz_level(opts.level), threads);
             let mut b = tar::Builder::new(enc);
             let r = add_all(&mut b, &files, progress)?;
-            b.into_inner()?.finish()?;
+            b.into_inner()?.finish()?.flush()?;
             r
         }
         Format::TarBz2 => {
             let enc = bzip2::write::BzEncoder::new(out, bz_level(opts.level));
             let mut b = tar::Builder::new(enc);
             let r = add_all(&mut b, &files, progress)?;
-            b.into_inner()?.finish()?;
+            b.into_inner()?.finish()?.flush()?;
             r
         }
         Format::TarXz => {
-            let enc = xz2::write::XzEncoder::new(out, xz_level(opts.level));
+            let enc = xz_encoder(out, opts.level, threads);
             let mut b = tar::Builder::new(enc);
             let r = add_all(&mut b, &files, progress)?;
-            b.into_inner()?.finish()?;
+            b.into_inner()?.finish()?.flush()?;
             r
         }
         Format::TarZst => {
-            let enc = zstd::stream::write::Encoder::new(out, zst_level(opts.level))?;
-            let mut b = tar::Builder::new(enc.auto_finish());
+            let mut enc = zstd::stream::write::Encoder::new(out, zst_level(opts.level))?;
+            if threads > 1 {
+                let _ = enc.multithread(threads as u32);
+            }
+            let mut b = tar::Builder::new(enc);
             let r = add_all(&mut b, &files, progress)?;
-            b.into_inner()?;
+            b.into_inner()?.finish()?.flush()?;
             r
         }
         Format::TarLz4 => {
@@ -351,7 +439,8 @@ pub fn create(
             let r = add_all(&mut b, &files, progress)?;
             b.into_inner()?
                 .finish()
-                .map_err(|e| Error::other(e.to_string()))?;
+                .map_err(|e| Error::other(e.to_string()))?
+                .flush()?;
             r
         }
         _ => return Err(Error::UnsupportedFormat(Some(output.to_path_buf()))),
@@ -366,6 +455,30 @@ pub fn create(
         bytes_out,
         volumes: Vec::new(),
     })
+}
+
+pub(crate) fn xz_encoder<W: Write>(
+    out: W,
+    level: Level,
+    threads: usize,
+) -> xz2::write::XzEncoder<W> {
+    let preset = xz_level(level);
+    let capped_threads = match level {
+        Level::Best => threads.min(2),
+        Level::Default => threads.min(8),
+        _ => threads,
+    };
+    if capped_threads > 1 {
+        if let Ok(stream) = xz2::stream::MtStreamBuilder::new()
+            .threads(capped_threads as u32)
+            .preset(preset)
+            .timeout_ms(300)
+            .encoder()
+        {
+            return xz2::write::XzEncoder::new_stream(out, stream);
+        }
+    }
+    xz2::write::XzEncoder::new(out, preset)
 }
 
 fn add_all<W: Write>(
@@ -393,9 +506,13 @@ fn add_all<W: Write>(
                 builder.append_link(&mut header, &input.rel, &target)?;
             }
             InputKind::File => {
-                let mut f = File::open(&input.path)?;
-                bytes_in += f.metadata()?.len();
-                builder.append_file(&input.rel, &mut f)?;
+                let mut f = BufReader::with_capacity(COPY_CHUNK, File::open(&input.path)?);
+                bytes_in += input.size;
+                let meta = std::fs::symlink_metadata(&input.path)?;
+                let mut header = tar::Header::new_gnu();
+                header.set_metadata(&meta);
+                header.set_size(input.size);
+                builder.append_data(&mut header, &input.rel, &mut f)?;
             }
         }
         entries_added += 1;
@@ -444,4 +561,3 @@ fn zst_level(l: Level) -> i32 {
         Level::Best => 19,
     }
 }
-
