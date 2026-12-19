@@ -1,0 +1,115 @@
+<?xml version="1.0" encoding="utf-8"?>
+<Package
+  xmlns="http://schemas.microsoft.com/appx/manifest/foundation/windows10"
+  xmlns:uap="http://schemas.microsoft.com/appx/manifest/uap/windows10"
+  xmlns:com="http://schemas.microsoft.com/appx/manifest/com/windows10"
+  xmlns:desktop4="http://schemas.microsoft.com/appx/manifest/desktop/windows10/4"
+  xmlns:desktop5="http://schemas.microsoft.com/appx/manifest/desktop/windows10/5"
+  xmlns:rescap="http://schemas.microsoft.com/appx/manifest/foundation/windows10/restrictedcapabilities"
+  IgnorableNamespaces="uap com desktop4 desktop5 rescap">
+
+  <Identity
+    Name="AstralLab.Ziplyn"
+    Publisher="CN=4DD6AA56-1A32-415D-A68D-92AD8CE175D0"
+    Version="__VERSION__.0"
+    ProcessorArchitecture="__ARCH__" />
+
+  <Properties>
+    <DisplayName>Ziplyn</DisplayName>
+    <PublisherDisplayName>Astral Lab</PublisherDisplayName>
+    <Logo>Assets\StoreLogo.png</Logo>
+  </Properties>
+
+  <Dependencies>
+    <TargetDeviceFamily Name="Windows.Desktop" MinVersion="10.0.19041.0" MaxVersionTested="10.0.26100.0" />
+  </Dependencies>
+
+  <Resources>
+    <Resource Language="en-US" />
+    <Resource Language="zh-CN" />
+  </Resources>
+
+  <Applications>
+    <Application
+      Id="Ziplyn"
+      Executable="ziplyn.exe"
+      EntryPoint="Windows.FullTrustApplication">
+      <uap:VisualElements
+        DisplayName="Ziplyn"
+        Description="Your archives, simplified."
+        BackgroundColor="transparent"
+        Square150x150Logo="Assets\Square150x150Logo.png"
+        Square44x44Logo="Assets\Square44x44Logo.png" />
+
+      <Extensions>
+        <!-- Windows 11 top-level File Explorer context menu COM extension -->
+        <com:Extension Category="windows.comServer">
+          <com:ComServer>
+            <com:SurrogateServer DisplayName="Ziplyn Shell Extension">
+              <com:Class
+                Id="E8A31B20-4C6F-4F92-9A51-7C1D8E30B401"
+                Path="ziplyn_shell_ext.dll"
+                ThreadingModel="STA" />
+            </com:SurrogateServer>
+          </com:ComServer>
+        </com:Extension>
+
+        <desktop4:Extension Category="windows.fileExplorerContextMenus">
+          <desktop4:FileExplorerContextMenus>
+            <desktop5:ItemType Type="*">
+              <desktop5:Verb Id="ZiplynRoot" Clsid="E8A31B20-4C6F-4F92-9A51-7C1D8E30B401" />
+            </desktop5:ItemType>
+            <desktop5:ItemType Type="Directory">
+              <desktop5:Verb Id="ZiplynRoot" Clsid="E8A31B20-4C6F-4F92-9A51-7C1D8E30B401" />
+            </desktop5:ItemType>
+          </desktop4:FileExplorerContextMenus>
+        </desktop4:Extension>
+
+        <!-- Archive file type associations -->
+        <uap:Extension Category="windows.fileTypeAssociation">
+          <uap:FileTypeAssociation Name="ziplynarchives">
+            <uap:DisplayName>Ziplyn Archive</uap:DisplayName>
+            <uap:SupportedFileTypes>
+              <uap:FileType>.zip</uap:FileType>
+              <uap:FileType>.7z</uap:FileType>
+              <uap:FileType>.rar</uap:FileType>
+              <uap:FileType>.tar</uap:FileType>
+              <uap:FileType>.gz</uap:FileType>
+              <uap:FileType>.bz2</uap:FileType>
+              <uap:FileType>.xz</uap:FileType>
+              <uap:FileType>.zst</uap:FileType>
+              <uap:FileType>.lz4</uap:FileType>
+              <uap:FileType>.tgz</uap:FileType>
+              <uap:FileType>.tbz2</uap:FileType>
+              <uap:FileType>.txz</uap:FileType>
+              <uap:FileType>.tzst</uap:FileType>
+              <uap:FileType>.tlz4</uap:FileType>
+              <uap:FileType>.iso</uap:FileType>
+              <uap:FileType>.deb</uap:FileType>
+              <uap:FileType>.rpm</uap:FileType>
+              <uap:FileType>.cpio</uap:FileType>
+              <uap:FileType>.ar</uap:FileType>
+              <uap:FileType>.cab</uap:FileType>
+              <uap:FileType>.xar</uap:FileType>
+              <uap:FileType>.pkg</uap:FileType>
+              <uap:FileType>.jar</uap:FileType>
+              <uap:FileType>.apk</uap:FileType>
+              <uap:FileType>.whl</uap:FileType>
+              <uap:FileType>.nupkg</uap:FileType>
+              <uap:FileType>.crx</uap:FileType>
+              <uap:FileType>.cbz</uap:FileType>
+              <uap:FileType>.cbr</uap:FileType>
+              <uap:FileType>.cb7</uap:FileType>
+              <uap:FileType>.cbt</uap:FileType>
+              <uap:FileType>.cpgz</uap:FileType>
+            </uap:SupportedFileTypes>
+          </uap:FileTypeAssociation>
+        </uap:Extension>
+      </Extensions>
+    </Application>
+  </Applications>
+
+  <Capabilities>
+    <rescap:Capability Name="runFullTrust" />
+  </Capabilities>
+</Package>

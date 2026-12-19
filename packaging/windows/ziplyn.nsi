@@ -34,6 +34,12 @@ SetCompressor /SOLID lzma
 Section "Ziplyn"
   SetOutPath "$INSTDIR"
   File "${BIN_PATH}"
+!ifdef DLL_PATH
+  File "/oname=ziplyn_shell_ext.dll" "${DLL_PATH}"
+!endif
+!ifdef SPARSE_MSIX_PATH
+  File "/oname=ZiplynShell.msix" "${SPARSE_MSIX_PATH}"
+!endif
   File "..\..\LICENSE"
   File "..\..\NOTICE"
   File "..\..\THIRD_PARTY_LICENSES.md"
@@ -71,6 +77,8 @@ Section "Uninstall"
     Abort "Cannot remove Ziplyn integration."
   cleaned:
   Delete "$INSTDIR\ziplyn.exe"
+  Delete "$INSTDIR\ziplyn_shell_ext.dll"
+  Delete "$INSTDIR\ZiplynShell.msix"
   Delete "$INSTDIR\LICENSE"
   Delete "$INSTDIR\NOTICE"
   Delete "$INSTDIR\THIRD_PARTY_LICENSES.md"

@@ -1,7 +1,9 @@
 //! Per-user Explorer verbs and application capabilities. Respects Windows UserChoice protection.
 use super::{Result, ShellStatus, current_exe_string};
 use crate::{Format, detect_by_extension};
-use std::{collections::HashSet, io, ptr};
+use std::{
+    collections::HashSet, io, os::windows::process::CommandExt, path::Path, process::Command, ptr,
+};
 use windows_sys::Win32::UI::Shell::*;
 use winreg::{
     RegKey,
@@ -203,12 +205,77 @@ fn write_menu(bin: &str, zh: bool) -> io::Result<()> {
     legacy_menu(true)?;
     Ok(())
 }
+const SPARSE_PACKAGE_NAME: &str = "AstralLab.Ziplyn.Shell";
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+fn ps_single_quote(s: &str) -> String {
+    format!("'{}'", s.replace('\'', "''"))
+}
+
+/// Best-effort registration of the signed Sparse MSIX package (`ZiplynShell.msix`) sitting
+/// beside `ziplyn.exe` + `ziplyn_shell_ext.dll` so Ziplyn appears on Windows 11's top-level
+/// modern context menu. Silently no-ops when the sparse package is absent or unsigned.
+fn try_register_sparse_package(bin: &str) {
+    let Some(dir) = Path::new(bin).parent() else {
+        return;
+    };
+    let msix = dir.join("ZiplynShell.msix");
+    let dll = dir.join("ziplyn_shell_ext.dll");
+    if !msix.is_file() || !dll.is_file() {
+        return;
+    }
+    let script = format!(
+        "Add-AppxPackage -Path {} -ExternalLocation {} -ErrorAction SilentlyContinue",
+        ps_single_quote(&msix.to_string_lossy()),
+        ps_single_quote(&dir.to_string_lossy())
+    );
+    let _ = Command::new("powershell.exe")
+        .args([
+            "-NoProfile",
+            "-NonInteractive",
+            "-WindowStyle",
+            "Hidden",
+            "-Command",
+            &script,
+        ])
+        .creation_flags(CREATE_NO_WINDOW)
+        .status();
+}
+
+/// Best-effort removal of the Sparse MSIX shell package when uninstalling or removing the menu.
+fn try_unregister_sparse_package(bin: &str) {
+    let Some(dir) = Path::new(bin).parent() else {
+        return;
+    };
+    if !dir.join("ZiplynShell.msix").is_file() && !dir.join("ziplyn_shell_ext.dll").is_file() {
+        return;
+    }
+    let script = format!(
+        "Get-AppxPackage -Name {} -ErrorAction SilentlyContinue | Remove-AppxPackage -ErrorAction SilentlyContinue",
+        ps_single_quote(SPARSE_PACKAGE_NAME)
+    );
+    let _ = Command::new("powershell.exe")
+        .args([
+            "-NoProfile",
+            "-NonInteractive",
+            "-WindowStyle",
+            "Hidden",
+            "-Command",
+            &script,
+        ])
+        .creation_flags(CREATE_NO_WINDOW)
+        .status();
+}
+
 pub fn install_localized(zh: bool) -> Result<()> {
     let bin = current_exe_string()?;
     let fresh = get(MENU, "MUIVerb")?.is_none();
     let result = write_menu(&bin, zh);
     if fresh && result.is_err() {
         let _ = remove(MENU, None);
+    }
+    if result.is_ok() {
+        try_register_sparse_package(&bin);
     }
     refresh();
     Ok(result?)
@@ -219,6 +286,9 @@ pub fn install() -> Result<()> {
     )
 }
 pub fn uninstall() -> Result<()> {
+    if let Ok(bin) = current_exe_string() {
+        try_unregister_sparse_package(&bin);
+    }
     remove(MENU, None)?;
     legacy_menu(true)?;
     refresh();
@@ -413,6 +483,9 @@ pub fn register() -> Result<()> {
 }
 pub fn register_install() -> Result<()> {
     register()?;
+    if let Ok(bin) = current_exe_string() {
+        try_register_sparse_package(&bin);
+    }
     if get(MENU, "MUIVerb")?.is_some() || legacy_menu(false)? {
         install()?;
     }
@@ -447,6 +520,7 @@ pub fn unregister() -> Result<()> {
     {
         return Ok(());
     }
+    try_unregister_sparse_package(&bin);
     for ext in EXTENSIONS.iter().copied().chain([".Archive"]) {
         if get(
             &format!(r"Software\Classes\Ziplyn{ext}\shell\open\command"),

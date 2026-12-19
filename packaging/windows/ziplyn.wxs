@@ -24,6 +24,18 @@
         <File Id="ZiplynExe" Source="$(var.BinPath)" KeyPath="yes" />
       </Component>
 
+      <?ifdef DllPath ?>
+      <Component Id="ShellExtensionDll" Guid="E8A31B20-4C6F-4F92-9A51-7C1D8E30B410">
+        <File Id="ZiplynShellExtDll" Name="ziplyn_shell_ext.dll" Source="$(var.DllPath)" KeyPath="yes" />
+      </Component>
+      <?endif ?>
+
+      <?ifdef SparseMsixPath ?>
+      <Component Id="SparseMsixPackage" Guid="E8A31B20-4C6F-4F92-9A51-7C1D8E30B411">
+        <File Id="ZiplynShellMsix" Name="ZiplynShell.msix" Source="$(var.SparseMsixPath)" KeyPath="yes" />
+      </Component>
+      <?endif ?>
+
       <Component Id="LicenseFiles" Guid="B23BAD09-B658-4A32-A2FF-6AD0D763ED12">
         <File Source="LICENSE" />
         <File Source="NOTICE" />
