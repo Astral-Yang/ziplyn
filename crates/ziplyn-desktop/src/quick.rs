@@ -6,7 +6,8 @@ use crate::{
     platform::reveal_in_file_manager,
     preferences::Preferences,
     task::{
-        send_and_wake, ActiveTask, TaskError, TaskEvent, TaskKind, TaskRunner, PROGRESS_INTERVAL,
+        map_task_error, send_and_wake, ActiveTask, TaskEvent, TaskKind, TaskRunner,
+        PROGRESS_INTERVAL,
     },
 };
 use cpui::{App, AppControl, FileDialog, FileDialogOutcome, Ui, Window};
@@ -93,6 +94,7 @@ pub fn run(mode: Mode, paths: Vec<PathBuf>) -> Result<(), cpui::Error> {
             finished: None,
             output: None,
             failures: Vec::new(),
+            cleanup_warnings: Vec::new(),
             dialog_shown: false,
             dialog_cancelled: false,
         },
@@ -219,6 +221,7 @@ struct Quick {
     finished: Option<String>,
     output: Option<PathBuf>,
     failures: Vec<String>,
+    cleanup_warnings: Vec<String>,
     dialog_shown: bool,
     dialog_cancelled: bool,
 }
@@ -266,15 +269,102 @@ impl Quick {
             });
             let event = match result {
                 Ok(output) => TaskEvent::QuickDone { output },
-                Err(Error::Cancelled) => TaskEvent::Cancelled { id, kind },
-                Err(e) => TaskEvent::Failed {
-                    id,
-                    kind,
-                    error: TaskError::from_core(e),
-                },
+                Err(e) => map_task_error(id, kind, e),
             };
             send_and_wake(&tx, &waker, event);
         });
+    }
+
+    fn handle_event(&mut self, event: TaskEvent) {
+        let zh = self.lang == Lang::ZhCn;
+        let mut cancelled = false;
+        match event {
+            TaskEvent::Progress { progress, .. } => {
+                if let Some(t) = &mut self.active {
+                    t.progress = Some(progress);
+                }
+                return;
+            }
+            TaskEvent::QuickDone { output } => {
+                self.output = Some(output);
+                if self.mode.is_compress() || self.index + 1 >= self.paths.len() {
+                    self.finished = Some(
+                        if zh {
+                            "已完成 · 100%"
+                        } else {
+                            "Completed · 100%"
+                        }
+                        .into(),
+                    );
+                } else if self.active.as_ref().is_some_and(|t| t.cancelling) {
+                    cancelled = true;
+                    self.finished = Some(
+                        if zh {
+                            "已停止后续任务"
+                        } else {
+                            "Remaining jobs cancelled"
+                        }
+                        .into(),
+                    );
+                } else {
+                    self.index += 1;
+                }
+            }
+            TaskEvent::Cancelled {
+                cleanup_warning, ..
+            } => {
+                cancelled = true;
+                if !self.failures.is_empty() {
+                    self.output = None;
+                }
+                if let Some(warning) = cleanup_warning {
+                    let name = self
+                        .paths
+                        .get(self.index)
+                        .and_then(|p| p.file_name())
+                        .unwrap_or_default();
+                    self.cleanup_warnings
+                        .push(format!("{} · {warning}", name.to_string_lossy()));
+                    self.finished = Some(
+                        if zh {
+                            "已取消（部分文件未清理）"
+                        } else {
+                            "Cancelled (cleanup incomplete)"
+                        }
+                        .into(),
+                    );
+                } else {
+                    self.finished = Some(if zh { "已取消" } else { "Cancelled" }.into());
+                }
+            }
+            TaskEvent::Failed { error, .. } => {
+                let name = self
+                    .paths
+                    .get(self.index)
+                    .and_then(|p| p.file_name())
+                    .unwrap_or_default();
+                self.failures
+                    .push(format!("{} · {}", name.to_string_lossy(), error.message()));
+                if self.mode.is_compress()
+                    || self.index + 1 >= self.paths.len()
+                    || self.active.as_ref().is_some_and(|t| t.cancelling)
+                {
+                    self.finished = Some(if zh { "失败" } else { "Failed" }.into());
+                } else {
+                    self.index += 1;
+                }
+            }
+            _ => return,
+        }
+        if !cancelled && self.finished.is_some() && !self.failures.is_empty() {
+            self.finished = Some(format!(
+                "{} · {}",
+                if zh { "失败" } else { "Failed" },
+                self.failures.len()
+            ));
+            self.output = None;
+        }
+        self.active = None;
     }
 }
 
@@ -285,70 +375,8 @@ impl App for Quick {
             return;
         }
         self.runner.set_waker(app.waker());
-        let zh = self.lang == Lang::ZhCn;
         for event in self.runner.drain_events() {
-            match event {
-                TaskEvent::Progress { progress, .. } => {
-                    if let Some(t) = &mut self.active {
-                        t.progress = Some(progress);
-                    }
-                    continue;
-                }
-                TaskEvent::QuickDone { output } => {
-                    self.output = Some(output);
-                    if self.mode.is_compress() || self.index + 1 >= self.paths.len() {
-                        self.finished = Some(
-                            if zh {
-                                "已完成 · 100%"
-                            } else {
-                                "Completed · 100%"
-                            }
-                            .into(),
-                        );
-                    } else if self.active.as_ref().is_some_and(|t| t.cancelling) {
-                        self.finished = Some(
-                            if zh {
-                                "已停止后续任务"
-                            } else {
-                                "Remaining jobs cancelled"
-                            }
-                            .into(),
-                        );
-                    } else {
-                        self.index += 1;
-                    }
-                }
-                TaskEvent::Cancelled { .. } => {
-                    self.finished = Some(if zh { "已取消" } else { "Cancelled" }.into())
-                }
-                TaskEvent::Failed { error, .. } => {
-                    let name = self
-                        .paths
-                        .get(self.index)
-                        .and_then(|p| p.file_name())
-                        .unwrap_or_default();
-                    self.failures
-                        .push(format!("{} · {}", name.to_string_lossy(), error.message()));
-                    if self.mode.is_compress()
-                        || self.index + 1 >= self.paths.len()
-                        || self.active.as_ref().is_some_and(|t| t.cancelling)
-                    {
-                        self.finished = Some(if zh { "失败" } else { "Failed" }.into());
-                    } else {
-                        self.index += 1;
-                    }
-                }
-                _ => continue,
-            }
-            if self.finished.is_some() && !self.failures.is_empty() {
-                self.finished = Some(format!(
-                    "{} · {}",
-                    if zh { "失败" } else { "Failed" },
-                    self.failures.len()
-                ));
-                self.output = None;
-            }
-            self.active = None;
+            self.handle_event(event);
         }
         if self.active.is_none()
             && self.finished.is_none()
@@ -487,10 +515,31 @@ impl App for Quick {
             } else if let Some(status) = &self.finished {
                 ui.text(short_path(&name, 48)).muted().text_sm();
                 ui.text(status).text_sm();
-                if !self.failures.is_empty() {
+                if !self.failures.is_empty() || !self.cleanup_warnings.is_empty() {
                     ui.scroll().fill().gap(6).children(|ui| {
-                        for error in &self.failures {
-                            ui.text(error).text_sm();
+                        if !self.failures.is_empty() {
+                            ui.text(if zh {
+                                format!("失败记录：{} 项", self.failures.len())
+                            } else {
+                                format!("Failures: {}", self.failures.len())
+                            })
+                            .muted()
+                            .text_sm();
+                            for error in &self.failures {
+                                ui.text(error).text_sm();
+                            }
+                        }
+                        if !self.cleanup_warnings.is_empty() {
+                            ui.text(if zh {
+                                format!("清理警告：{} 项", self.cleanup_warnings.len())
+                            } else {
+                                format!("Cleanup warnings: {}", self.cleanup_warnings.len())
+                            })
+                            .muted()
+                            .text_sm();
+                            for warning in &self.cleanup_warnings {
+                                ui.text(warning).text_sm();
+                            }
                         }
                     });
                 }
@@ -672,5 +721,261 @@ mod tests {
         };
         assert_eq!(fraction(&p), None);
         assert!(!metrics(Some(&p), 0.1).contains('%'));
+    }
+
+    #[test]
+    fn quick_cancel_events_preserve_cancelled_semantics_and_show_cleanup_warnings() {
+        let diag = "cleanup failed: remove_file C:\\out\\f1.bin: Permission denied (os error 13)";
+        for (lang, mode, kind) in [
+            (Lang::ZhCn, Mode::ExtractHere, TaskKind::ExtractHere),
+            (Lang::En, Mode::ExtractHere, TaskKind::ExtractHere),
+            (
+                Lang::ZhCn,
+                Mode::ExtractTo {
+                    dest: Some(PathBuf::from("out")),
+                },
+                TaskKind::Extract,
+            ),
+            (
+                Lang::En,
+                Mode::ExtractTo {
+                    dest: Some(PathBuf::from("out")),
+                },
+                TaskKind::Extract,
+            ),
+        ] {
+            let mut q = Quick {
+                title: "Test",
+                lang,
+                mode: mode.clone(),
+                paths: vec![PathBuf::from("sample.zip")],
+                index: 0,
+                runner: TaskRunner::new(),
+                active: None,
+                finished: None,
+                output: None,
+                failures: Vec::new(),
+                cleanup_warnings: Vec::new(),
+                dialog_shown: false,
+                dialog_cancelled: false,
+            };
+            q.handle_event(map_task_error(1, kind, Error::Cancelled));
+            assert!(q.failures.is_empty());
+            assert!(q.cleanup_warnings.is_empty());
+            assert_eq!(
+                q.finished.as_deref(),
+                Some(if lang == Lang::ZhCn {
+                    "已取消"
+                } else {
+                    "Cancelled"
+                })
+            );
+
+            q.finished = None;
+            q.handle_event(map_task_error(
+                2,
+                kind,
+                Error::CancelledWithCleanup(diag.to_string()),
+            ));
+            assert!(q.failures.is_empty(), "must not misclassify as failure");
+            assert_eq!(
+                q.finished.as_deref(),
+                Some(if lang == Lang::ZhCn {
+                    "已取消（部分文件未清理）"
+                } else {
+                    "Cancelled (cleanup incomplete)"
+                })
+            );
+            assert_eq!(q.cleanup_warnings.len(), 1);
+            assert!(q.cleanup_warnings[0].contains("sample.zip"));
+            assert!(q.cleanup_warnings[0].contains("f1.bin"));
+            assert!(q.cleanup_warnings[0].contains("Permission denied"));
+        }
+
+        // Real Quick::start cancellation on ExtractHere and ExtractTo emits Cancelled, not Failed.
+        let dir = tempfile::tempdir().unwrap();
+        let archive = dir.path().join("big.zip");
+        {
+            use std::io::Write as _;
+            let mut w = zip::ZipWriter::new(fs::File::create(&archive).unwrap());
+            let opts = zip::write::SimpleFileOptions::default();
+            w.start_file("payload.bin", opts).unwrap();
+            w.write_all(&vec![b'Q'; 16 * 1024 * 1024]).unwrap();
+            w.finish().unwrap();
+        }
+        let dest = dir.path().join("dest");
+        fs::create_dir_all(&dest).unwrap();
+        for mode in [
+            Mode::ExtractHere,
+            Mode::ExtractTo {
+                dest: Some(dest.clone()),
+            },
+        ] {
+            let mut q = Quick {
+                title: "Quick",
+                lang: Lang::En,
+                mode,
+                paths: vec![archive.clone()],
+                index: 0,
+                runner: TaskRunner::new(),
+                active: None,
+                finished: None,
+                output: None,
+                failures: Vec::new(),
+                cleanup_warnings: Vec::new(),
+                dialog_shown: false,
+                dialog_cancelled: false,
+            };
+            q.start();
+            q.active.as_mut().unwrap().request_cancel();
+            for _ in 0..300 {
+                for ev in q.runner.drain_events() {
+                    q.handle_event(ev);
+                }
+                if q.finished.is_some() {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            assert!(
+                q.failures.is_empty(),
+                "quick cancel failed: {:?}",
+                q.failures
+            );
+            assert_eq!(q.finished.as_deref(), Some("Cancelled"));
+        }
+    }
+
+    #[test]
+    fn quick_batch_cancel_after_prior_failure_preserves_cancelled_status() {
+        let diag = "cleanup failed: remove_file C:\\out\\f2.bin: Permission denied (os error 13)";
+        let make_quick = |lang: Lang, mode: Mode, count: usize| {
+            let paths = (1..=count)
+                .map(|i| PathBuf::from(format!("arc_{i}.zip")))
+                .collect();
+            Quick {
+                title: "Batch",
+                lang,
+                mode,
+                paths,
+                index: 0,
+                runner: TaskRunner::new(),
+                active: None,
+                finished: None,
+                output: None,
+                failures: Vec::new(),
+                cleanup_warnings: Vec::new(),
+                dialog_shown: false,
+                dialog_cancelled: false,
+            }
+        };
+
+        for (lang, mode, kind) in [
+            (Lang::ZhCn, Mode::ExtractHere, TaskKind::ExtractHere),
+            (Lang::En, Mode::ExtractHere, TaskKind::ExtractHere),
+            (
+                Lang::ZhCn,
+                Mode::ExtractTo {
+                    dest: Some(PathBuf::from("out")),
+                },
+                TaskKind::Extract,
+            ),
+            (
+                Lang::En,
+                Mode::ExtractTo {
+                    dest: Some(PathBuf::from("out")),
+                },
+                TaskKind::Extract,
+            ),
+        ] {
+            let zh = lang == Lang::ZhCn;
+
+            // 1. Item 1 fails, Item 2 cleanly cancels -> preserves Cancelled status and prior failure.
+            let mut q1 = make_quick(lang, mode.clone(), 2);
+            q1.output = Some(PathBuf::from("stale_out"));
+            q1.handle_event(map_task_error(
+                1,
+                kind,
+                Error::Io(io::Error::new(io::ErrorKind::InvalidData, "bad archive")),
+            ));
+            assert_eq!(q1.index, 1);
+            assert!(q1.finished.is_none());
+            assert_eq!(q1.failures.len(), 1);
+            q1.handle_event(map_task_error(2, kind, Error::Cancelled));
+            assert_eq!(
+                q1.finished.as_deref(),
+                Some(if zh { "已取消" } else { "Cancelled" })
+            );
+            assert_eq!(q1.failures.len(), 1);
+            assert!(q1.cleanup_warnings.is_empty());
+            assert!(q1.output.is_none());
+
+            // 2. Item 1 fails, Item 2 cancels with cleanup warning -> preserves Cancelled (cleanup incomplete).
+            let mut q2 = make_quick(lang, mode.clone(), 2);
+            q2.output = Some(PathBuf::from("stale_out"));
+            q2.handle_event(map_task_error(
+                1,
+                kind,
+                Error::Io(io::Error::new(io::ErrorKind::InvalidData, "bad archive")),
+            ));
+            q2.handle_event(map_task_error(
+                2,
+                kind,
+                Error::CancelledWithCleanup(diag.to_string()),
+            ));
+            assert_eq!(
+                q2.finished.as_deref(),
+                Some(if zh {
+                    "已取消（部分文件未清理）"
+                } else {
+                    "Cancelled (cleanup incomplete)"
+                })
+            );
+            assert_eq!(q2.failures.len(), 1);
+            assert_eq!(q2.cleanup_warnings.len(), 1);
+            assert!(q2.cleanup_warnings[0].contains("arc_2.zip"));
+            assert!(q2.cleanup_warnings[0].contains("f2.bin"));
+            assert!(q2.cleanup_warnings[0].contains("Permission denied"));
+            assert!(q2.output.is_none());
+
+            // 3. Item 1 fails, Item 2 finishes while cancelling (Item 3 remaining) -> Remaining jobs cancelled.
+            let mut q3 = make_quick(lang, mode.clone(), 3);
+            q3.handle_event(map_task_error(
+                1,
+                kind,
+                Error::Io(io::Error::new(io::ErrorKind::InvalidData, "bad archive")),
+            ));
+            let (mut active, _, _, _) = q3.runner.alloc_task(kind, "Item 2");
+            active.request_cancel();
+            q3.active = Some(active);
+            q3.handle_event(TaskEvent::QuickDone {
+                output: PathBuf::from("out_2"),
+            });
+            assert_eq!(
+                q3.finished.as_deref(),
+                Some(if zh {
+                    "已停止后续任务"
+                } else {
+                    "Remaining jobs cancelled"
+                })
+            );
+            assert_eq!(q3.failures.len(), 1);
+
+            // 4. Control: Item 1 fails, Item 2 (last item) finishes without cancel -> Failed · 1.
+            let mut q4 = make_quick(lang, mode, 2);
+            q4.handle_event(map_task_error(
+                1,
+                kind,
+                Error::Io(io::Error::new(io::ErrorKind::InvalidData, "bad archive")),
+            ));
+            q4.handle_event(TaskEvent::QuickDone {
+                output: PathBuf::from("out_2"),
+            });
+            assert_eq!(
+                q4.finished.as_deref(),
+                Some(if zh { "失败 · 1" } else { "Failed · 1" })
+            );
+            assert!(q4.output.is_none());
+        }
     }
 }

@@ -214,7 +214,7 @@ impl SplitPreset {
     }
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ToastKind {
     Info,
     Success,
@@ -1130,367 +1130,389 @@ impl ZiplynApp {
             self.push_toast(ToastKind::Info, message, None);
         }
         for ev in self.runner.drain_events() {
-            match ev {
-                TaskEvent::Progress { id, progress } => {
-                    if let Some(task) = &mut self.active_task {
-                        if task.id == id {
-                            task.progress = Some(progress);
-                        }
+            self.handle_task_event(ev);
+        }
+    }
+
+    pub(crate) fn handle_task_event(&mut self, ev: TaskEvent) {
+        match ev {
+            TaskEvent::Progress { id, progress } => {
+                if let Some(task) = &mut self.active_task {
+                    if task.id == id {
+                        task.progress = Some(progress);
                     }
                 }
-                TaskEvent::Opened {
-                    id,
-                    info,
-                    tree,
-                    password,
-                    encoding,
-                    nested_session,
-                    nested_label,
-                } => {
-                    if self.active_task.as_ref().is_some_and(|t| t.id == id) {
-                        self.active_task = None;
-                    }
-                    if let Some(pw) = self.pending_save_password.take() {
-                        self.vault.add(&pw);
-                    }
-                    self.vault_tried_current.clear();
+            }
+            TaskEvent::Opened {
+                id,
+                info,
+                tree,
+                password,
+                encoding,
+                nested_session,
+                nested_label,
+            } => {
+                if self.active_task.as_ref().is_some_and(|t| t.id == id) {
+                    self.active_task = None;
+                }
+                if let Some(pw) = self.pending_save_password.take() {
+                    self.vault.add(&pw);
+                }
+                self.vault_tried_current.clear();
 
-                    if let Some(session) = nested_session {
-                        if let Some(parent) = self.archive.take() {
-                            self.archive_stack.push(parent);
-                        }
-                        let label = nested_label.unwrap_or_else(|| {
-                            info.path
-                                .file_name()
-                                .and_then(|s| s.to_str())
-                                .unwrap_or("nested")
-                                .to_string()
-                        });
-                        self.search_query.clear();
-                        self.archive = Some(OpenArchive {
-                            info: *info,
-                            tree: *tree,
-                            password,
-                            encoding: EncodingChoice::from_core_param(encoding.as_deref()),
-                            display_name: label,
-                            nested_session: Some(session),
-                        });
-                    } else {
-                        let display_name = info
-                            .path
+                if let Some(session) = nested_session {
+                    if let Some(parent) = self.archive.take() {
+                        self.archive_stack.push(parent);
+                    }
+                    let label = nested_label.unwrap_or_else(|| {
+                        info.path
                             .file_name()
                             .and_then(|s| s.to_str())
-                            .unwrap_or("archive")
-                            .to_string();
-                        self.search_query.clear();
-                        self.archive = Some(OpenArchive {
-                            info: *info,
-                            tree: *tree,
-                            password,
-                            encoding: EncodingChoice::from_core_param(encoding.as_deref()),
-                            display_name,
-                            nested_session: None,
-                        });
-                    }
+                            .unwrap_or("nested")
+                            .to_string()
+                    });
+                    self.search_query.clear();
+                    self.archive = Some(OpenArchive {
+                        info: *info,
+                        tree: *tree,
+                        password,
+                        encoding: EncodingChoice::from_core_param(encoding.as_deref()),
+                        display_name: label,
+                        nested_session: Some(session),
+                    });
+                } else {
+                    let display_name = info
+                        .path
+                        .file_name()
+                        .and_then(|s| s.to_str())
+                        .unwrap_or("archive")
+                        .to_string();
+                    self.search_query.clear();
+                    self.archive = Some(OpenArchive {
+                        info: *info,
+                        tree: *tree,
+                        password,
+                        encoding: EncodingChoice::from_core_param(encoding.as_deref()),
+                        display_name,
+                        nested_session: None,
+                    });
                 }
-                TaskEvent::Extracted { id, report } => {
-                    if self.active_task.as_ref().is_some_and(|t| t.id == id) {
-                        self.active_task = None;
-                    }
-                    if let Some(pw) = self.pending_save_password.take() {
-                        self.vault.add(&pw);
-                    }
-                    self.vault_tried_current.clear();
-                    self.last_output_path = Some(report.dest.clone());
-                    let zh = self.lang == Lang::ZhCn;
-                    let summary = if report.failed.is_empty() {
-                        if zh {
-                            format!(
-                                "已解压 {} 个文件（{}）",
-                                report.files_written,
-                                fmt_bytes(report.bytes_written)
-                            )
-                        } else {
-                            format!(
-                                "Extracted {} {} ({})",
-                                report.files_written,
-                                if report.files_written == 1 {
-                                    "file"
-                                } else {
-                                    "files"
-                                },
-                                fmt_bytes(report.bytes_written)
-                            )
-                        }
-                    } else if zh {
+            }
+            TaskEvent::Extracted { id, report } => {
+                if self.active_task.as_ref().is_some_and(|t| t.id == id) {
+                    self.active_task = None;
+                }
+                if let Some(pw) = self.pending_save_password.take() {
+                    self.vault.add(&pw);
+                }
+                self.vault_tried_current.clear();
+                self.last_output_path = Some(report.dest.clone());
+                let zh = self.lang == Lang::ZhCn;
+                let summary = if report.failed.is_empty() {
+                    if zh {
                         format!(
-                            "已恢复 {} 个文件（{}），{} 个失败",
+                            "已解压 {} 个文件（{}）",
                             report.files_written,
-                            fmt_bytes(report.bytes_written),
-                            report.failed.len()
+                            fmt_bytes(report.bytes_written)
                         )
                     } else {
                         format!(
-                            "Recovered {} {} ({}); {} failed",
+                            "Extracted {} {} ({})",
                             report.files_written,
                             if report.files_written == 1 {
                                 "file"
                             } else {
                                 "files"
                             },
-                            fmt_bytes(report.bytes_written),
-                            report.failed.len()
+                            fmt_bytes(report.bytes_written)
                         )
-                    };
-                    self.push_toast(
-                        if report.failed.is_empty() {
-                            ToastKind::Success
+                    }
+                } else if zh {
+                    format!(
+                        "已恢复 {} 个文件（{}），{} 个失败",
+                        report.files_written,
+                        fmt_bytes(report.bytes_written),
+                        report.failed.len()
+                    )
+                } else {
+                    format!(
+                        "Recovered {} {} ({}); {} failed",
+                        report.files_written,
+                        if report.files_written == 1 {
+                            "file"
                         } else {
-                            ToastKind::Info
+                            "files"
                         },
-                        summary.clone(),
-                        Some(report.dest.display().to_string()),
-                    );
-                    self.pending_notice = Some(DesktopNotice {
-                        title: if zh {
-                            "解压完成"
-                        } else {
-                            "Extraction complete"
-                        }
-                        .to_string(),
-                        body: format!("{summary} → {}", report.dest.display()),
-                        reveal_path: Some(report.dest),
-                    });
+                        fmt_bytes(report.bytes_written),
+                        report.failed.len()
+                    )
+                };
+                self.push_toast(
+                    if report.failed.is_empty() {
+                        ToastKind::Success
+                    } else {
+                        ToastKind::Info
+                    },
+                    summary.clone(),
+                    Some(report.dest.display().to_string()),
+                );
+                self.pending_notice = Some(DesktopNotice {
+                    title: if zh {
+                        "解压完成"
+                    } else {
+                        "Extraction complete"
+                    }
+                    .to_string(),
+                    body: format!("{summary} → {}", report.dest.display()),
+                    reveal_path: Some(report.dest),
+                });
+            }
+            TaskEvent::Verified { id, report } => {
+                if self.active_task.as_ref().is_some_and(|t| t.id == id) {
+                    self.active_task = None;
                 }
-                TaskEvent::Verified { id, report } => {
-                    if self.active_task.as_ref().is_some_and(|t| t.id == id) {
-                        self.active_task = None;
-                    }
-                    if let Some(pw) = self.pending_save_password.take() {
-                        self.vault.add(&pw);
-                    }
-                    self.vault_tried_current.clear();
-                    let zh = self.lang == Lang::ZhCn;
-                    if report.ok {
-                        self.push_toast(
-                            ToastKind::Success,
-                            if zh {
-                                format!("完整性校验通过 — 已校验 {} 个条目", report.entries_tested)
-                            } else {
-                                format!("Integrity OK — {} entries verified", report.entries_tested)
-                            },
-                            None,
-                        );
-                    } else {
-                        self.push_toast(
-                            ToastKind::Error,
-                            if zh {
-                                format!(
-                                    "{} 个损坏条目，共校验 {} 个",
-                                    report.bad_entries.len(),
-                                    report.entries_tested
-                                )
-                            } else {
-                                format!(
-                                    "{} bad {}, {} verified",
-                                    report.bad_entries.len(),
-                                    if report.bad_entries.len() == 1 {
-                                        "entry"
-                                    } else {
-                                        "entries"
-                                    },
-                                    report.entries_tested
-                                )
-                            },
-                            report.bad_entries.first().cloned(),
-                        );
-                    }
+                if let Some(pw) = self.pending_save_password.take() {
+                    self.vault.add(&pw);
                 }
-                TaskEvent::Created { id, report } => {
-                    if self.active_task.as_ref().is_some_and(|t| t.id == id) {
-                        self.active_task = None;
-                    }
-                    let target = report
-                        .volumes
-                        .first()
-                        .cloned()
-                        .unwrap_or_else(|| report.output.clone());
-                    self.last_output_path = Some(target.clone());
-                    let ratio = (100 * report.bytes_out)
-                        .checked_div(report.bytes_in)
-                        .unwrap_or(0);
-                    let zh = self.lang == Lang::ZhCn;
-                    let vol_note = if report.volumes.len() > 1 {
-                        if zh {
-                            format!("（{} 个分卷）", report.volumes.len())
-                        } else {
-                            format!(" ({} volumes)", report.volumes.len())
-                        }
-                    } else {
-                        String::new()
-                    };
-                    let name = target
-                        .file_name()
-                        .and_then(|s| s.to_str())
-                        .unwrap_or("archive");
-                    let msg = if zh {
-                        format!(
-                            "已创建 {name} — {} 个条目，{} ({ratio}%){vol_note}",
-                            report.entries_added,
-                            fmt_bytes(report.bytes_out),
-                        )
-                    } else {
-                        format!(
-                            "Created {name} — {} entries, {} ({ratio}%){vol_note}",
-                            report.entries_added,
-                            fmt_bytes(report.bytes_out),
-                        )
-                    };
+                self.vault_tried_current.clear();
+                let zh = self.lang == Lang::ZhCn;
+                if report.ok {
                     self.push_toast(
                         ToastKind::Success,
-                        msg.clone(),
-                        Some(target.display().to_string()),
-                    );
-                    self.pending_notice = Some(DesktopNotice {
-                        title: if zh {
-                            "压缩包已创建"
-                        } else {
-                            "Archive created"
-                        }
-                        .to_string(),
-                        body: msg,
-                        reveal_path: Some(target),
-                    });
-                }
-                TaskEvent::Modified { id, summary } => {
-                    if self.active_task.as_ref().is_some_and(|t| t.id == id) {
-                        self.active_task = None;
-                    }
-                    self.push_toast(ToastKind::Success, summary, None);
-                    // Reload archive listing so tree reflects the mutation.
-                    if let Some(arc) = &self.archive {
-                        let path = arc.info.path.clone();
-                        let pw = arc.password.clone();
-                        let enc = arc.encoding.as_core_param();
-                        self.start_open(path, pw, enc);
-                    }
-                }
-                TaskEvent::Converted { id, report } => {
-                    if self.active_task.as_ref().is_some_and(|t| t.id == id) {
-                        self.active_task = None;
-                    }
-                    self.last_output_path = Some(report.output.clone());
-                    let zh = self.lang == Lang::ZhCn;
-                    let name = report
-                        .output
-                        .file_name()
-                        .and_then(|s| s.to_str())
-                        .unwrap_or("archive");
-                    let msg = if zh {
-                        format!(
-                            "已转换 → {name}（{} 个条目，{}）",
-                            report.entries_converted,
-                            fmt_bytes(report.bytes_out)
-                        )
-                    } else {
-                        format!(
-                            "Converted → {name} ({} entries, {})",
-                            report.entries_converted,
-                            fmt_bytes(report.bytes_out)
-                        )
-                    };
-                    self.push_toast(
-                        ToastKind::Success,
-                        msg.clone(),
-                        Some(report.output.display().to_string()),
-                    );
-                    self.pending_notice = Some(DesktopNotice {
-                        title: if zh {
-                            "格式转换完成"
-                        } else {
-                            "Conversion complete"
-                        }
-                        .to_string(),
-                        body: msg,
-                        reveal_path: Some(report.output),
-                    });
-                }
-                TaskEvent::Grepped { id, report } => {
-                    if self.active_task.as_ref().is_some_and(|t| t.id == id) {
-                        self.active_task = None;
-                    }
-                    self.grep_report = Some(report);
-                    self.need_open_grep_dialog = true;
-                }
-                TaskEvent::Diffed { id, report } => {
-                    if self.active_task.as_ref().is_some_and(|t| t.id == id) {
-                        self.active_task = None;
-                    }
-                    self.diff_report = Some(*report);
-                    self.need_open_diff_dialog = true;
-                }
-                TaskEvent::Hashed { id, report } => {
-                    if self.active_task.as_ref().is_some_and(|t| t.id == id) {
-                        self.active_task = None;
-                    }
-                    self.hash_report = Some(report);
-                    self.need_open_hash_dialog = true;
-                }
-                TaskEvent::FileOpened { id, session } => {
-                    if self.active_task.as_ref().is_some_and(|t| t.id == id) {
-                        self.active_task = None;
-                    }
-                    if let Some(pw) = self.pending_save_password.take() {
-                        self.vault.add(&pw);
-                    }
-                    self.vault_tried_current.clear();
-                    // Shell dispatch returns before the external reader has loaded the file.
-                    self.opened_files.push(session);
-                }
-                TaskEvent::Previewed { id, data } => {
-                    if self.active_task.as_ref().is_some_and(|t| t.id == id) {
-                        self.active_task = None;
-                    }
-                    self.preview = Some(*data);
-                    self.need_open_preview_sheet = true;
-                }
-                TaskEvent::DragStaged {
-                    id,
-                    staged,
-                    signature,
-                } => {
-                    if self.active_task.as_ref().is_some_and(|t| t.id == id) {
-                        self.active_task = None;
-                    }
-                    if let Some(pw) = self.pending_save_password.take() {
-                        self.vault.add(&pw);
-                    }
-                    self.vault_tried_current.clear();
-                    let count = staged.files().len();
-                    self.drag_stage = Some(StagedDragOut {
-                        dir: staged,
-                        signature,
-                    });
-                    let zh = self.lang == Lang::ZhCn;
-                    self.push_toast(
-                        ToastKind::Info,
                         if zh {
-                            format!("已准备 {count} 个项目可供拖出")
+                            format!("完整性校验通过 — 已校验 {} 个条目", report.entries_tested)
                         } else {
-                            format!(
-                                "Ready to drag {count} {} out of Ziplyn",
-                                if count == 1 { "item" } else { "items" }
-                            )
+                            format!("Integrity OK — {} entries verified", report.entries_tested)
                         },
                         None,
                     );
+                } else {
+                    self.push_toast(
+                        ToastKind::Error,
+                        if zh {
+                            format!(
+                                "{} 个损坏条目，共校验 {} 个",
+                                report.bad_entries.len(),
+                                report.entries_tested
+                            )
+                        } else {
+                            format!(
+                                "{} bad {}, {} verified",
+                                report.bad_entries.len(),
+                                if report.bad_entries.len() == 1 {
+                                    "entry"
+                                } else {
+                                    "entries"
+                                },
+                                report.entries_tested
+                            )
+                        },
+                        report.bad_entries.first().cloned(),
+                    );
                 }
-                TaskEvent::Cancelled { id, kind } => {
-                    if self.active_task.as_ref().is_some_and(|t| t.id == id) {
-                        self.active_task = None;
+            }
+            TaskEvent::Created { id, report } => {
+                if self.active_task.as_ref().is_some_and(|t| t.id == id) {
+                    self.active_task = None;
+                }
+                let target = report
+                    .volumes
+                    .first()
+                    .cloned()
+                    .unwrap_or_else(|| report.output.clone());
+                self.last_output_path = Some(target.clone());
+                let ratio = (100 * report.bytes_out)
+                    .checked_div(report.bytes_in)
+                    .unwrap_or(0);
+                let zh = self.lang == Lang::ZhCn;
+                let vol_note = if report.volumes.len() > 1 {
+                    if zh {
+                        format!("（{} 个分卷）", report.volumes.len())
+                    } else {
+                        format!(" ({} volumes)", report.volumes.len())
                     }
-                    self.pending_save_password = None;
-                    let zh = self.lang == Lang::ZhCn;
+                } else {
+                    String::new()
+                };
+                let name = target
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("archive");
+                let msg = if zh {
+                    format!(
+                        "已创建 {name} — {} 个条目，{} ({ratio}%){vol_note}",
+                        report.entries_added,
+                        fmt_bytes(report.bytes_out),
+                    )
+                } else {
+                    format!(
+                        "Created {name} — {} entries, {} ({ratio}%){vol_note}",
+                        report.entries_added,
+                        fmt_bytes(report.bytes_out),
+                    )
+                };
+                self.push_toast(
+                    ToastKind::Success,
+                    msg.clone(),
+                    Some(target.display().to_string()),
+                );
+                self.pending_notice = Some(DesktopNotice {
+                    title: if zh {
+                        "压缩包已创建"
+                    } else {
+                        "Archive created"
+                    }
+                    .to_string(),
+                    body: msg,
+                    reveal_path: Some(target),
+                });
+            }
+            TaskEvent::Modified { id, summary } => {
+                if self.active_task.as_ref().is_some_and(|t| t.id == id) {
+                    self.active_task = None;
+                }
+                self.push_toast(ToastKind::Success, summary, None);
+                // Reload archive listing so tree reflects the mutation.
+                if let Some(arc) = &self.archive {
+                    let path = arc.info.path.clone();
+                    let pw = arc.password.clone();
+                    let enc = arc.encoding.as_core_param();
+                    self.start_open(path, pw, enc);
+                }
+            }
+            TaskEvent::Converted { id, report } => {
+                if self.active_task.as_ref().is_some_and(|t| t.id == id) {
+                    self.active_task = None;
+                }
+                self.last_output_path = Some(report.output.clone());
+                let zh = self.lang == Lang::ZhCn;
+                let name = report
+                    .output
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("archive");
+                let msg = if zh {
+                    format!(
+                        "已转换 → {name}（{} 个条目，{}）",
+                        report.entries_converted,
+                        fmt_bytes(report.bytes_out)
+                    )
+                } else {
+                    format!(
+                        "Converted → {name} ({} entries, {})",
+                        report.entries_converted,
+                        fmt_bytes(report.bytes_out)
+                    )
+                };
+                self.push_toast(
+                    ToastKind::Success,
+                    msg.clone(),
+                    Some(report.output.display().to_string()),
+                );
+                self.pending_notice = Some(DesktopNotice {
+                    title: if zh {
+                        "格式转换完成"
+                    } else {
+                        "Conversion complete"
+                    }
+                    .to_string(),
+                    body: msg,
+                    reveal_path: Some(report.output),
+                });
+            }
+            TaskEvent::Grepped { id, report } => {
+                if self.active_task.as_ref().is_some_and(|t| t.id == id) {
+                    self.active_task = None;
+                }
+                self.grep_report = Some(report);
+                self.need_open_grep_dialog = true;
+            }
+            TaskEvent::Diffed { id, report } => {
+                if self.active_task.as_ref().is_some_and(|t| t.id == id) {
+                    self.active_task = None;
+                }
+                self.diff_report = Some(*report);
+                self.need_open_diff_dialog = true;
+            }
+            TaskEvent::Hashed { id, report } => {
+                if self.active_task.as_ref().is_some_and(|t| t.id == id) {
+                    self.active_task = None;
+                }
+                self.hash_report = Some(report);
+                self.need_open_hash_dialog = true;
+            }
+            TaskEvent::FileOpened { id, session } => {
+                if self.active_task.as_ref().is_some_and(|t| t.id == id) {
+                    self.active_task = None;
+                }
+                if let Some(pw) = self.pending_save_password.take() {
+                    self.vault.add(&pw);
+                }
+                self.vault_tried_current.clear();
+                // Shell dispatch returns before the external reader has loaded the file.
+                self.opened_files.push(session);
+            }
+            TaskEvent::Previewed { id, data } => {
+                if self.active_task.as_ref().is_some_and(|t| t.id == id) {
+                    self.active_task = None;
+                }
+                self.preview = Some(*data);
+                self.need_open_preview_sheet = true;
+            }
+            TaskEvent::DragStaged {
+                id,
+                staged,
+                signature,
+            } => {
+                if self.active_task.as_ref().is_some_and(|t| t.id == id) {
+                    self.active_task = None;
+                }
+                if let Some(pw) = self.pending_save_password.take() {
+                    self.vault.add(&pw);
+                }
+                self.vault_tried_current.clear();
+                let count = staged.files().len();
+                self.drag_stage = Some(StagedDragOut {
+                    dir: staged,
+                    signature,
+                });
+                let zh = self.lang == Lang::ZhCn;
+                self.push_toast(
+                    ToastKind::Info,
+                    if zh {
+                        format!("已准备 {count} 个项目可供拖出")
+                    } else {
+                        format!(
+                            "Ready to drag {count} {} out of Ziplyn",
+                            if count == 1 { "item" } else { "items" }
+                        )
+                    },
+                    None,
+                );
+            }
+            TaskEvent::Cancelled {
+                id,
+                kind,
+                cleanup_warning,
+            } => {
+                if self.active_task.as_ref().is_some_and(|t| t.id == id) {
+                    self.active_task = None;
+                }
+                self.pending_save_password = None;
+                let zh = self.lang == Lang::ZhCn;
+                if let Some(detail) = cleanup_warning {
+                    let msg = match (kind, zh) {
+                        (TaskKind::Extract | TaskKind::ExtractHere, true) => {
+                            "解压已取消（部分文件未清理）"
+                        }
+                        (_, true) => "操作已取消（部分文件未清理）",
+                        (TaskKind::Extract | TaskKind::ExtractHere, false) => {
+                            "Extraction cancelled (partial files remain)"
+                        }
+                        (_, false) => "Operation cancelled (partial files remain)",
+                    };
+                    self.push_toast(ToastKind::Info, msg, Some(detail));
+                } else {
                     let msg = match (kind, zh) {
                         (TaskKind::Extract | TaskKind::ExtractHere, true) => "解压已取消。",
                         (TaskKind::Create, true) => "创建压缩包已取消。",
@@ -1505,15 +1527,15 @@ impl ZiplynApp {
                     };
                     self.push_toast(ToastKind::Info, msg, None);
                 }
-                TaskEvent::Failed { id, kind, error } => {
-                    if self.active_task.as_ref().is_some_and(|t| t.id == id) {
-                        self.active_task = None;
-                    }
-                    self.pending_save_password = None;
-                    self.handle_task_failure(kind, error);
-                }
-                TaskEvent::QuickDone { .. } => {}
             }
+            TaskEvent::Failed { id, kind, error } => {
+                if self.active_task.as_ref().is_some_and(|t| t.id == id) {
+                    self.active_task = None;
+                }
+                self.pending_save_password = None;
+                self.handle_task_failure(kind, error);
+            }
+            TaskEvent::QuickDone { .. } => {}
         }
     }
 
@@ -2037,5 +2059,62 @@ impl App for ZiplynApp {
         });
 
         ui::overlays::render_overlays(self, ui);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cancelled_with_cleanup_surfaces_info_toast_with_details() {
+        let diag = "cleanup failed (incomplete files may remain): remove_file /tmp/a.bin: Permission denied";
+        for (lang, kind, expected_title) in [
+            (
+                Lang::ZhCn,
+                TaskKind::Extract,
+                "解压已取消（部分文件未清理）",
+            ),
+            (
+                Lang::ZhCn,
+                TaskKind::ExtractHere,
+                "解压已取消（部分文件未清理）",
+            ),
+            (
+                Lang::En,
+                TaskKind::Extract,
+                "Extraction cancelled (partial files remain)",
+            ),
+            (
+                Lang::En,
+                TaskKind::ExtractHere,
+                "Extraction cancelled (partial files remain)",
+            ),
+        ] {
+            let mut app = ZiplynApp::default();
+            app.set_lang(lang);
+            app.handle_task_event(TaskEvent::Cancelled {
+                id: 1,
+                kind,
+                cleanup_warning: Some(diag.to_string()),
+            });
+            let toast = app.toasts.pop_front().expect("expected cancel toast");
+            assert_eq!(toast.kind, ToastKind::Info);
+            assert_eq!(toast.title, expected_title);
+            assert_eq!(toast.description.as_deref(), Some(diag));
+        }
+
+        // Clean cancel stays Info with no description.
+        let mut app = ZiplynApp::default();
+        app.set_lang(Lang::En);
+        app.handle_task_event(TaskEvent::Cancelled {
+            id: 2,
+            kind: TaskKind::Extract,
+            cleanup_warning: None,
+        });
+        let toast = app.toasts.pop_front().expect("expected clean cancel toast");
+        assert_eq!(toast.kind, ToastKind::Info);
+        assert_eq!(toast.title, "Extraction cancelled.");
+        assert_eq!(toast.description, None);
     }
 }

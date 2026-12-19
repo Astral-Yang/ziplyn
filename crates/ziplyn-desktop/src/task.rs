@@ -230,6 +230,7 @@ pub enum TaskEvent {
     Cancelled {
         id: u64,
         kind: TaskKind,
+        cleanup_warning: Option<String>,
     },
     Failed {
         id: u64,
@@ -357,15 +358,7 @@ impl TaskRunner {
                         nested_label: None,
                     }
                 }
-                Err(Error::Cancelled) => TaskEvent::Cancelled {
-                    id,
-                    kind: TaskKind::Open,
-                },
-                Err(err) => TaskEvent::Failed {
-                    id,
-                    kind: TaskKind::Open,
-                    error: TaskError::from_core(err),
-                },
+                Err(err) => map_task_error(id, TaskKind::Open, err),
             };
             send_and_wake(&tx, &waker, event);
         });
@@ -421,15 +414,7 @@ impl TaskRunner {
                     nested_session: Some(session),
                     nested_label: Some(entry_path),
                 },
-                Err(Error::Cancelled) => TaskEvent::Cancelled {
-                    id,
-                    kind: TaskKind::OpenNested,
-                },
-                Err(err) => TaskEvent::Failed {
-                    id,
-                    kind: TaskKind::OpenNested,
-                    error: TaskError::from_core(err),
-                },
+                Err(err) => map_task_error(id, TaskKind::OpenNested, err),
             };
             send_and_wake(&tx, &waker, event);
         });
@@ -479,15 +464,7 @@ impl TaskRunner {
 
             let event = match core_extract(&req.archive, &opts, Some(&mut on_progress)) {
                 Ok(report) => TaskEvent::Extracted { id, report },
-                Err(Error::Cancelled) => TaskEvent::Cancelled {
-                    id,
-                    kind: TaskKind::Extract,
-                },
-                Err(err) => TaskEvent::Failed {
-                    id,
-                    kind: TaskKind::Extract,
-                    error: TaskError::from_core(err),
-                },
+                Err(err) => map_task_error(id, TaskKind::Extract, err),
             };
             send_and_wake(&tx, &waker, event);
         });
@@ -552,15 +529,7 @@ impl TaskRunner {
 
             let event = match run() {
                 Ok(report) => TaskEvent::Extracted { id, report },
-                Err(Error::Cancelled) => TaskEvent::Cancelled {
-                    id,
-                    kind: TaskKind::ExtractHere,
-                },
-                Err(err) => TaskEvent::Failed {
-                    id,
-                    kind: TaskKind::ExtractHere,
-                    error: TaskError::from_core(err),
-                },
+                Err(err) => map_task_error(id, TaskKind::ExtractHere, err),
             };
             send_and_wake(&tx, &waker, event);
         });
@@ -602,15 +571,7 @@ impl TaskRunner {
                 Some(&mut on_progress),
             ) {
                 Ok(report) => TaskEvent::Verified { id, report },
-                Err(Error::Cancelled) => TaskEvent::Cancelled {
-                    id,
-                    kind: TaskKind::Verify,
-                },
-                Err(err) => TaskEvent::Failed {
-                    id,
-                    kind: TaskKind::Verify,
-                    error: TaskError::from_core(err),
-                },
+                Err(err) => map_task_error(id, TaskKind::Verify, err),
             };
             send_and_wake(&tx, &waker, event);
         });
@@ -650,15 +611,7 @@ impl TaskRunner {
             };
             let event = match run() {
                 Ok(report) => TaskEvent::Created { id, report },
-                Err(Error::Cancelled) => TaskEvent::Cancelled {
-                    id,
-                    kind: TaskKind::Create,
-                },
-                Err(err) => TaskEvent::Failed {
-                    id,
-                    kind: TaskKind::Create,
-                    error: TaskError::from_core(err),
-                },
+                Err(err) => map_task_error(id, TaskKind::Create, err),
             };
             send_and_wake(&tx, &waker, event);
         });
@@ -708,15 +661,7 @@ impl TaskRunner {
                         }
                     ),
                 },
-                Err(Error::Cancelled) => TaskEvent::Cancelled {
-                    id,
-                    kind: TaskKind::Add,
-                },
-                Err(err) => TaskEvent::Failed {
-                    id,
-                    kind: TaskKind::Add,
-                    error: TaskError::from_core(err),
-                },
+                Err(err) => map_task_error(id, TaskKind::Add, err),
             };
             send_and_wake(&tx, &waker, event);
         });
@@ -768,15 +713,7 @@ impl TaskRunner {
                         }
                     ),
                 },
-                Err(Error::Cancelled) => TaskEvent::Cancelled {
-                    id,
-                    kind: TaskKind::Remove,
-                },
-                Err(err) => TaskEvent::Failed {
-                    id,
-                    kind: TaskKind::Remove,
-                    error: TaskError::from_core(err),
-                },
+                Err(err) => map_task_error(id, TaskKind::Remove, err),
             };
             send_and_wake(&tx, &waker, event);
         });
@@ -816,15 +753,7 @@ impl TaskRunner {
                     id,
                     summary: format!("Renamed '{from}' → '{to}'"),
                 },
-                Err(Error::Cancelled) => TaskEvent::Cancelled {
-                    id,
-                    kind: TaskKind::Rename,
-                },
-                Err(err) => TaskEvent::Failed {
-                    id,
-                    kind: TaskKind::Rename,
-                    error: TaskError::from_core(err),
-                },
+                Err(err) => map_task_error(id, TaskKind::Rename, err),
             };
             send_and_wake(&tx, &waker, event);
         });
@@ -867,15 +796,7 @@ impl TaskRunner {
             };
             let event = match core_convert(&source, &output, &opts, Some(&mut on_progress)) {
                 Ok(report) => TaskEvent::Converted { id, report },
-                Err(Error::Cancelled) => TaskEvent::Cancelled {
-                    id,
-                    kind: TaskKind::Convert,
-                },
-                Err(err) => TaskEvent::Failed {
-                    id,
-                    kind: TaskKind::Convert,
-                    error: TaskError::from_core(err),
-                },
+                Err(err) => map_task_error(id, TaskKind::Convert, err),
             };
             send_and_wake(&tx, &waker, event);
         });
@@ -913,15 +834,7 @@ impl TaskRunner {
             };
             let event = match core_grep(&archive, &pattern, &opts, Some(&mut on_progress)) {
                 Ok(report) => TaskEvent::Grepped { id, report },
-                Err(Error::Cancelled) => TaskEvent::Cancelled {
-                    id,
-                    kind: TaskKind::Grep,
-                },
-                Err(err) => TaskEvent::Failed {
-                    id,
-                    kind: TaskKind::Grep,
-                    error: TaskError::from_core(err),
-                },
+                Err(err) => map_task_error(id, TaskKind::Grep, err),
             };
             send_and_wake(&tx, &waker, event);
         });
@@ -963,15 +876,7 @@ impl TaskRunner {
                     id,
                     report: Box::new(report),
                 },
-                Err(Error::Cancelled) => TaskEvent::Cancelled {
-                    id,
-                    kind: TaskKind::Diff,
-                },
-                Err(err) => TaskEvent::Failed {
-                    id,
-                    kind: TaskKind::Diff,
-                    error: TaskError::from_core(err),
-                },
+                Err(err) => map_task_error(id, TaskKind::Diff, err),
             };
             send_and_wake(&tx, &waker, event);
         });
@@ -1011,15 +916,7 @@ impl TaskRunner {
             };
             let event = match core_hash(&archive, &opts, Some(&mut on_progress)) {
                 Ok(report) => TaskEvent::Hashed { id, report },
-                Err(Error::Cancelled) => TaskEvent::Cancelled {
-                    id,
-                    kind: TaskKind::Hash,
-                },
-                Err(err) => TaskEvent::Failed {
-                    id,
-                    kind: TaskKind::Hash,
-                    error: TaskError::from_core(err),
-                },
+                Err(err) => map_task_error(id, TaskKind::Hash, err),
             };
             send_and_wake(&tx, &waker, event);
         });
@@ -1099,12 +996,7 @@ impl TaskRunner {
             });
             let event = match result {
                 Ok(session) => TaskEvent::FileOpened { id, session },
-                Err(Error::Cancelled) => TaskEvent::Cancelled { id, kind },
-                Err(error) => TaskEvent::Failed {
-                    id,
-                    kind,
-                    error: TaskError::from_core(error),
-                },
+                Err(error) => map_task_error(id, kind, error),
             };
             send_and_wake(&tx, &waker, event);
         });
@@ -1151,15 +1043,7 @@ impl TaskRunner {
                     staged,
                     signature,
                 },
-                Err(Error::Cancelled) => TaskEvent::Cancelled {
-                    id,
-                    kind: TaskKind::StageDragOut,
-                },
-                Err(err) => TaskEvent::Failed {
-                    id,
-                    kind: TaskKind::StageDragOut,
-                    error: TaskError::from_core(err),
-                },
+                Err(err) => map_task_error(id, TaskKind::StageDragOut, err),
             };
             send_and_wake(&tx, &waker, event);
         });
@@ -1174,6 +1058,26 @@ fn clean_opt(s: Option<String>) -> Option<String> {
 
 fn clean_encoding(s: Option<String>) -> Option<String> {
     s.filter(|e| !e.is_empty() && !e.eq_ignore_ascii_case("auto"))
+}
+
+pub(crate) fn map_task_error(id: u64, kind: TaskKind, err: Error) -> TaskEvent {
+    match err {
+        Error::Cancelled => TaskEvent::Cancelled {
+            id,
+            kind,
+            cleanup_warning: None,
+        },
+        Error::CancelledWithCleanup(cleanup) => TaskEvent::Cancelled {
+            id,
+            kind,
+            cleanup_warning: Some(cleanup),
+        },
+        other => TaskEvent::Failed {
+            id,
+            kind,
+            error: TaskError::from_core(other),
+        },
+    }
 }
 
 pub(crate) fn send_and_wake(tx: &Sender<TaskEvent>, waker: &Option<Waker>, event: TaskEvent) {
@@ -1299,6 +1203,251 @@ mod tests {
             thread::sleep(Duration::from_millis(10));
         }
         assert!(saw_cancelled, "expected Cancelled event");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn maps_cancelled_and_cancelled_with_cleanup_to_cancelled_events() {
+        let diag = "cleanup failed (incomplete files may remain): remove_file /tmp/a.bin: Permission denied";
+        for kind in [TaskKind::Extract, TaskKind::ExtractHere, TaskKind::Create] {
+            match map_task_error(1, kind, Error::Cancelled) {
+                TaskEvent::Cancelled {
+                    id: 1,
+                    kind: got,
+                    cleanup_warning: None,
+                } => assert_eq!(got, kind),
+                other => panic!("expected clean Cancelled for {kind:?}, got {other:?}"),
+            }
+            match map_task_error(2, kind, Error::CancelledWithCleanup(diag.to_string())) {
+                TaskEvent::Cancelled {
+                    id: 2,
+                    kind: got,
+                    cleanup_warning: Some(msg),
+                } => {
+                    assert_eq!(got, kind);
+                    assert!(msg.contains("/tmp/a.bin") && msg.contains("Permission denied"));
+                }
+                other => {
+                    panic!("expected Cancelled with cleanup_warning for {kind:?}, got {other:?}")
+                }
+            }
+            assert!(matches!(
+                map_task_error(
+                    3,
+                    kind,
+                    Error::Io(std::io::Error::new(std::io::ErrorKind::BrokenPipe, "boom"))
+                ),
+                TaskEvent::Failed { id: 3, .. }
+            ));
+        }
+    }
+
+    #[test]
+    fn cancels_extract_and_extract_here_emit_cancelled_events() {
+        let dir =
+            std::env::temp_dir().join(format!("ziplyn-task-cancel-kinds-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let archive = dir.join("large.zip");
+        let out_dir = dir.join("out");
+        make_test_zip(&archive, 2, 16 * 1024 * 1024);
+
+        let mut runner = TaskRunner::new();
+        let mut t1 = runner.spawn_extract(ExtractRequest {
+            archive: archive.clone(),
+            dest: out_dir,
+            password: None,
+            encoding: None,
+            overwrite: true,
+            include: Vec::new(),
+            exact: false,
+            keep_broken: false,
+            smart: false,
+        });
+        t1.request_cancel();
+        let mut ev1 = None;
+        for _ in 0..300 {
+            for ev in runner.drain_events() {
+                if !matches!(ev, TaskEvent::Progress { .. }) {
+                    ev1 = Some(ev);
+                }
+            }
+            if ev1.is_some() {
+                break;
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert!(
+            matches!(
+                ev1,
+                Some(TaskEvent::Cancelled {
+                    kind: TaskKind::Extract,
+                    cleanup_warning: None,
+                    ..
+                })
+            ),
+            "expected Extract Cancelled event, got {ev1:?}"
+        );
+
+        let mut t2 = runner.spawn_extract_here(archive, None, None, false);
+        t2.request_cancel();
+        let mut ev2 = None;
+        for _ in 0..300 {
+            for ev in runner.drain_events() {
+                if !matches!(ev, TaskEvent::Progress { .. }) {
+                    ev2 = Some(ev);
+                }
+            }
+            if ev2.is_some() {
+                break;
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert!(
+            matches!(
+                ev2,
+                Some(TaskEvent::Cancelled {
+                    kind: TaskKind::ExtractHere,
+                    cleanup_warning: None,
+                    ..
+                })
+            ),
+            "expected ExtractHere Cancelled event, got {ev2:?}"
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn cancels_extract_and_extract_here_with_locked_file_preserve_cancelled_event() {
+        use std::os::windows::fs::OpenOptionsExt;
+
+        let dir =
+            std::env::temp_dir().join(format!("ziplyn-task-ntfs-cancel-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let archive = dir.join("ntfs_cancel.zip");
+        // Write two 16 MiB deflated entries so parallel extraction reliably runs past first progress.
+        {
+            let mut w = zip::ZipWriter::new(fs::File::create(&archive).unwrap());
+            let opts = zip::write::SimpleFileOptions::default()
+                .compression_method(zip::CompressionMethod::Deflated);
+            let data = vec![b'Z'; 16 * 1024 * 1024];
+            for name in ["dir/item_0000.txt", "dir/item_0001.txt"] {
+                w.start_file(name, opts).unwrap();
+                w.write_all(&data).unwrap();
+            }
+            w.finish().unwrap();
+        }
+
+        for (label, is_here) in [("extract", false), ("extract_here", true)] {
+            let sub = dir.join(label);
+            fs::create_dir_all(&sub).unwrap();
+            let arc_path = if is_here {
+                let p = sub.join("ntfs_cancel.zip");
+                fs::copy(&archive, &p).unwrap();
+                p
+            } else {
+                archive.clone()
+            };
+            let dest = sub.join("out");
+            let locked_path = if is_here {
+                sub.join("dir/item_0000.txt")
+            } else {
+                dest.join("dir/item_0000.txt")
+            };
+            let pre_lock = if !is_here {
+                fs::create_dir_all(locked_path.parent().unwrap()).unwrap();
+                Some(
+                    fs::OpenOptions::new()
+                        .create(true)
+                        .read(true)
+                        .write(true)
+                        .share_mode(0x1 | 0x2) // FILE_SHARE_READ | FILE_SHARE_WRITE (no FILE_SHARE_DELETE)
+                        .open(&locked_path)
+                        .unwrap(),
+                )
+            } else {
+                None
+            };
+
+            let mut runner = TaskRunner::new();
+            let mut active = if is_here {
+                runner.spawn_extract_here(arc_path, None, None, false)
+            } else {
+                runner.spawn_extract(ExtractRequest {
+                    archive: arc_path,
+                    dest,
+                    password: None,
+                    encoding: None,
+                    overwrite: true,
+                    include: Vec::new(),
+                    exact: false,
+                    keep_broken: false,
+                    smart: false,
+                })
+            };
+
+            let mut late_lock: Option<fs::File> = None;
+            let mut terminal = None;
+            let mut cancelled = false;
+            for _ in 0..2000 {
+                if is_here && late_lock.is_none() && locked_path.exists() {
+                    if let Ok(h) = fs::OpenOptions::new()
+                        .read(true)
+                        .share_mode(0x1 | 0x2) // FILE_SHARE_READ | FILE_SHARE_WRITE (no FILE_SHARE_DELETE)
+                        .open(&locked_path)
+                    {
+                        late_lock = Some(h);
+                        active.request_cancel();
+                        cancelled = true;
+                    }
+                }
+                for ev in runner.drain_events() {
+                    match ev {
+                        TaskEvent::Progress { .. } => {
+                            if !is_here && !cancelled {
+                                active.request_cancel();
+                                cancelled = true;
+                            }
+                        }
+                        other => terminal = Some(other),
+                    }
+                }
+                if terminal.is_some() {
+                    break;
+                }
+                thread::sleep(Duration::from_millis(1));
+            }
+            assert!(
+                pre_lock.is_some() || late_lock.is_some(),
+                "{label}: failed to acquire NTFS lock on {}",
+                locked_path.display()
+            );
+            drop(late_lock);
+            drop(pre_lock);
+            let expected_kind = if is_here {
+                TaskKind::ExtractHere
+            } else {
+                TaskKind::Extract
+            };
+            match terminal {
+                Some(TaskEvent::Cancelled {
+                    kind,
+                    cleanup_warning: Some(msg),
+                    ..
+                }) => {
+                    assert_eq!(kind, expected_kind);
+                    assert!(
+                        msg.contains("item_0000.txt") && msg.contains("32"),
+                        "{label}: missing locked path or os error 32 in cleanup_warning: {msg}"
+                    );
+                }
+                other => {
+                    panic!("{label}: expected Cancelled with cleanup_warning, got {other:?}")
+                }
+            }
+        }
         let _ = fs::remove_dir_all(&dir);
     }
 }
