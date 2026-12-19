@@ -101,8 +101,27 @@ try {
     }
     $out=Join-Path $dir (([IO.Path]::GetFileName($file))+' (2)')
     if((Get-ZiplynHash $file) -ne (Get-ZiplynHash (Join-Path $out ([IO.Path]::GetFileName($file))))){throw 'Round trip mismatch'}
+
+    # Verify extract-to --dest extracts cleanly to the chosen target directory.
+    $extractDest=Join-Path $dir 'chosen-dest'
+    $extJob=Start-ZiplynTest "extract-to --dest ""$extractDest"" ""$zip"""
+    [void](Wait-ZiplynControl $extJob ("Completed "+[char]183+" 100%"))
+    if(!$extJob.Responding -or !$main.Responding){throw 'Unresponsive window during extract-to'}
+    Close-ZiplynTest $extJob
+    $extOut=Join-Path $extractDest ([IO.Path]::GetFileName($file))
+    if((Get-ZiplynHash $file) -ne (Get-ZiplynHash $extOut)){throw 'Extract-to round trip mismatch'}
+
+    # Verify compress-to hands off selected files to the running instance and opens Create mode.
+    $extraFile=Join-Path $dir 'second.txt'
+    'hello ziplyn' | Set-Content -LiteralPath $extraFile -Encoding ASCII
+    Start-Process -FilePath $exe -ArgumentList "compress-to ""$file""" -Wait
+    Start-Process -FilePath $exe -ArgumentList "compress-to ""$extraFile""" -Wait
+    [void](Wait-ZiplynControl $main 'Archive Settings')
+    [void](Wait-ZiplynControl $main $file)
+    [void](Wait-ZiplynControl $main $extraFile)
+
     Close-ZiplynTest $main
-    Write-Host 'PASS: PE, settings, concurrent shell jobs, collision, round trip and shutdown'
+    Write-Host 'PASS: PE, settings, concurrent shell jobs, extract-to, compress-to, collision, round trip and shutdown'
 } finally {
     $env:APPDATA=$old
     foreach($p in $processes){
