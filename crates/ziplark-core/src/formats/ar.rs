@@ -197,10 +197,7 @@ pub fn list(path: &Path, fmt: Format, _opts: &ListOptions) -> Result<ArchiveInfo
     let total_compressed = f.metadata()?.len();
     let members = parse_ar_members(&mut f)?;
 
-    let is_deb = fmt == Format::Deb
-        && members
-            .iter()
-            .any(|m| deb_tar_prefix(&m.name).is_some());
+    let is_deb = fmt == Format::Deb && members.iter().any(|m| deb_tar_prefix(&m.name).is_some());
 
     let mut entries = Vec::new();
     let mut total_size = 0u64;
@@ -290,10 +287,7 @@ pub fn extract(
         partial: Vec::new(),
     };
 
-    let is_deb = fmt == Format::Deb
-        && members
-            .iter()
-            .any(|m| deb_tar_prefix(&m.name).is_some());
+    let is_deb = fmt == Format::Deb && members.iter().any(|m| deb_tar_prefix(&m.name).is_some());
 
     if is_deb {
         let mut idx = 0u64;
@@ -440,10 +434,7 @@ pub fn test(
     let mut bad = Vec::new();
     let mut sink = io::sink();
 
-    let is_deb = fmt == Format::Deb
-        && members
-            .iter()
-            .any(|m| deb_tar_prefix(&m.name).is_some());
+    let is_deb = fmt == Format::Deb && members.iter().any(|m| deb_tar_prefix(&m.name).is_some());
 
     if is_deb {
         for m in &members {
@@ -469,7 +460,10 @@ pub fn test(
                                     continue;
                                 }
                                 tested += 1;
-                                let raw = e.path().map(|p| p.to_string_lossy().to_string()).unwrap_or_default();
+                                let raw = e
+                                    .path()
+                                    .map(|p| p.to_string_lossy().to_string())
+                                    .unwrap_or_default();
                                 let name = clean_deb_entry_path(prefix, &raw);
                                 if let Err(err) = io::copy(&mut e, &mut sink) {
                                     bad.push(format!("{name}: {err}"));
@@ -531,10 +525,7 @@ pub fn read_entry(
     let members = parse_ar_members(&mut f)?;
     let target = entry_path.trim_start_matches("./").trim_matches('/');
 
-    let is_deb = fmt == Format::Deb
-        && members
-            .iter()
-            .any(|m| deb_tar_prefix(&m.name).is_some());
+    let is_deb = fmt == Format::Deb && members.iter().any(|m| deb_tar_prefix(&m.name).is_some());
 
     if is_deb {
         for m in &members {
@@ -568,7 +559,9 @@ pub fn read_entry(
         }
     }
 
-    Err(Error::other(format!("entry not found in archive: {entry_path}")))
+    Err(Error::other(format!(
+        "entry not found in archive: {entry_path}"
+    )))
 }
 
 fn restore_metadata(path: &Path, mode: Option<u32>, mtime: Option<i64>) {

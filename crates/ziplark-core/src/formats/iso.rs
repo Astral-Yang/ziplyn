@@ -169,7 +169,6 @@ fn child_rel(prefix: &str, name: &str) -> String {
     }
 }
 
-
 // ───────────────────────────── list ─────────────────────────────
 
 pub fn list(path: &Path, fmt: Format, _opts: &ListOptions) -> Result<ArchiveInfo> {
@@ -293,7 +292,17 @@ fn extract_dir(
             prepare_dir(&out, &rel)?;
             report.dirs_created += 1;
             extract_dir(
-                f, rec.lba, rec.size, joliet, &rel, opts, report, idx, progress, depth + 1, guard,
+                f,
+                rec.lba,
+                rec.size,
+                joliet,
+                &rel,
+                opts,
+                report,
+                idx,
+                progress,
+                depth + 1,
+                guard,
                 budget,
             )?;
             continue;
@@ -345,7 +354,17 @@ pub fn test(path: &Path, _opts: &ListOptions, progress: ProgressFn) -> Result<Te
     let (lba, size, joliet) = read_volume(&mut f)?;
     let mut tested = 0u64;
     let mut bad = Vec::new();
-    test_dir(&mut f, lba, size, joliet, "", &mut tested, &mut bad, progress, 0)?;
+    test_dir(
+        &mut f,
+        lba,
+        size,
+        joliet,
+        "",
+        &mut tested,
+        &mut bad,
+        progress,
+        0,
+    )?;
     Ok(TestReport {
         ok: bad.is_empty(),
         entries_tested: tested,
@@ -371,7 +390,17 @@ fn test_dir(
     for rec in read_dir(f, lba, size, joliet)? {
         let rel = child_rel(prefix, &rec.name);
         if rec.is_dir {
-            test_dir(f, rec.lba, rec.size, joliet, &rel, tested, bad, progress, depth + 1)?;
+            test_dir(
+                f,
+                rec.lba,
+                rec.size,
+                joliet,
+                &rel,
+                tested,
+                bad,
+                progress,
+                depth + 1,
+            )?;
             continue;
         }
         *tested += 1;
@@ -408,7 +437,9 @@ pub fn read_entry(path: &Path, entry_path: &str, opts: &ReadOptions) -> Result<E
         let mut slice = f.take(rec_size as u64);
         return read_bounded(&mut slice, found_path, rec_size as u64, opts);
     }
-    Err(Error::other(format!("entry not found in archive: {entry_path}")))
+    Err(Error::other(format!(
+        "entry not found in archive: {entry_path}"
+    )))
 }
 
 fn find_iso_entry(

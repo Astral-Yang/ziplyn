@@ -269,7 +269,10 @@ mod tests {
     fn detection_alone_handles_the_common_cjk_code_pages() {
         for (encoding, names) in [
             (encoding_rs::GBK, ["项目文档/说明.doc", "照片/春节合影.jpg"]),
-            (encoding_rs::SHIFT_JIS, ["新しいフォルダ/資料.txt", "写真/家族旅行.jpg"]),
+            (
+                encoding_rs::SHIFT_JIS,
+                ["新しいフォルダ/資料.txt", "写真/家族旅行.jpg"],
+            ),
             (encoding_rs::BIG5, ["專案文件/說明.doc", "中文檔案.txt"]),
             (encoding_rs::EUC_KR, ["한글파일.txt", "사진/가족여행.jpg"]),
         ] {
@@ -286,7 +289,11 @@ mod tests {
 
     #[test]
     fn one_archive_locks_onto_one_encoding() {
-        let names = ["项目文档/说明.doc", "照片/春节合影.jpg", "财务报表2024.xlsx"];
+        let names = [
+            "项目文档/说明.doc",
+            "照片/春节合影.jpg",
+            "财务报表2024.xlsx",
+        ];
         let raw: Vec<Vec<u8>> = names.iter().map(|n| enc(encoding_rs::GBK, n)).collect();
 
         let mut d = detector_only();

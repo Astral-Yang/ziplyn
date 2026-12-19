@@ -415,7 +415,9 @@ pub fn read_entry(
         }
         skip_bytes(&mut r, hdr.size + hdr.data_pad as u64)?;
     }
-    Err(Error::other(format!("entry not found in archive: {entry_path}")))
+    Err(Error::other(format!(
+        "entry not found in archive: {entry_path}"
+    )))
 }
 
 pub(crate) fn restore_metadata(path: &Path, mode: Option<u32>, mtime: Option<i64>) {

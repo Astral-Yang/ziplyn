@@ -9,8 +9,8 @@
 use crate::error::{Error, Result};
 use crate::model::{CreateReport, ExtractReport, Format};
 use crate::{
-    CreateOptions, ExtractOptions, Level, ListOptions, MatchMode, create, extract, list,
-    smart_dest, unique_sibling_dir,
+    create, extract, list, smart_dest, unique_sibling_dir, CreateOptions, ExtractOptions, Level,
+    ListOptions, MatchMode,
 };
 use serde::Serialize;
 use std::path::{Path, PathBuf};
@@ -176,7 +176,7 @@ pub fn status() -> Result<ShellStatus> {
 // ───────────────────────────── macOS ─────────────────────────────
 #[cfg(target_os = "macos")]
 mod imp {
-    use super::{Error, Result, ShellStatus, current_exe_string};
+    use super::{current_exe_string, Error, Result, ShellStatus};
     use std::fs;
     use std::path::{Path, PathBuf};
 
@@ -370,7 +370,7 @@ use windows as imp;
 // ───────────────────────────── Linux ─────────────────────────────
 #[cfg(target_os = "linux")]
 mod imp {
-    use super::{Result, ShellStatus, current_exe_string};
+    use super::{current_exe_string, Result, ShellStatus};
     use std::fs;
     use std::os::unix::fs::PermissionsExt;
     use std::path::PathBuf;

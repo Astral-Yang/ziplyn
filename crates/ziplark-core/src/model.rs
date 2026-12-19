@@ -394,4 +394,3 @@ pub struct DiffReport {
     pub unchanged: u64,
     pub changes: Vec<DiffEntry>,
 }
-

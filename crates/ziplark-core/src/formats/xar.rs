@@ -61,11 +61,7 @@ impl XarNode {
     ///   `Scripts` unpacks under `"Scripts"` (or `<pkg>/Scripts`).
     fn cpio_prefix(&self, multi_payload: bool) -> String {
         let leaf = self.path.rsplit('/').next().unwrap_or(&self.path);
-        let parent = self
-            .path
-            .rsplit_once('/')
-            .map(|(p, _)| p)
-            .unwrap_or("");
+        let parent = self.path.rsplit_once('/').map(|(p, _)| p).unwrap_or("");
         if leaf == "Scripts" {
             self.path.clone()
         } else if multi_payload && !parent.is_empty() {
@@ -373,8 +369,7 @@ pub fn list(path: &Path, fmt: Format, _opts: &ListOptions) -> Result<ArchiveInfo
     let total_compressed = f.metadata()?.len();
     let parsed = parse_xar(&mut f)?;
 
-    let expand_pkg = fmt == Format::Pkg
-        || parsed.nodes.iter().any(|n| n.is_pkg_cpio_payload());
+    let expand_pkg = fmt == Format::Pkg || parsed.nodes.iter().any(|n| n.is_pkg_cpio_payload());
     let payload_count = parsed
         .nodes
         .iter()
@@ -467,8 +462,7 @@ pub fn extract(
         partial: Vec::new(),
     };
 
-    let expand_pkg = fmt == Format::Pkg
-        || parsed.nodes.iter().any(|n| n.is_pkg_cpio_payload());
+    let expand_pkg = fmt == Format::Pkg || parsed.nodes.iter().any(|n| n.is_pkg_cpio_payload());
     let payload_count = parsed
         .nodes
         .iter()
@@ -563,12 +557,8 @@ pub fn extract(
         let mut out = create_file(&out_path, opts.overwrite)?;
         let done_before = report_out.bytes_written;
         let mut reader = open_node_reader(&mut f, parsed.heap_offset, node)?;
-        let copied = copy_watched_limited(
-            &mut reader,
-            &mut out,
-            &mut budget,
-            &node.path,
-            |so_far| {
+        let copied =
+            copy_watched_limited(&mut reader, &mut out, &mut budget, &node.path, |so_far| {
                 progress(Progress {
                     current_path: node.path.clone(),
                     entries_done: idx,
@@ -576,8 +566,7 @@ pub fn extract(
                     bytes_done: done_before + so_far,
                     bytes_total: 0,
                 })
-            },
-        );
+            });
         drop(out);
         let n = match copied {
             Ok(n) => n,
@@ -602,8 +591,7 @@ pub fn test(
 ) -> Result<TestReport> {
     let mut f = File::open(path)?;
     let parsed = parse_xar(&mut f)?;
-    let expand_pkg = fmt == Format::Pkg
-        || parsed.nodes.iter().any(|n| n.is_pkg_cpio_payload());
+    let expand_pkg = fmt == Format::Pkg || parsed.nodes.iter().any(|n| n.is_pkg_cpio_payload());
     let payload_count = parsed
         .nodes
         .iter()
@@ -712,8 +700,7 @@ pub fn read_entry(
     let parsed = parse_xar(&mut f)?;
     let target = entry_path.trim_start_matches("./").trim_matches('/');
 
-    let expand_pkg = fmt == Format::Pkg
-        || parsed.nodes.iter().any(|n| n.is_pkg_cpio_payload());
+    let expand_pkg = fmt == Format::Pkg || parsed.nodes.iter().any(|n| n.is_pkg_cpio_payload());
     let payload_count = parsed
         .nodes
         .iter()
@@ -749,5 +736,7 @@ pub fn read_entry(
         }
     }
 
-    Err(Error::other(format!("entry not found in archive: {entry_path}")))
+    Err(Error::other(format!(
+        "entry not found in archive: {entry_path}"
+    )))
 }

@@ -78,7 +78,11 @@ fn dos_to_unix(date: u16, time: u16) -> Option<i64> {
     let m = time::Month::try_from(month).ok()?;
     let d = time::Date::from_calendar_date(year, m, day).ok()?;
     let t = time::Time::from_hms(hour, min, sec).ok()?;
-    Some(time::PrimitiveDateTime::new(d, t).assume_utc().unix_timestamp())
+    Some(
+        time::PrimitiveDateTime::new(d, t)
+            .assume_utc()
+            .unix_timestamp(),
+    )
 }
 
 fn parse_cab(f: &mut File) -> Result<CabArchive> {
@@ -149,7 +153,15 @@ fn parse_cab(f: &mut File) -> Result<CabArchive> {
         if attribs & 0x80 == 0 {
             decoder.sample(&name_bytes);
         }
-        raw_files.push((size, folder_offset, folder_index, date, time, attribs, name_bytes));
+        raw_files.push((
+            size,
+            folder_offset,
+            folder_index,
+            date,
+            time,
+            attribs,
+            name_bytes,
+        ));
     }
 
     let mut files = Vec::with_capacity(num_files);
@@ -227,7 +239,9 @@ fn unpack_folder(f: &mut File, folder: &CabFolder, data_reserve: usize) -> Resul
                     dict_stream.extend_from_slice(dict);
                     let mut sink = vec![0u8; dict_len];
                     dec.decompress(&dict_stream, &mut sink, flate2::FlushDecompress::Sync)
-                        .map_err(|e| Error::corrupt(format!("CAB MSZIP dictionary prime error: {e}")))?;
+                        .map_err(|e| {
+                            Error::corrupt(format!("CAB MSZIP dictionary prime error: {e}"))
+                        })?;
                 }
 
                 out.resize(start_len + cb_uncomp, 0);
@@ -346,16 +360,15 @@ pub fn extract(path: &Path, opts: &ExtractOptions, progress: ProgressFn) -> Resu
         let mut out = create_file(&out_path, opts.overwrite)?;
         let mut slice = Cursor::new(&folder_buf[start..end]);
         let done_before = report_out.bytes_written;
-        let copied =
-            copy_watched_limited(&mut slice, &mut out, &mut budget, &cf.name, |so_far| {
-                progress(Progress {
-                    current_path: cf.name.clone(),
-                    entries_done: i as u64 + 1,
-                    entries_total: total,
-                    bytes_done: done_before + so_far,
-                    bytes_total,
-                })
-            });
+        let copied = copy_watched_limited(&mut slice, &mut out, &mut budget, &cf.name, |so_far| {
+            progress(Progress {
+                current_path: cf.name.clone(),
+                entries_done: i as u64 + 1,
+                entries_total: total,
+                bytes_done: done_before + so_far,
+                bytes_total,
+            })
+        });
         drop(out);
         let n = match copied {
             Ok(n) => n,
@@ -443,10 +456,17 @@ pub fn read_entry(path: &Path, entry_path: &str, opts: &ReadOptions) -> Result<E
                 return Err(Error::corrupt("CAB entry exceeds folder size"));
             }
             let mut cursor = Cursor::new(&buf[start..end]);
-            return crate::formats::read_bounded(&mut cursor, cf.name.clone(), cf.size as u64, opts);
+            return crate::formats::read_bounded(
+                &mut cursor,
+                cf.name.clone(),
+                cf.size as u64,
+                opts,
+            );
         }
     }
-    Err(Error::other(format!("entry not found in archive: {entry_path}")))
+    Err(Error::other(format!(
+        "entry not found in archive: {entry_path}"
+    )))
 }
 
 fn restore_metadata(path: &Path, readonly: bool, mtime: Option<i64>) {

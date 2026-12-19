@@ -1,13 +1,13 @@
 //! Per-user Explorer verbs and application capabilities. Respects Windows UserChoice protection.
-use super::{Result, ShellStatus, current_exe_string};
-use crate::{Format, detect_by_extension};
+use super::{current_exe_string, Result, ShellStatus};
+use crate::{detect_by_extension, Format};
 use std::{
     collections::HashSet, io, os::windows::process::CommandExt, path::Path, process::Command, ptr,
 };
 use windows_sys::Win32::UI::Shell::*;
 use winreg::{
-    RegKey,
     enums::{HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, KEY_WRITE},
+    RegKey,
 };
 
 // Only archive extensions, not every ZIP-based document the detector can inspect.

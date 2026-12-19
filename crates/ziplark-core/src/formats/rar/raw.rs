@@ -321,7 +321,11 @@ impl Archive {
             user_data: &mut *state as *mut State as sys::LPARAM,
             // Keep the part of a damaged file that did decompress instead of
             // deleting it on failure.
-            op_flags: if keep_broken { sys::ROADOF_KEEPBROKEN } else { 0 },
+            op_flags: if keep_broken {
+                sys::ROADOF_KEEPBROKEN
+            } else {
+                0
+            },
             cmt_buf_w: comment_buf.as_mut_ptr(),
             reserved: [0; 25],
         };
@@ -397,7 +401,10 @@ impl Archive {
         // SAFETY: the header and the buffers it points at are owned by `self`
         // and outlive the call.
         let code = unsafe {
-            sys::RARReadHeaderEx(self.handle, &mut *self.header as *mut HeaderData as *const _)
+            sys::RARReadHeaderEx(
+                self.handle,
+                &mut *self.header as *mut HeaderData as *const _,
+            )
         };
         match code {
             sys::ERAR_SUCCESS => {
@@ -500,10 +507,7 @@ memory at once — more than half of what this machine has",
         // `file_name_ex` carries the name when it does not fit the fixed field.
         let name = match wide_at(self.name_buf.as_ptr(), self.name_buf.len()) {
             n if !n.is_empty() => n,
-            _ => wide_at(
-                std::ptr::addr_of!(h.file_name_w) as *const sys::WCHAR,
-                1024,
-            ),
+            _ => wide_at(std::ptr::addr_of!(h.file_name_w) as *const sys::WCHAR, 1024),
         };
         let hash_type = h.hash_type;
         let crc = h.file_crc;
@@ -628,8 +632,7 @@ extern "C" fn callback(
             if let Some(cap) = &mut state.capture {
                 if p1 != 0 && p2 > 0 {
                     // SAFETY: libunrar passes `(addr, size)` of the unpacked chunk.
-                    let chunk =
-                        unsafe { std::slice::from_raw_parts(p1 as *const u8, p2 as usize) };
+                    let chunk = unsafe { std::slice::from_raw_parts(p1 as *const u8, p2 as usize) };
                     let chunk_start = cap.seen;
                     let chunk_end = cap.seen + chunk.len() as u64;
                     cap.seen = chunk_end;
@@ -738,9 +741,7 @@ fn physical_memory() -> Option<u64> {
 
 #[cfg(windows)]
 fn physical_memory() -> Option<u64> {
-    use windows_sys::Win32::System::SystemInformation::{
-        GlobalMemoryStatusEx, MEMORYSTATUSEX,
-    };
+    use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
     let mut status = MEMORYSTATUSEX {
         dwLength: std::mem::size_of::<MEMORYSTATUSEX>() as u32,
         ..unsafe { std::mem::zeroed() }
@@ -834,7 +835,9 @@ mod platform {
     }
 
     pub fn wide_to_string(buf: &[sys::WCHAR]) -> String {
-        buf.iter().filter_map(|c| char::from_u32(*c as u32)).collect()
+        buf.iter()
+            .filter_map(|c| char::from_u32(*c as u32))
+            .collect()
     }
 
     pub fn to_wide(s: &str) -> Vec<sys::WCHAR> {
@@ -882,7 +885,9 @@ mod platform {
 
     #[cfg(not(windows))]
     pub fn wide_to_string(buf: &[sys::WCHAR]) -> String {
-        buf.iter().filter_map(|c| char::from_u32(*c as u32)).collect()
+        buf.iter()
+            .filter_map(|c| char::from_u32(*c as u32))
+            .collect()
     }
 
     #[cfg(not(windows))]
@@ -923,7 +928,7 @@ mod tests {
     #[test]
     fn a_dictionary_is_allowed_up_to_half_of_memory() {
         let gib = 1024 * 1024; // KiB in a GiB
-        // 16 GB machine: an 8 GiB dictionary is the most it should attempt.
+                               // 16 GB machine: an 8 GiB dictionary is the most it should attempt.
         let mem = Some(16 * 1024 * 1024 * 1024);
         assert!(dictionary_allowed(4 * gib, mem));
         assert!(dictionary_allowed(8 * gib, mem));

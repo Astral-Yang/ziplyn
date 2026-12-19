@@ -31,11 +31,9 @@ enum Scheme {
 fn volume_name(scheme: &Scheme, n: usize) -> Option<String> {
     match scheme {
         Scheme::Single => (n == 0).then(|| String::new()),
-        Scheme::Numbered { stem, width } => Some(format!(
-            "{stem}.part{:0width$}.rar",
-            n + 1,
-            width = *width
-        )),
+        Scheme::Numbered { stem, width } => {
+            Some(format!("{stem}.part{:0width$}.rar", n + 1, width = *width))
+        }
         Scheme::Legacy { stem } => Some(match n {
             0 => format!("{stem}.rar"),
             _ => {
@@ -195,9 +193,17 @@ mod tests {
                 stem: "movie".into()
             }
         );
-        assert_eq!(scheme_of(Path::new("/x/movie.s00")), Scheme::Legacy { stem: "movie".into() });
+        assert_eq!(
+            scheme_of(Path::new("/x/movie.s00")),
+            Scheme::Legacy {
+                stem: "movie".into()
+            }
+        );
         // No sibling `.r00` on disk, so a lone `.rar` is a single archive.
-        assert_eq!(scheme_of(Path::new("/x/nonexistent-movie.rar")), Scheme::Single);
+        assert_eq!(
+            scheme_of(Path::new("/x/nonexistent-movie.rar")),
+            Scheme::Single
+        );
         assert_eq!(scheme_of(Path::new("/x/movie.partial.rar")), Scheme::Single);
         assert_eq!(scheme_of(Path::new("/x/movie.zip")), Scheme::Single);
     }

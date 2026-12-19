@@ -311,7 +311,11 @@ pub fn extract(path: &Path, opts: &ExtractOptions, progress: ProgressFn) -> Resu
             Err(e @ (Error::PasswordRequired | Error::BadPassword | Error::Cancelled)) => {
                 let _ = std::fs::remove_file(&out_path);
                 if matches!(e, Error::PasswordRequired | Error::BadPassword) {
-                    cleanup_empty_ancestors(&out_path, &opts.dest, !dest_existed && report.files_written == 0);
+                    cleanup_empty_ancestors(
+                        &out_path,
+                        &opts.dest,
+                        !dest_existed && report.files_written == 0,
+                    );
                 }
                 return Err(e);
             }
@@ -464,5 +468,7 @@ pub fn read_entry(path: &Path, entry_path: &str, opts: &ReadOptions) -> Result<E
         }
         archive.skip()?;
     }
-    Err(Error::other(format!("entry not found in archive: {entry_path}")))
+    Err(Error::other(format!(
+        "entry not found in archive: {entry_path}"
+    )))
 }

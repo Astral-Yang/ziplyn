@@ -53,7 +53,8 @@ pub fn detect(path: &Path) -> Option<Format> {
     }
 
     if head.starts_with(b"!<arch>\n") {
-        let is_deb_ext = lname.ends_with(".deb") || lname.ends_with(".udeb") || lname.ends_with(".ipk");
+        let is_deb_ext =
+            lname.ends_with(".deb") || lname.ends_with(".udeb") || lname.ends_with(".ipk");
         let is_deb_member = head.len() >= 24 && head[8..24].starts_with(b"debian-binary");
         return Some(if is_deb_ext || is_deb_member {
             Format::Deb
@@ -66,31 +67,51 @@ pub fn detect(path: &Path) -> Option<Format> {
         if lname.ends_with(".cpio.gz") || lname.ends_with(".cpgz") {
             return Some(Format::Cpio);
         }
-        return Some(if is_tar_name(&lname, "gz") { Format::TarGz } else { Format::Gz });
+        return Some(if is_tar_name(&lname, "gz") {
+            Format::TarGz
+        } else {
+            Format::Gz
+        });
     }
     if head.starts_with(b"BZh") {
         if lname.ends_with(".cpio.bz2") {
             return Some(Format::Cpio);
         }
-        return Some(if is_tar_name(&lname, "bz2") { Format::TarBz2 } else { Format::Bz2 });
+        return Some(if is_tar_name(&lname, "bz2") {
+            Format::TarBz2
+        } else {
+            Format::Bz2
+        });
     }
     if head.starts_with(b"\xFD7zXZ\x00") {
         if lname.ends_with(".cpio.xz") {
             return Some(Format::Cpio);
         }
-        return Some(if is_tar_name(&lname, "xz") { Format::TarXz } else { Format::Xz });
+        return Some(if is_tar_name(&lname, "xz") {
+            Format::TarXz
+        } else {
+            Format::Xz
+        });
     }
     if head.starts_with(b"\x28\xB5\x2F\xFD") {
         if lname.ends_with(".cpio.zst") {
             return Some(Format::Cpio);
         }
-        return Some(if is_tar_name(&lname, "zst") { Format::TarZst } else { Format::Zst });
+        return Some(if is_tar_name(&lname, "zst") {
+            Format::TarZst
+        } else {
+            Format::Zst
+        });
     }
     if head.starts_with(b"\x04\x22\x4D\x18") {
         if lname.ends_with(".cpio.lz4") {
             return Some(Format::Cpio);
         }
-        return Some(if is_tar_name(&lname, "lz4") { Format::TarLz4 } else { Format::Lz4 });
+        return Some(if is_tar_name(&lname, "lz4") {
+            Format::TarLz4
+        } else {
+            Format::Lz4
+        });
     }
 
     // Uncompressed tar: "ustar" magic lives at offset 257.
@@ -145,7 +166,10 @@ fn is_sfx_rar(path: &Path) -> bool {
             return false;
         }
         let filled = carry + n;
-        if buf[..filled].windows(SIGNATURE.len()).any(|w| w == SIGNATURE) {
+        if buf[..filled]
+            .windows(SIGNATURE.len())
+            .any(|w| w == SIGNATURE)
+        {
             return true;
         }
         // A signature could straddle the boundary, so keep the tail.
@@ -335,7 +359,10 @@ mod tests {
     fn a_self_extracting_archive_is_still_an_archive() {
         // `sfx.exe` is a stub followed by a RAR, the shape every SFX has.
         assert_eq!(detect(&fixture("sfx.exe")), Some(Format::Rar));
-        assert!(is_sfx_rar(&fixture("cjk.rar")), "signature at offset 0 counts too");
+        assert!(
+            is_sfx_rar(&fixture("cjk.rar")),
+            "signature at offset 0 counts too"
+        );
     }
 
     #[test]
