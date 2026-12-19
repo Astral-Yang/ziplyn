@@ -5,6 +5,7 @@ members = [
     "crates/ziplark-cli",
     "crates/ziplark-mcp",
     "crates/ziplyn-desktop",
+    "crates/ziplyn-shell-ext",
 ]
 
 [workspace.package]

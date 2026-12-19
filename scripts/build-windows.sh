@@ -22,8 +22,11 @@ x86_64-w64-mingw32-g++ -O2 -std=c++14 -DRAR_SMP -DRARDLL -I"$work/include" -c "$
 for lib in pthread winpthread stdc++ gcc_s; do file=$(x86_64-w64-mingw32-g++ -print-file-name=lib$lib.a); if [[ -f "$file" ]]; then ln -sf "$file" "$work/lib$lib.a"; fi; done
 cat > "$work/ziplyn-gcc" <<'EOF'
 #!/bin/sh
-case " $* " in *" -shared "*) exec x86_64-w64-mingw32-gcc "$@";; esac
-exec x86_64-w64-mingw32-gcc -L"$(dirname "$0")" "$(dirname "$0")/isnt.o" "$@" -lpowrprof -lshell32 -static -lstdc++ -lpthread -lmingwex -lmsvcrt -lkernel32
+case " $* " in
+  *" -shared "*) exec x86_64-w64-mingw32-gcc -static-libgcc "$@" ;;
+  *unrar_sys*) exec x86_64-w64-mingw32-gcc -L"$(dirname "$0")" "$(dirname "$0")/isnt.o" "$@" -lpowrprof -lshell32 -static -lstdc++ -lpthread -lmingwex -lmsvcrt -lkernel32 ;;
+  *) exec x86_64-w64-mingw32-gcc "$@" -static -lpthread -lmingwex -lmsvcrt -lkernel32 ;;
+esac
 EOF
 chmod +x "$work/ziplyn-gcc"
 export CARGO_TARGET_X86_64_PC_WINDOWS_GNU_LINKER="$work/ziplyn-gcc"

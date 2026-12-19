@@ -204,6 +204,8 @@ Write-Host "binaries: $bin"
 
 Section "1. Import tables must be satisfiable on a clean Windows install"
 if (-not $SkipGui) { Test-Imports $gui }
+$shellExt = Join-Path $bin 'ziplyn_shell_ext.dll'
+if (Test-Path $shellExt) { Test-Imports $shellExt }
 Test-Imports $cli
 Test-Imports $mcp
 
