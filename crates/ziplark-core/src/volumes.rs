@@ -18,6 +18,7 @@ use crate::error::{Error, Result};
 use std::fs::File;
 use std::io::{self, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 /// Naming scheme of a non-RAR split archive.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -95,9 +96,11 @@ impl VolumeSet {
                     if let Some(expected_total) = sevenz_expected_len(&first) {
                         if present_bytes < expected_total {
                             let next_n = volumes.len() + 1;
-                            missing_volume = Some(
-                                path.with_file_name(format!("{base}.{:0width$}", next_n, width = *width)),
-                            );
+                            missing_volume = Some(path.with_file_name(format!(
+                                "{base}.{:0width$}",
+                                next_n,
+                                width = *width
+                            )));
                         }
                     }
                 }
@@ -117,9 +120,8 @@ impl VolumeSet {
                     if z_part.exists() {
                         volumes.push(z_part);
                     } else {
-                        let later_z = (n + 1..=n + 3).any(|k| {
-                            path.with_file_name(format!("{stem}.z{k:02}")).exists()
-                        });
+                        let later_z = (n + 1..=n + 3)
+                            .any(|k| path.with_file_name(format!("{stem}.z{k:02}")).exists());
                         if later_z {
                             missing_volume = Some(z_part);
                         }
@@ -140,9 +142,8 @@ impl VolumeSet {
                     if let Some(expected_disks) = split_zip_expected_disks(&zip_path) {
                         if volumes.len() < expected_disks {
                             let missing_idx = volumes.len();
-                            missing_volume = Some(
-                                path.with_file_name(format!("{stem}.z{missing_idx:02}")),
-                            );
+                            missing_volume =
+                                Some(path.with_file_name(format!("{stem}.z{missing_idx:02}")));
                         }
                     }
                 }
@@ -212,10 +213,7 @@ fn detect_scheme(path: &Path) -> SplitScheme {
         }
 
         // `<stem>.z01` .. `<stem>.z99`
-        if ext.len() >= 3
-            && ext.starts_with('z')
-            && ext[1..].chars().all(|c| c.is_ascii_digit())
-        {
+        if ext.len() >= 3 && ext.starts_with('z') && ext[1..].chars().all(|c| c.is_ascii_digit()) {
             return SplitScheme::SplitZip {
                 stem: name[..dot].to_string(),
             };
@@ -312,6 +310,33 @@ impl VolumeReader {
         Ok(reader)
     }
 
+    /// Open a single-file archive (including `.crx` offset-prefixed containers)
+    /// as a lock-free, cheaply cloneable positional reader for parallel worker threads.
+    /// Returns `Ok(None)` for multi-volume split sets, which use [`VolumeReader`].
+    pub fn try_positional(set: &VolumeSet) -> Result<Option<PositionalFileReader>> {
+        if let Some(missing) = &set.missing_volume {
+            return Err(Error::MissingVolume(missing.clone()));
+        }
+        if set.volumes.len() > 1 {
+            return Ok(None);
+        }
+        let path = set.volumes.first().unwrap_or(&set.primary);
+        let file = File::open(path)?;
+        let raw_len = file.metadata()?.len();
+        let base_offset = detect_crx_offset(path)?
+            .filter(|&off| off < raw_len)
+            .unwrap_or(0);
+        Ok(Some(PositionalFileReader {
+            file: Arc::new(file),
+            base_offset,
+            total_len: raw_len - base_offset,
+            pos: 0,
+            buf: Vec::new(),
+            buf_start: 0,
+            buf_len: 0,
+        }))
+    }
+
     /// Translate multi-disk numbers and per-disk local header offsets in a
     /// PKWARE split ZIP's Central Directory into global stream offsets so
     /// `zip::ZipArchive` can read the set seamlessly.
@@ -328,7 +353,9 @@ impl VolumeReader {
             .rev()
             .find(|&i| &tail[i..i + 4] == b"PK\x05\x06")
         else {
-            return Err(Error::corrupt("split ZIP is missing End of Central Directory"));
+            return Err(Error::corrupt(
+                "split ZIP is missing End of Central Directory",
+            ));
         };
 
         let eocd = &tail[eocd_rel..];
@@ -356,7 +383,9 @@ impl VolumeReader {
 
         let cd_global = self.parts[cd_disk].start + cd_offset_in_disk;
         if cd_global > self.total_len {
-            return Err(Error::corrupt("split ZIP central directory offset out of bounds"));
+            return Err(Error::corrupt(
+                "split ZIP central directory offset out of bounds",
+            ));
         }
 
         let patch_len = (self.total_len - cd_global) as usize;
@@ -396,8 +425,7 @@ impl VolumeReader {
         if eocd_in_buf + 22 <= buf.len() && &buf[eocd_in_buf..eocd_in_buf + 4] == b"PK\x05\x06" {
             buf[eocd_in_buf + 4..eocd_in_buf + 6].copy_from_slice(&0u16.to_le_bytes());
             buf[eocd_in_buf + 6..eocd_in_buf + 8].copy_from_slice(&0u16.to_le_bytes());
-            buf[eocd_in_buf + 8..eocd_in_buf + 10]
-                .copy_from_slice(&cd_entries_total.to_le_bytes());
+            buf[eocd_in_buf + 8..eocd_in_buf + 10].copy_from_slice(&cd_entries_total.to_le_bytes());
             buf[eocd_in_buf + 16..eocd_in_buf + 20]
                 .copy_from_slice(&(cd_global as u32).to_le_bytes());
         }
@@ -481,6 +509,150 @@ impl Seek for VolumeReader {
         }
         self.pos = next as u64;
         Ok(self.pos)
+    }
+}
+
+/// Lock-free positional reader backed by a single shared [`File`] handle
+/// (`pread` on Unix, `seek_read` on Windows) with a private seek-aware 64 KiB
+/// read-ahead cache. Cloning shares the OS handle with an independent cursor
+/// and empty cache in O(1), enabling zero-contention parallel extraction,
+/// verification, and hashing across worker threads.
+const POS_READ_AHEAD_BYTES: usize = 64 * 1024;
+
+pub struct PositionalFileReader {
+    file: Arc<File>,
+    base_offset: u64,
+    total_len: u64,
+    pos: u64,
+    buf: Vec<u8>,
+    buf_start: u64,
+    buf_len: usize,
+}
+
+impl Clone for PositionalFileReader {
+    fn clone(&self) -> Self {
+        Self {
+            file: Arc::clone(&self.file),
+            base_offset: self.base_offset,
+            total_len: self.total_len,
+            pos: self.pos,
+            buf: Vec::new(),
+            buf_start: 0,
+            buf_len: 0,
+        }
+    }
+}
+
+impl PositionalFileReader {
+    pub fn len(&self) -> u64 {
+        self.total_len
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.total_len == 0
+    }
+
+    fn read_at_raw(
+        file: &File,
+        base_offset: u64,
+        dst: &mut [u8],
+        rel_pos: u64,
+    ) -> io::Result<usize> {
+        let abs_pos = base_offset + rel_pos;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::FileExt;
+            file.read_at(dst, abs_pos)
+        }
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::FileExt;
+            file.seek_read(dst, abs_pos)
+        }
+        #[cfg(not(any(unix, windows)))]
+        {
+            let mut handle = file;
+            handle.seek(SeekFrom::Start(abs_pos))?;
+            handle.read(dst)
+        }
+    }
+}
+
+impl Read for PositionalFileReader {
+    fn read(&mut self, dst: &mut [u8]) -> io::Result<usize> {
+        if dst.is_empty() || self.pos >= self.total_len {
+            return Ok(0);
+        }
+        if self.buf_len > 0
+            && self.pos >= self.buf_start
+            && self.pos < self.buf_start + self.buf_len as u64
+        {
+            let off = (self.pos - self.buf_start) as usize;
+            let avail = (self.buf_len - off).min(dst.len());
+            dst[..avail].copy_from_slice(&self.buf[off..off + avail]);
+            self.pos += avail as u64;
+            return Ok(avail);
+        }
+        if dst.len() >= POS_READ_AHEAD_BYTES {
+            let max = (self.total_len - self.pos).min(dst.len() as u64) as usize;
+            let n = Self::read_at_raw(&self.file, self.base_offset, &mut dst[..max], self.pos)?;
+            self.pos += n as u64;
+            return Ok(n);
+        }
+        if self.buf.len() < POS_READ_AHEAD_BYTES {
+            self.buf.resize(POS_READ_AHEAD_BYTES, 0);
+        }
+        let max = (self.total_len - self.pos).min(POS_READ_AHEAD_BYTES as u64) as usize;
+        let n = Self::read_at_raw(&self.file, self.base_offset, &mut self.buf[..max], self.pos)?;
+        self.buf_start = self.pos;
+        self.buf_len = n;
+        let copy_len = n.min(dst.len());
+        dst[..copy_len].copy_from_slice(&self.buf[..copy_len]);
+        self.pos += copy_len as u64;
+        Ok(copy_len)
+    }
+}
+
+impl Seek for PositionalFileReader {
+    fn seek(&mut self, pos: SeekFrom) -> io::Result<u64> {
+        let next: i128 = match pos {
+            SeekFrom::Start(n) => n as i128,
+            SeekFrom::Current(d) => self.pos as i128 + d as i128,
+            SeekFrom::End(d) => self.total_len as i128 + d as i128,
+        };
+        if next < 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "invalid seek to a negative position",
+            ));
+        }
+        self.pos = next as u64;
+        Ok(self.pos)
+    }
+}
+
+/// Unified seekable source that avoids trait-object dispatch while letting callers
+/// keep a `PositionalFileReader` for lock-free multi-threaded extraction.
+pub enum ReaderSource {
+    Positional(PositionalFileReader),
+    Volume(VolumeReader),
+}
+
+impl Read for ReaderSource {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        match self {
+            Self::Positional(r) => r.read(buf),
+            Self::Volume(r) => r.read(buf),
+        }
+    }
+}
+
+impl Seek for ReaderSource {
+    fn seek(&mut self, pos: SeekFrom) -> io::Result<u64> {
+        match self {
+            Self::Positional(r) => r.seek(pos),
+            Self::Volume(r) => r.seek(pos),
+        }
     }
 }
 

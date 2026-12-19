@@ -15,18 +15,20 @@ categories = ["compression", "filesystem"]
 serde = { workspace = true }
 thiserror = { workspace = true }
 
-# ZIP: read + write, AES-256, deflate, bzip2, zstd, lzma
+# ZIP: read + write, AES-256, deflate (via flate2/zlib-rs SIMD), bzip2, zstd, lzma
+# Note: zip 2.4.2's `deflate-flate2` feature omits `dep:flate2` standalone, so
+# keep `deflate`; `flate2`'s `zlib-rs` feature below overrides `rust_backend`.
 zip = { version = "2.2", default-features = false, features = ["aes-crypto", "deflate", "bzip2", "zstd", "lzma", "time"] }
 # tar (uncompressed container)
 tar = "0.4"
-# gzip / deflate streams
-flate2 = "1"
+# gzip / deflate streams (pure-Rust SIMD backend via zlib-rs)
+flate2 = { version = "1", default-features = false, features = ["zlib-rs"] }
 # bzip2 streams
 bzip2 = "0.4"
 # xz / lzma streams
 xz2 = "0.1"
-# zstd standalone streams (.zst)
-zstd = "0.13"
+# zstd standalone streams (.zst) with native multi-threaded encoding
+zstd = { version = "0.13", features = ["zstdmt"] }
 # timestamp conversion (re-uses the copy already pulled in by zip's `time` feature)
 time = { version = "0.3", default-features = false }
 # 7z: pure-Rust read + write. `compress` enables the encoder (incl. the

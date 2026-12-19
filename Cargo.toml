@@ -29,3 +29,39 @@ lto = true          # link-time optimization
 codegen-units = 1   # better optimization, smaller binary
 panic = "abort"     # no unwinding tables
 strip = true        # strip symbols
+
+# Speed-optimized overrides for archive engine & codecs (keeps GUI compact while maximizing throughput)
+[profile.release.package.ziplark-core]
+opt-level = 3
+[profile.release.package.zip]
+opt-level = 3
+[profile.release.package.flate2]
+opt-level = 3
+[profile.release.package.zlib-rs]
+opt-level = 3
+[profile.release.package.sevenz-rust2]
+opt-level = 3
+[profile.release.package.lzma-rust2]
+opt-level = 3
+[profile.release.package.lzma-sys]
+opt-level = 3
+[profile.release.package.lz4_flex]
+opt-level = 3
+[profile.release.package.zstd]
+opt-level = 3
+[profile.release.package.zstd-safe]
+opt-level = 3
+[profile.release.package.zstd-sys]
+opt-level = 3
+[profile.release.package.bzip2]
+opt-level = 3
+[profile.release.package.bzip2-sys]
+opt-level = 3
+[profile.release.package.crc32fast]
+opt-level = 3
+[profile.release.package.aes]
+opt-level = 3
+[profile.release.package.sha2]
+opt-level = 3
+[profile.release.package.sha1]
+opt-level = 3
