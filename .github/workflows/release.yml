@@ -114,7 +114,7 @@ jobs:
 
   windows:
     needs: meta
-    name: package windows (MSI + NSIS + portable zip)
+    name: package windows (MSIX + MSI + NSIS + portable zip)
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v5
@@ -122,12 +122,95 @@ jobs:
         with:
           targets: x86_64-pc-windows-msvc
       - uses: Swatinem/rust-cache@v2
+      - name: Detect optional SignPath configuration
+        id: signpath_cfg
+        shell: pwsh
+        env:
+          SIGNPATH_API_TOKEN: ${{ secrets.SIGNPATH_API_TOKEN }}
+          SIGNPATH_ORGANIZATION_ID: ${{ secrets.SIGNPATH_ORGANIZATION_ID || vars.SIGNPATH_ORGANIZATION_ID }}
+          SIGNPATH_PROJECT_SLUG: ${{ vars.SIGNPATH_PROJECT_SLUG }}
+          SIGNPATH_SIGNING_POLICY_SLUG: ${{ vars.SIGNPATH_SIGNING_POLICY_SLUG }}
+          SIGNPATH_PUBLISHER: ${{ vars.SIGNPATH_PUBLISHER }}
+        run: |
+          $enabled = [bool]($env:SIGNPATH_API_TOKEN -and $env:SIGNPATH_ORGANIZATION_ID -and $env:SIGNPATH_PROJECT_SLUG -and $env:SIGNPATH_SIGNING_POLICY_SLUG)
+          $sparse = [bool]($enabled -and $env:SIGNPATH_PUBLISHER)
+          "enabled=$($enabled.ToString().ToLower())" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding ascii
+          "sparse_msix=$($sparse.ToString().ToLower())" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding ascii
+          if ($enabled) {
+            Write-Host "SignPath code signing enabled (sparse_msix=$sparse)."
+          } else {
+            Write-Host "SignPath secrets/variables not configured — skipping signing and continuing unsigned release."
+          }
       - name: Build release binaries (+crt-static)
         env:
           ZIPLYN_RELEASE_VERSION: ${{ needs.meta.outputs.version }}
-        run: cargo build --release --target x86_64-pc-windows-msvc -p ziplyn-desktop -p ziplark-cli -p ziplark-mcp
+        run: cargo build --release --target x86_64-pc-windows-msvc -p ziplyn-desktop -p ziplyn-shell-ext -p ziplark-cli -p ziplark-mcp
       - name: Clean-machine PE import smoke test
         run: pwsh scripts/windows-smoke.ps1 -BinDir target/x86_64-pc-windows-msvc/release -GuiBin ziplyn.exe
+      - name: Build Microsoft Store MSIX (full package)
+        shell: pwsh
+        env:
+          VERSION: ${{ needs.meta.outputs.version }}
+        run: |
+          New-Item -ItemType Directory -Force -Path dist | Out-Null
+          pwsh packaging/windows/msix/package-msix.ps1 `
+            -Mode store `
+            -Version $env:VERSION `
+            -BinDir target\x86_64-pc-windows-msvc\release `
+            -OutFile "dist\Ziplyn-$env:VERSION-x64.msix"
+      - name: Stage inner Windows binaries (and optional Sparse MSIX) for SignPath
+        if: steps.signpath_cfg.outputs.enabled == 'true'
+        shell: pwsh
+        env:
+          VERSION: ${{ needs.meta.outputs.version }}
+          SPARSE_MSIX: ${{ steps.signpath_cfg.outputs.sparse_msix }}
+          SIGNPATH_PUBLISHER: ${{ vars.SIGNPATH_PUBLISHER }}
+        run: |
+          New-Item -ItemType Directory -Force -Path sign-inner | Out-Null
+          Copy-Item target\x86_64-pc-windows-msvc\release\ziplyn.exe sign-inner\ziplyn.exe
+          Copy-Item target\x86_64-pc-windows-msvc\release\ziplyn_shell_ext.dll sign-inner\ziplyn_shell_ext.dll
+          if ($env:SPARSE_MSIX -eq 'true') {
+            pwsh packaging/windows/msix/package-msix.ps1 `
+              -Mode sparse `
+              -Version $env:VERSION `
+              -Publisher $env:SIGNPATH_PUBLISHER `
+              -OutFile sign-inner\ZiplynShell.msix
+          }
+      - name: Upload unsigned inner binaries for SignPath
+        id: upload_inner
+        if: steps.signpath_cfg.outputs.enabled == 'true'
+        uses: actions/upload-artifact@v6
+        with:
+          name: signpath-inner-unsigned
+          path: sign-inner/*
+          retention-days: 1
+      - name: Sign inner binaries with SignPath
+        if: steps.signpath_cfg.outputs.enabled == 'true'
+        uses: signpath/github-action-submit-signing-request@v3
+        with:
+          api-token: ${{ secrets.SIGNPATH_API_TOKEN }}
+          organization-id: ${{ secrets.SIGNPATH_ORGANIZATION_ID || vars.SIGNPATH_ORGANIZATION_ID }}
+          project-slug: ${{ vars.SIGNPATH_PROJECT_SLUG }}
+          signing-policy-slug: ${{ vars.SIGNPATH_SIGNING_POLICY_SLUG }}
+          artifact-configuration-slug: ${{ vars.SIGNPATH_INNER_ARTIFACT_CONFIG_SLUG }}
+          github-artifact-id: ${{ steps.upload_inner.outputs.artifact-id }}
+          wait-for-completion: true
+          output-artifact-directory: sign-inner-signed
+      - name: Apply signed inner binaries
+        if: steps.signpath_cfg.outputs.enabled == 'true'
+        shell: pwsh
+        run: |
+          $signed = Get-ChildItem sign-inner-signed -Recurse -File
+          foreach ($name in @('ziplyn.exe', 'ziplyn_shell_ext.dll')) {
+            $match = $signed | Where-Object { $_.Name -eq $name } | Select-Object -First 1
+            if (-not $match) { throw "Signed artifact missing $name" }
+            Copy-Item -LiteralPath $match.FullName -Destination "target\x86_64-pc-windows-msvc\release\$name" -Force
+          }
+          $sparse = $signed | Where-Object { $_.Name -eq 'ZiplynShell.msix' } | Select-Object -First 1
+          if ($sparse) {
+            New-Item -ItemType Directory -Force -Path sign-sparse | Out-Null
+            Copy-Item -LiteralPath $sparse.FullName -Destination sign-sparse\ZiplynShell.msix -Force
+          }
       - name: Build Windows setup EXE with NSIS
         shell: pwsh
         env:
@@ -144,8 +227,15 @@ jobs:
           if (!(Test-Path -LiteralPath $nsis -PathType Leaf)) { throw "Missing NSIS compiler: $nsis" }
           New-Item -ItemType Directory -Force -Path dist | Out-Null
           $bin = (Resolve-Path 'target\x86_64-pc-windows-msvc\release\ziplyn.exe').Path
+          $dll = (Resolve-Path 'target\x86_64-pc-windows-msvc\release\ziplyn_shell_ext.dll').Path
           $setup = Join-Path $PWD "dist\Ziplyn-$env:VERSION-x64-setup.exe"
-          & $nsis "/DVERSION=$env:VERSION" "/DBIN_PATH=$bin" "/DOUT_FILE=$setup" packaging\windows\ziplyn.nsi
+          $nsisArgs = @("/DVERSION=$env:VERSION", "/DBIN_PATH=$bin", "/DDLL_PATH=$dll", "/DOUT_FILE=$setup")
+          if (Test-Path -LiteralPath 'sign-sparse\ZiplynShell.msix' -PathType Leaf) {
+            $sparse = (Resolve-Path 'sign-sparse\ZiplynShell.msix').Path
+            $nsisArgs += "/DSPARSE_MSIX_PATH=$sparse"
+          }
+          $nsisArgs += 'packaging\windows\ziplyn.nsi'
+          & $nsis @nsisArgs
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           if (!(Test-Path -LiteralPath $setup -PathType Leaf) -or !(Get-Item -LiteralPath $setup).Length) {
             throw "Missing or empty Windows installer: $setup"
@@ -165,14 +255,62 @@ jobs:
           Remove-Item -Recurse -Force $stage
 
           dotnet tool install --global wix --version 5.*
-          wix build -arch x64 packaging\windows\ziplyn.wxs -d "Version=$ver" -d "BinPath=target\x86_64-pc-windows-msvc\release\ziplyn.exe" -o "dist\Ziplyn-$ver-x64.msi"
+          $wixArgs = @(
+            'build', '-arch', 'x64', 'packaging\windows\ziplyn.wxs',
+            '-d', "Version=$ver",
+            '-d', 'BinPath=target\x86_64-pc-windows-msvc\release\ziplyn.exe',
+            '-d', 'DllPath=target\x86_64-pc-windows-msvc\release\ziplyn_shell_ext.dll',
+            '-o', "dist\Ziplyn-$ver-x64.msi"
+          )
+          if (Test-Path -LiteralPath 'sign-sparse\ZiplynShell.msix' -PathType Leaf) {
+            $wixArgs += @('-d', 'SparseMsixPath=sign-sparse\ZiplynShell.msix')
+          }
+          & wix @wixArgs
 
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
-          ./scripts/check-msi.ps1 -Path "dist\Ziplyn-$ver-x64.msi" -Version $ver
-          ./scripts/test-msi.ps1 -Path "dist\Ziplyn-$ver-x64.msi"
-
           # Keep WiX debugging symbols out of public assets.
           Remove-Item -LiteralPath "dist\Ziplyn-$ver-x64.wixpdb" -ErrorAction SilentlyContinue
+      - name: Upload unsigned installers for SignPath
+        id: upload_installers
+        if: steps.signpath_cfg.outputs.enabled == 'true'
+        uses: actions/upload-artifact@v6
+        with:
+          name: signpath-installers-unsigned
+          path: |
+            dist/Ziplyn-*-x64-setup.exe
+            dist/Ziplyn-*-x64.msi
+          retention-days: 1
+      - name: Sign Windows installers with SignPath
+        if: steps.signpath_cfg.outputs.enabled == 'true'
+        uses: signpath/github-action-submit-signing-request@v3
+        with:
+          api-token: ${{ secrets.SIGNPATH_API_TOKEN }}
+          organization-id: ${{ secrets.SIGNPATH_ORGANIZATION_ID || vars.SIGNPATH_ORGANIZATION_ID }}
+          project-slug: ${{ vars.SIGNPATH_PROJECT_SLUG }}
+          signing-policy-slug: ${{ vars.SIGNPATH_SIGNING_POLICY_SLUG }}
+          artifact-configuration-slug: ${{ vars.SIGNPATH_INSTALLER_ARTIFACT_CONFIG_SLUG }}
+          github-artifact-id: ${{ steps.upload_installers.outputs.artifact-id }}
+          wait-for-completion: true
+          output-artifact-directory: sign-installers-signed
+      - name: Apply signed Windows installers
+        if: steps.signpath_cfg.outputs.enabled == 'true'
+        shell: pwsh
+        env:
+          VERSION: ${{ needs.meta.outputs.version }}
+        run: |
+          $signed = Get-ChildItem sign-installers-signed -Recurse -File
+          foreach ($name in @("Ziplyn-$env:VERSION-x64-setup.exe", "Ziplyn-$env:VERSION-x64.msi")) {
+            $match = $signed | Where-Object { $_.Name -eq $name } | Select-Object -First 1
+            if (-not $match) { throw "Signed artifact missing $name" }
+            Copy-Item -LiteralPath $match.FullName -Destination "dist\$name" -Force
+          }
+      - name: Verify MSI and compute Windows SHA-256 checksums
+        shell: pwsh
+        env:
+          VERSION: ${{ needs.meta.outputs.version }}
+        run: |
+          ./scripts/check-msi.ps1 -Path "dist\Ziplyn-$env:VERSION-x64.msi" -Version $env:VERSION
+          ./scripts/test-msi.ps1 -Path "dist\Ziplyn-$env:VERSION-x64.msi"
           $sums = Get-ChildItem dist -File | Where-Object { $_.Name -ne 'SHA256SUMS-windows.txt' } | ForEach-Object {
             $h = (Get-FileHash $_.FullName -Algorithm SHA256).Hash.ToLower()
             "$h  $($_.Name)"
@@ -211,6 +349,7 @@ jobs:
             sha256sum --check --strict "SHA256SUMS-$platform.txt"
           done
           for file in \
+            "Ziplyn-$VERSION-x64.msix" \
             "Ziplyn-$VERSION-x64.msi" \
             "Ziplyn-$VERSION-x64-setup.exe" \
             "Ziplyn-$VERSION-windows-x64-portable.zip" \
