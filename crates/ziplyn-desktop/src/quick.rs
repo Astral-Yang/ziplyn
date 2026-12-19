@@ -3,13 +3,15 @@ use crate::{
     desktop::window_options,
     format::{fmt_bytes, short_path},
     i18n::Lang,
+    platform::reveal_in_file_manager,
     preferences::Preferences,
     task::{
         send_and_wake, ActiveTask, TaskError, TaskEvent, TaskKind, TaskRunner, PROGRESS_INTERVAL,
     },
 };
-use cpui::{App, AppControl, Ui, Window};
+use cpui::{App, AppControl, FileDialog, FileDialogOutcome, Ui, Window};
 use std::{
+    ffi::OsString,
     io,
     path::{Path, PathBuf},
     sync::atomic::{AtomicBool, Ordering},
@@ -17,13 +19,62 @@ use std::{
 };
 use ziplark_core::{self as core, CreateOptions, Error, ExtractOptions, Format, Progress};
 
-pub fn run(compress: bool, paths: Vec<PathBuf>) -> Result<(), cpui::Error> {
+const FILE_DLG_EXTRACT_TO: &str = "ziplyn-quick-extract-to";
+
+/// Mode of a standalone shell-triggered job window.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Mode {
+    CompressZip,
+    ExtractHere,
+    ExtractTo { dest: Option<PathBuf> },
+}
+
+impl Mode {
+    fn is_compress(&self) -> bool {
+        matches!(self, Mode::CompressZip)
+    }
+
+    fn waiting_for_dest(&self) -> bool {
+        matches!(self, Mode::ExtractTo { dest: None })
+    }
+}
+
+/// Parse `extract-to [--dest <DIR>] <archive...>` arguments.
+pub fn parse_extract_to_args(
+    args: impl IntoIterator<Item = OsString>,
+) -> (Option<PathBuf>, Vec<PathBuf>) {
+    let mut dest = None;
+    let mut paths = Vec::new();
+    let mut iter = args.into_iter();
+    while let Some(arg) = iter.next() {
+        if let Some(s) = arg.to_str() {
+            if s == "--dest" {
+                if let Some(d) = iter.next() {
+                    dest = Some(PathBuf::from(d));
+                }
+                continue;
+            }
+            if let Some(rest) = s.strip_prefix("--dest=") {
+                if !rest.is_empty() {
+                    dest = Some(PathBuf::from(rest));
+                }
+                continue;
+            }
+        }
+        paths.push(PathBuf::from(arg));
+    }
+    (dest, paths)
+}
+
+pub fn run(mode: Mode, paths: Vec<PathBuf>) -> Result<(), cpui::Error> {
     let Preferences(lang, appearance) = Preferences::load();
-    let title = match (compress, lang) {
-        (true, Lang::En) => "Compress to ZIP",
-        (false, Lang::En) => "Extract here",
-        (true, Lang::ZhCn) => "压缩为 ZIP",
-        (false, Lang::ZhCn) => "解压到此处",
+    let title = match (&mode, lang) {
+        (Mode::CompressZip, Lang::En) => "Compress to ZIP",
+        (Mode::ExtractHere, Lang::En) => "Extract here",
+        (Mode::ExtractTo { .. }, Lang::En) => "Extract to…",
+        (Mode::CompressZip, Lang::ZhCn) => "压缩为 ZIP",
+        (Mode::ExtractHere, Lang::ZhCn) => "解压到此处",
+        (Mode::ExtractTo { .. }, Lang::ZhCn) => "解压到…",
     };
     let opts = window_options(format!("{title} — Ziplyn"))
         .min_size(420, 240)
@@ -34,7 +85,7 @@ pub fn run(compress: bool, paths: Vec<PathBuf>) -> Result<(), cpui::Error> {
         Quick {
             title,
             lang,
-            compress,
+            mode,
             paths,
             index: 0,
             runner: TaskRunner::new(),
@@ -42,6 +93,8 @@ pub fn run(compress: bool, paths: Vec<PathBuf>) -> Result<(), cpui::Error> {
             finished: None,
             output: None,
             failures: Vec::new(),
+            dialog_shown: false,
+            dialog_cancelled: false,
         },
     )
 }
@@ -70,25 +123,33 @@ fn publish(_: &Path, _: &Path) -> io::Result<()> {
 
 fn execute(
     paths: &[PathBuf],
-    compress: bool,
+    mode: &Mode,
     cancel: &AtomicBool,
     progress: core::ProgressFn<'_>,
 ) -> core::Result<PathBuf> {
     let first = paths
         .first()
         .ok_or_else(|| Error::other("No input selected"))?;
-    let parent = first
+    let source_parent = first
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or(Path::new("."));
+    let target_root: &Path = match mode {
+        Mode::ExtractTo { dest: Some(dest) } => {
+            std::fs::create_dir_all(dest)?;
+            dest.as_path()
+        }
+        Mode::ExtractTo { dest: None } => return Err(Error::Cancelled),
+        Mode::CompressZip | Mode::ExtractHere => source_parent,
+    };
     let name = first
         .file_name()
         .and_then(|s| s.to_str())
         .ok_or_else(|| Error::other("Invalid input name"))?;
     let stage = tempfile::Builder::new()
         .prefix(".ziplyn-")
-        .tempdir_in(parent)?;
-    let (source, base, suffix) = if compress {
+        .tempdir_in(target_root)?;
+    let (source, base, suffix) = if mode.is_compress() {
         let file = stage.path().join("output.zip");
         core::create(
             &file,
@@ -108,7 +169,7 @@ fn execute(
         let mut entries = std::fs::read_dir(&out)?;
         let single = entries.next().transpose()?;
         if let Some(entry) = single.filter(|_| entries.next().is_none()) {
-            let target = parent.join(entry.file_name());
+            let target = target_root.join(entry.file_name());
             if !cancel.load(Ordering::Relaxed) {
                 match publish(&entry.path(), &target) {
                     Ok(()) => return Ok(target),
@@ -137,7 +198,7 @@ fn execute(
         } else {
             format!(" ({i})")
         };
-        let target = parent.join(format!("{base}{number}{suffix}"));
+        let target = target_root.join(format!("{base}{number}{suffix}"));
         match publish(&source, &target) {
             Ok(()) => return Ok(target),
             Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
@@ -150,7 +211,7 @@ fn execute(
 struct Quick {
     title: &'static str,
     lang: Lang,
-    compress: bool,
+    mode: Mode,
     paths: Vec<PathBuf>,
     index: usize,
     runner: TaskRunner,
@@ -158,26 +219,42 @@ struct Quick {
     finished: Option<String>,
     output: Option<PathBuf>,
     failures: Vec<String>,
+    dialog_shown: bool,
+    dialog_cancelled: bool,
 }
+
 impl Quick {
+    fn open_dest_dialog(&self, ui: &mut Ui<'_>) {
+        let mut dialog = FileDialog::open_folder().title(self.lang.s("fdlg_extract_to"));
+        if let Some(parent) = self
+            .paths
+            .first()
+            .and_then(|p| p.parent())
+            .filter(|p| p.is_dir())
+        {
+            dialog = dialog.directory(parent.to_path_buf());
+        }
+        ui.show_file_dialog(FILE_DLG_EXTRACT_TO, dialog);
+    }
+
     fn start(&mut self) {
-        let kind = if self.compress {
-            TaskKind::Create
-        } else {
-            TaskKind::ExtractHere
+        let kind = match self.mode {
+            Mode::CompressZip => TaskKind::Create,
+            Mode::ExtractHere => TaskKind::ExtractHere,
+            Mode::ExtractTo { .. } => TaskKind::Extract,
         };
         let (task, cancel, tx, waker) = self.runner.alloc_task(kind, self.title);
         let id = task.id;
         self.active = Some(task);
-        let compress = self.compress;
-        let paths = if compress {
+        let mode = self.mode.clone();
+        let paths = if mode.is_compress() {
             self.paths.clone()
         } else {
             self.paths.get(self.index).cloned().into_iter().collect()
         };
         std::thread::spawn(move || {
             let mut last = None::<Instant>;
-            let result = execute(&paths, compress, &cancel, &mut |progress| {
+            let result = execute(&paths, &mode, &cancel, &mut |progress| {
                 if cancel.load(Ordering::Relaxed) {
                     return false;
                 }
@@ -200,6 +277,7 @@ impl Quick {
         });
     }
 }
+
 impl App for Quick {
     fn update(&mut self, app: &mut AppControl<'_>) {
         if app.windows().is_empty() {
@@ -218,7 +296,7 @@ impl App for Quick {
                 }
                 TaskEvent::QuickDone { output } => {
                     self.output = Some(output);
-                    if self.compress || self.index + 1 >= self.paths.len() {
+                    if self.mode.is_compress() || self.index + 1 >= self.paths.len() {
                         self.finished = Some(
                             if zh {
                                 "已完成 · 100%"
@@ -251,7 +329,7 @@ impl App for Quick {
                         .unwrap_or_default();
                     self.failures
                         .push(format!("{} · {}", name.to_string_lossy(), error.message()));
-                    if self.compress
+                    if self.mode.is_compress()
                         || self.index + 1 >= self.paths.len()
                         || self.active.as_ref().is_some_and(|t| t.cancelling)
                     {
@@ -272,27 +350,89 @@ impl App for Quick {
             }
             self.active = None;
         }
-        if self.active.is_none() && self.finished.is_none() {
+        if self.active.is_none()
+            && self.finished.is_none()
+            && !self.dialog_cancelled
+            && !self.mode.waiting_for_dest()
+        {
             self.start();
         }
     }
+
     fn close_requested(&mut self, _: Window) -> bool {
         if let Some(t) = &mut self.active {
             t.request_cancel();
             return false;
         }
-        self.finished.is_some()
+        true
     }
+
     fn ui(&mut self, ui: &mut Ui<'_>) {
+        let zh = self.lang == Lang::ZhCn;
         ui.set_locale(match self.lang {
             Lang::En => cpui::Locale::en(),
             Lang::ZhCn => cpui::Locale::zh_cn(),
         });
+
+        if let Some(outcome) = ui.file_dialog_outcome(FILE_DLG_EXTRACT_TO) {
+            match outcome {
+                FileDialogOutcome::Chosen(chosen) => {
+                    if let Some(dir) = chosen.first().cloned() {
+                        self.mode = Mode::ExtractTo { dest: Some(dir) };
+                        self.start();
+                    } else {
+                        self.dialog_cancelled = true;
+                        self.finished = Some(if zh { "已取消" } else { "Cancelled" }.into());
+                        ui.close_window();
+                        return;
+                    }
+                }
+                FileDialogOutcome::Cancelled => {
+                    self.dialog_cancelled = true;
+                    self.finished = Some(if zh { "已取消" } else { "Cancelled" }.into());
+                    ui.close_window();
+                    return;
+                }
+                FileDialogOutcome::Unavailable => {
+                    self.failures.push(
+                        if zh {
+                            "系统目录选择对话框不可用"
+                        } else {
+                            "System folder picker unavailable"
+                        }
+                        .to_string(),
+                    );
+                    self.finished = Some(if zh { "失败" } else { "Failed" }.into());
+                }
+                _ => {}
+            }
+        }
+
+        if self.mode.waiting_for_dest() && self.finished.is_none() && !self.dialog_cancelled {
+            if self.paths.is_empty() {
+                self.failures.push(
+                    if zh {
+                        "未选择压缩包"
+                    } else {
+                        "No archive selected"
+                    }
+                    .to_string(),
+                );
+                self.finished = Some(if zh { "失败" } else { "Failed" }.into());
+            } else if !self.dialog_shown {
+                self.dialog_shown = true;
+                self.open_dest_dialog(ui);
+            }
+        }
+
+        let mut want_pick_folder = false;
+        let mut reveal_path: Option<PathBuf> = None;
+
         ui.column().fill().p(22).gap(12).children(|ui| {
             ui.row().w_fill().items_center().children(|ui| {
                 ui.text(self.title).font_medium();
                 ui.spacer();
-                if !self.compress && self.paths.len() > 1 {
+                if !self.mode.is_compress() && self.paths.len() > 1 {
                     ui.badge(format!("{} / {}", self.index + 1, self.paths.len()));
                 }
             });
@@ -302,7 +442,33 @@ impl App for Quick {
                 .and_then(|p| p.file_name())
                 .unwrap_or_default()
                 .to_string_lossy();
-            if let Some(t) = &mut self.active {
+            if self.mode.waiting_for_dest() && self.finished.is_none() {
+                ui.text(short_path(&name, 48)).muted().text_sm();
+                ui.text(if zh {
+                    "请选择解压目标文件夹…"
+                } else {
+                    "Choose a destination folder…"
+                })
+                .text_sm();
+                ui.spacer();
+                ui.row().gap(8).children(|ui| {
+                    if ui
+                        .button(if zh {
+                            "选择文件夹…"
+                        } else {
+                            "Choose folder…"
+                        })
+                        .primary()
+                        .clicked()
+                    {
+                        want_pick_folder = true;
+                    }
+                    if ui.button(self.lang.s("btn_cancel")).outline().clicked() {
+                        self.dialog_cancelled = true;
+                        ui.close_window();
+                    }
+                });
+            } else if let Some(t) = &mut self.active {
                 let progress = t.progress.as_ref();
                 ui.text(short_path(progress.map_or(&name, |p| &p.current_path), 48))
                     .muted()
@@ -334,11 +500,25 @@ impl App for Quick {
                         .muted();
                 }
                 ui.spacer();
-                if ui.button(self.lang.s("btn_close")).primary().clicked() {
-                    ui.close_window();
-                }
+                ui.row().gap(8).children(|ui| {
+                    if let Some(path) = &self.output {
+                        if ui.button(self.lang.s("btn_reveal")).outline().clicked() {
+                            reveal_path = Some(path.clone());
+                        }
+                    }
+                    if ui.button(self.lang.s("btn_close")).primary().clicked() {
+                        ui.close_window();
+                    }
+                });
             }
         });
+
+        if want_pick_folder {
+            self.open_dest_dialog(ui);
+        }
+        if let Some(path) = reveal_path {
+            let _ = reveal_in_file_manager(&path);
+        }
     }
 }
 
@@ -352,6 +532,7 @@ pub(crate) fn fraction(p: &Progress) -> Option<f64> {
     };
     (done <= total).then_some(done as f64 / total as f64)
 }
+
 fn metrics(progress: Option<&Progress>, seconds: f64) -> String {
     let Some(p) = progress else {
         return "…".into();
@@ -387,6 +568,7 @@ fn metrics(progress: Option<&Progress>, seconds: f64) -> String {
 mod tests {
     use super::*;
     use std::fs;
+
     #[test]
     fn unicode_conflicts_and_chunk_cancellation() {
         let dir = tempfile::tempdir().unwrap();
@@ -397,30 +579,89 @@ mod tests {
         let previous = dir.path().join("测试 & file.zip");
         fs::write(&previous, b"keep").unwrap();
         let mut seen = false;
-        let result = execute(inputs, true, &cancel, &mut |p| {
+        let result = execute(inputs, &Mode::CompressZip, &cancel, &mut |p| {
             seen = p.bytes_done > 0 && p.bytes_done < p.bytes_total;
             false
         });
         assert!(matches!(result, Err(Error::Cancelled)) && seen);
         assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 2);
-        let zip = execute(inputs, true, &cancel, &mut |_| true).unwrap();
+        let zip = execute(inputs, &Mode::CompressZip, &cancel, &mut |_| true).unwrap();
         assert_ne!(zip, previous);
         assert_eq!(fs::read(previous).unwrap(), b"keep");
         let files = std::slice::from_ref(&zip);
-        assert!(execute(files, false, &cancel, &mut |_| false).is_err());
+        assert!(execute(files, &Mode::ExtractHere, &cancel, &mut |_| false).is_err());
         assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 3);
-        let out = execute(files, false, &cancel, &mut |_| true).unwrap();
+        let out = execute(files, &Mode::ExtractHere, &cancel, &mut |_| true).unwrap();
         assert_eq!(
             fs::read(out.join("测试 & file")).unwrap(),
             fs::read(input).unwrap()
         );
     }
+
+    #[test]
+    fn extract_to_chosen_directory_and_arg_parsing() {
+        let (dest, paths) = parse_extract_to_args([
+            OsString::from("--dest"),
+            OsString::from("/tmp/out"),
+            OsString::from("a.zip"),
+            OsString::from("b.7z"),
+        ]);
+        assert_eq!(dest, Some(PathBuf::from("/tmp/out")));
+        assert_eq!(paths, vec![PathBuf::from("a.zip"), PathBuf::from("b.7z")]);
+
+        let (dest2, paths2) =
+            parse_extract_to_args([OsString::from("--dest=/tmp/out2"), OsString::from("c.zip")]);
+        assert_eq!(dest2, Some(PathBuf::from("/tmp/out2")));
+        assert_eq!(paths2, vec![PathBuf::from("c.zip")]);
+
+        let src_dir = tempfile::tempdir().unwrap();
+        let dest_dir = tempfile::tempdir().unwrap();
+        let input = src_dir.path().join("测试文档.txt");
+        fs::write(&input, b"hello extract-to").unwrap();
+        let cancel = AtomicBool::new(false);
+
+        let zip = execute(
+            std::slice::from_ref(&input),
+            &Mode::CompressZip,
+            &cancel,
+            &mut |_| true,
+        )
+        .unwrap();
+
+        let mode = Mode::ExtractTo {
+            dest: Some(dest_dir.path().to_path_buf()),
+        };
+
+        // Cancelled extraction leaves destination directory completely clean.
+        assert!(execute(std::slice::from_ref(&zip), &mode, &cancel, &mut |_| false).is_err());
+        assert_eq!(fs::read_dir(dest_dir.path()).unwrap().count(), 0);
+
+        // First extraction publishes directly into chosen destination.
+        let out1 = execute(std::slice::from_ref(&zip), &mode, &cancel, &mut |_| true).unwrap();
+        assert_eq!(out1, dest_dir.path().join("测试文档.txt"));
+        assert_eq!(fs::read(&out1).unwrap(), b"hello extract-to");
+
+        // Second extraction into the same destination avoids overwriting existing file.
+        let out2 = execute(std::slice::from_ref(&zip), &mode, &cancel, &mut |_| true).unwrap();
+        assert_ne!(out2, out1);
+        assert_eq!(
+            fs::read(out2.join("测试文档.txt")).unwrap(),
+            b"hello extract-to"
+        );
+    }
+
     #[test]
     fn corrupt_archive_and_unknown_totals() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("broken.zip");
         fs::write(&path, b"bad data").unwrap();
-        assert!(execute(&[path], false, &AtomicBool::new(false), &mut |_| true).is_err());
+        assert!(execute(
+            &[path],
+            &Mode::ExtractHere,
+            &AtomicBool::new(false),
+            &mut |_| true
+        )
+        .is_err());
         assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
         let p = Progress {
             bytes_done: 1,

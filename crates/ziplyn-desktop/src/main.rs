@@ -4,21 +4,30 @@
 
 use cpui_desktop::{Acquired, SingleInstance};
 use std::path::PathBuf;
-use ziplyn_desktop::desktop::{main_window_options, resolve_launch_paths, ZiplynDesktop, APP_ID};
+use ziplyn_desktop::desktop::{
+    main_window_options, parse_launch_command, LaunchCommand, ZiplynDesktop, APP_ID,
+};
 use ziplyn_desktop::quick;
 
-fn initial_archives_from_args() -> Vec<PathBuf> {
+fn initial_command_from_args() -> LaunchCommand {
     let cwd = std::env::current_dir().unwrap_or_default();
     let args: Vec<_> = std::env::args_os().skip(1).collect();
-    resolve_launch_paths(&cwd, &args)
+    parse_launch_command(&cwd, &args)
 }
 
 fn main() -> Result<(), cpui::Error> {
     let mut args = std::env::args_os().skip(1);
     if let Some(arg) = args.next() {
         match arg.to_str() {
-            Some("compress-zip" | "extract-here") => {
-                return quick::run(arg == "compress-zip", args.map(PathBuf::from).collect())
+            Some("compress-zip") => {
+                return quick::run(quick::Mode::CompressZip, args.map(PathBuf::from).collect());
+            }
+            Some("extract-here") => {
+                return quick::run(quick::Mode::ExtractHere, args.map(PathBuf::from).collect());
+            }
+            Some("extract-to") => {
+                let (dest, paths) = quick::parse_extract_to_args(args);
+                return quick::run(quick::Mode::ExtractTo { dest }, paths);
             }
             #[cfg(windows)]
             Some("--register" | "--unregister" | "--unregister-interactive")
@@ -53,14 +62,17 @@ fn main() -> Result<(), cpui::Error> {
         }
     };
 
-    let initial = initial_archives_from_args();
-    let initial_title = initial
-        .first()
-        .and_then(|p| p.file_name())
-        .and_then(|n| n.to_str())
-        .map_or_else(|| "Ziplyn".to_string(), |n| format!("{n} — Ziplyn"));
+    let command = initial_command_from_args();
+    let initial_title = match &command {
+        LaunchCommand::OpenArchives(initial) => initial
+            .first()
+            .and_then(|p| p.file_name())
+            .and_then(|n| n.to_str())
+            .map_or_else(|| "Ziplyn".to_string(), |n| format!("{n} — Ziplyn")),
+        LaunchCommand::CreateFrom(_) => "Ziplyn".to_string(),
+    };
 
-    let desktop = ZiplynDesktop::new(initial, single_instance);
+    let desktop = ZiplynDesktop::from_launch(command, single_instance);
     let appearance = desktop.window_app(cpui::Window::MAIN).unwrap().appearance();
     cpui::run(
         main_window_options(initial_title).appearance(appearance),

@@ -7,7 +7,7 @@
 //!   extract/create/convert operations finish, focusing & revealing output on click.
 //! - Keeps appearance, language, and in-memory session passwords synchronized across windows.
 
-use crate::app::{DesktopNotice, ToastKind, ZiplynApp};
+use crate::app::{DesktopNotice, ToastKind, WorkspaceMode, ZiplynApp};
 use crate::i18n::Lang;
 use crate::platform::reveal_in_file_manager;
 use crate::preferences::{Preferences, Writer};
@@ -60,6 +60,43 @@ pub fn main_window_options(title: impl Into<String>) -> Options {
     opts
 }
 
+/// Parsed launch intent from CLI arguments or single-instance forwarding.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LaunchCommand {
+    OpenArchives(Vec<PathBuf>),
+    CreateFrom(Vec<PathBuf>),
+}
+
+/// Parse CLI / single-instance arguments into a high-level launch command.
+pub fn parse_launch_command(cwd: &Path, args: &[OsString]) -> LaunchCommand {
+    if args.first().and_then(|a| a.to_str()) == Some("compress-to") {
+        LaunchCommand::CreateFrom(resolve_existing_paths(cwd, &args[1..]))
+    } else {
+        LaunchCommand::OpenArchives(resolve_launch_paths(cwd, args))
+    }
+}
+
+/// Resolve existing files and folders (used by `compress-to` context menu action).
+pub fn resolve_existing_paths(cwd: &Path, args: &[OsString]) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    for raw in args {
+        let s = raw.to_string_lossy();
+        if s.is_empty() || s.starts_with('-') {
+            continue;
+        }
+        let candidate = PathBuf::from(raw);
+        let resolved = if candidate.is_absolute() {
+            candidate
+        } else {
+            cwd.join(candidate)
+        };
+        if resolved.exists() && !out.contains(&resolved) {
+            out.push(resolved);
+        }
+    }
+    out
+}
+
 /// Resolve positional file arguments from a secondary launch against its working directory.
 pub fn resolve_launch_paths(cwd: &Path, args: &[OsString]) -> Vec<PathBuf> {
     let mut out = Vec::new();
@@ -109,11 +146,25 @@ pub struct ZiplynDesktop {
 
 impl ZiplynDesktop {
     pub fn new(initial_archives: Vec<PathBuf>, single_instance: Option<SingleInstance>) -> Self {
-        let mut iter = initial_archives.into_iter();
-        let first = iter.next();
-        let extra: Vec<PathBuf> = iter.collect();
+        Self::from_launch(
+            LaunchCommand::OpenArchives(initial_archives),
+            single_instance,
+        )
+    }
 
-        let mut main_app = ZiplynApp::new(first);
+    pub fn from_launch(command: LaunchCommand, single_instance: Option<SingleInstance>) -> Self {
+        let (mut main_app, extra) = match command {
+            LaunchCommand::OpenArchives(initial_archives) => {
+                let mut iter = initial_archives.into_iter();
+                let first = iter.next();
+                (ZiplynApp::new(first), iter.collect())
+            }
+            LaunchCommand::CreateFrom(paths) => {
+                let mut app = ZiplynApp::new(None);
+                app.open_create_with_paths(paths);
+                (app, Vec::new())
+            }
+        };
         let Preferences(lang, appearance) = Preferences::load();
         main_app.set_lang(lang);
         main_app.set_appearance(appearance);
@@ -166,6 +217,60 @@ impl ZiplynDesktop {
             win,
             main_window_options(title).appearance(self.shared_appearance),
         )
+    }
+
+    fn open_or_focus_create(
+        &mut self,
+        paths: Vec<PathBuf>,
+        token: Option<&str>,
+        app: &mut AppControl<'_>,
+    ) {
+        // 1. Prefer an existing idle Create window (including one just opened in this burst,
+        //    so multi-select right-click in Windows Explorer merges all selected items into one view).
+        let existing_create = self
+            .windows
+            .iter()
+            .find(|(_, w)| w.mode() == WorkspaceMode::Create && !w.is_busy())
+            .map(|(&win, _)| win);
+
+        if let Some(win) = existing_create {
+            if let Some(state) = self.windows.get_mut(&win) {
+                state.set_waker(app.waker());
+                state.open_create_with_paths(paths);
+            }
+            if app.windows().contains(&win) {
+                app.focus_window_with_token(win, token);
+            }
+            return;
+        }
+
+        // 2. Otherwise reuse an empty, idle main window if one is open.
+        let reuse_main = app.windows().contains(&Window::MAIN)
+            && self
+                .windows
+                .get(&Window::MAIN)
+                .is_some_and(|w| !w.has_archive() && !w.is_busy());
+
+        if reuse_main {
+            if let Some(main_app) = self.windows.get_mut(&Window::MAIN) {
+                main_app.set_waker(app.waker());
+                main_app.open_create_with_paths(paths);
+            }
+            app.focus_window_with_token(Window::MAIN, token);
+            return;
+        }
+
+        // 3. Otherwise open a dedicated Create window without disturbing open archive windows.
+        let (win, opts) = self.alloc_window(None);
+        if let Some(state) = self.windows.get_mut(&win) {
+            state.set_waker(app.waker());
+            state.open_create_with_paths(paths);
+        }
+        self.pending_open_windows.insert(win);
+        app.open_window(win, opts);
+        if let Some(tok) = token {
+            app.focus_window_with_token(win, Some(tok));
+        }
     }
 
     fn open_or_focus_paths(
@@ -318,8 +423,14 @@ impl App for ZiplynDesktop {
             activations.extend(instance.activations());
         }
         for act in activations {
-            let paths = resolve_launch_paths(act.cwd(), act.args());
-            self.open_or_focus_paths(paths, act.activation_token(), app);
+            match parse_launch_command(act.cwd(), act.args()) {
+                LaunchCommand::OpenArchives(paths) => {
+                    self.open_or_focus_paths(paths, act.activation_token(), app);
+                }
+                LaunchCommand::CreateFrom(paths) => {
+                    self.open_or_focus_create(paths, act.activation_token(), app);
+                }
+            }
         }
 
         // 3. Handle macOS Dock icon clicks when all windows were closed.
@@ -458,6 +569,38 @@ mod tests {
         ];
         let resolved = resolve_launch_paths(&dir, &args);
         assert_eq!(resolved, vec![f1, f2]);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn parses_compress_to_command_preserving_files_and_folders() {
+        let dir = std::env::temp_dir().join(format!("ziplyn-create-cmd-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let sub = dir.join("docs");
+        fs::create_dir_all(&sub).unwrap();
+        let file = dir.join("note.txt");
+        fs::write(&file, b"hello").unwrap();
+
+        let args = vec![
+            OsString::from("compress-to"),
+            OsString::from("note.txt"),
+            sub.as_os_str().to_os_string(),
+            OsString::from("missing.bin"),
+            OsString::from("note.txt"),
+        ];
+        assert_eq!(
+            parse_launch_command(&dir, &args),
+            LaunchCommand::CreateFrom(vec![file.clone(), sub.clone()])
+        );
+
+        let desktop = ZiplynDesktop::from_launch(
+            LaunchCommand::CreateFrom(vec![file.clone(), sub.clone()]),
+            None,
+        );
+        let main = desktop.window_app(Window::MAIN).unwrap();
+        assert_eq!(main.mode(), WorkspaceMode::Create);
+        assert_eq!(main.create_inputs(), &[file, sub]);
 
         let _ = fs::remove_dir_all(&dir);
     }

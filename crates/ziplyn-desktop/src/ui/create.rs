@@ -212,12 +212,33 @@ pub fn render_create_workspace(app: &mut ZiplynApp, ui: &mut Ui<'_>) {
             FileDialog::open_folder().title(app.t("fdlg_add_folder")),
         );
     } else if want_save {
-        let default_name = format!("archive.{}", app.create.format.default_extension());
-        ui.show_file_dialog(
-            FILE_DLG_CREATE_SAVE,
-            FileDialog::save_file()
-                .title(app.t("fdlg_save_archive"))
-                .file_name(default_name),
-        );
+        let ext = app.create.format.default_extension();
+        let default_name = match app.create.inputs.as_slice() {
+            [only] => {
+                let base = if only.is_dir() {
+                    only.file_name()
+                } else {
+                    only.file_stem().or_else(|| only.file_name())
+                }
+                .and_then(|s| s.to_str())
+                .filter(|s| !s.is_empty())
+                .unwrap_or("archive");
+                format!("{base}.{ext}")
+            }
+            _ => format!("archive.{ext}"),
+        };
+        let mut dialog = FileDialog::save_file()
+            .title(app.t("fdlg_save_archive"))
+            .file_name(default_name);
+        if let Some(parent) = app
+            .create
+            .inputs
+            .first()
+            .and_then(|p| p.parent())
+            .filter(|p| p.is_dir())
+        {
+            dialog = dialog.directory(parent.to_path_buf());
+        }
+        ui.show_file_dialog(FILE_DLG_CREATE_SAVE, dialog);
     }
 }

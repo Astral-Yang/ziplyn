@@ -546,6 +546,15 @@ impl ZiplynApp {
         self.mode
     }
 
+    pub fn open_create_with_paths(&mut self, paths: impl IntoIterator<Item = PathBuf>) {
+        self.mode = WorkspaceMode::Create;
+        self.create.add_paths(paths);
+    }
+
+    pub fn create_inputs(&self) -> &[PathBuf] {
+        &self.create.inputs
+    }
+
     pub fn set_lang(&mut self, lang: Lang) {
         self.lang = lang;
     }

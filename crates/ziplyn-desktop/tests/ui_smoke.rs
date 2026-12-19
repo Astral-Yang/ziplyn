@@ -578,6 +578,48 @@ fn sidebar_tree_and_settings_layout() {
     let _ = fs::remove_dir_all(&dir);
 }
 
+#[test]
+fn compress_to_opens_create_mode_with_selected_paths() {
+    let dir = make_temp_dir("compress_to");
+    let file_a = dir.join("alpha.txt");
+    let sub_dir = dir.join("folder");
+    fs::create_dir_all(&sub_dir).unwrap();
+    fs::write(&file_a, b"alpha").unwrap();
+
+    let mut harness = new_english_harness();
+    harness
+        .app
+        .open_create_with_paths([file_a.clone(), sub_dir.clone()]);
+    harness.frame();
+
+    assert_eq!(
+        harness.app.mode(),
+        ziplyn_desktop::app::WorkspaceMode::Create
+    );
+    assert_eq!(
+        harness.app.create_inputs(),
+        &[file_a.clone(), sub_dir.clone()]
+    );
+    assert!(
+        harness.find(Role::Button, "Create Archive…").is_some(),
+        "Create workspace action button should be visible"
+    );
+    assert!(
+        harness
+            .find(Role::Label, &file_a.to_string_lossy())
+            .is_some(),
+        "Pre-populated file should be listed in Create workspace"
+    );
+    assert!(
+        harness
+            .find(Role::Label, &sub_dir.to_string_lossy())
+            .is_some(),
+        "Pre-populated folder should be listed in Create workspace"
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
 fn dump_snapshot_bmp(snap: &cpui::Snapshot, path: &std::path::Path) {
     let w = snap.width;
     let h = snap.height;

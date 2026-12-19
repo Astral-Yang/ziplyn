@@ -335,9 +335,13 @@ fn render_settings_sheet(app: &mut ZiplynApp, ui: &mut Ui<'_>) {
                                 ui.row().w_fill().py(2).items_center().children(|ui| {
                                     let label = match (item.as_str(), zh) {
                                         ("compress-zip", true) => "压缩为 ZIP",
+                                        ("compress-to", true) => "压缩为…",
                                         ("extract-here", true) => "解压到此处",
+                                        ("extract-to", true) => "解压到…",
                                         ("compress-zip", false) => "Compress to ZIP",
+                                        ("compress-to", false) => "Compress to…",
                                         ("extract-here", false) => "Extract here",
+                                        ("extract-to", false) => "Extract to…",
                                         _ => item.as_str(),
                                     };
                                     ui.text(label).text_sm();
