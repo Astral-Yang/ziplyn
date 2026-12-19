@@ -261,8 +261,8 @@ fn render_updates(app: &mut ZiplynApp, ui: &mut Ui<'_>) {
 
 fn render_settings_sheet(app: &mut ZiplynApp, ui: &mut Ui<'_>) {
     use crate::integration::Action;
-    let focused = ui.window_focused();
-    if ui.is_dialog_open(SHEET_SETTINGS) && focused && !app.integration.focused {
+    let focused = ui.is_dialog_open(SHEET_SETTINGS) && ui.window_focused();
+    if focused && !app.integration.focused {
         app.integration_action(Action::Query);
     }
     app.integration.focused = focused;
@@ -323,7 +323,25 @@ fn render_settings_sheet(app: &mut ZiplynApp, ui: &mut Ui<'_>) {
                                 .muted()
                                 .text_sm();
                         }
-                        if let Some(st) = &app.integration.status {
+                        #[cfg(windows)]
+                        let managed = app.integration.packaged;
+                        #[cfg(not(windows))]
+                        let managed = false;
+                        if managed {
+                            if let Some(status) = &app.integration.status {
+                                let mut visible = status.installed;
+                                let label = if zh { "显示 Ziplyn 右键菜单" } else { "Show Ziplyn in the context menu" };
+                                if ui.switch(&mut visible, label).disabled(busy).changed() {
+                                    want_install_shell = visible;
+                                    want_uninstall_shell = !visible;
+                                }
+                                ui.text(if zh {
+                                    "控制资源管理器中的压缩和解压菜单，不影响文件关联。"
+                                } else {
+                                    "Show or hide archive commands in Explorer without changing file associations."
+                                }).muted().text_sm();
+                            }
+                        } else if let Some(st) = &app.integration.status {
                             let plat = match (st.platform, zh) {
                                 ("Windows Explorer", true) => "Windows 资源管理器",
                                 ("macOS Finder Quick Actions", true) => "macOS 访达快速操作",
@@ -365,6 +383,7 @@ fn render_settings_sheet(app: &mut ZiplynApp, ui: &mut Ui<'_>) {
                     #[cfg(windows)]
                     {
                         use ziplark_core::shell::windows::{COMMON_EXTENSIONS, EXTENSIONS};
+                        let packaged = app.integration.packaged;
 
                         ui.separator();
                         ui.column().w_fill().gap(10).children(|ui| {
@@ -377,31 +396,24 @@ fn render_settings_sheet(app: &mut ZiplynApp, ui: &mut Ui<'_>) {
                                 .font_medium()
                                 .text_sm();
                                 ui.spacer();
-                                let sel_count = app.integration.selected_exts.len();
-                                ui.text(if zh {
-                                    format!("已选 {sel_count}/{}", EXTENSIONS.len())
-                                } else {
-                                    format!("{sel_count}/{} selected", EXTENSIONS.len())
-                                })
-                                .muted()
-                                .text_sm()
-                                .tabular_nums(true);
+                                let count = app.integration.defaults.iter().filter(|(_, value)| *value == Some(true)).count();
+                                ui.text(if zh { format!("默认打开 {count}/{}", EXTENSIONS.len()) }
+                                    else { format!("{count}/{} default", EXTENSIONS.len()) }).muted().text_sm();
                             });
 
-                            ui.text(if zh {
-                                "勾选需要关联的格式并点击应用。未占用格式立即生效；已被其他应用或系统锁定的格式受 Windows 默认应用保护，需在系统设置中确认。"
-                            } else {
-                                "Check formats to register and click Apply. Unclaimed formats take effect immediately; formats locked by Windows UserChoice require confirmation in Windows Settings."
-                            })
-                            .muted()
-                            .text_sm();
+                            ui.text(match (packaged, zh) {
+                                (true, true) => "MSIX 版由 Windows 管理文件关联。请在系统默认应用中选择格式。",
+                                (true, false) => "Windows manages MSIX file types. Choose defaults in Windows Settings.",
+                                (false, true) => "左侧勾选控制“打开方式”注册。要更改默认应用，请在 Windows 设置中选择。",
+                                (false, false) => "Checkboxes register Open with options. Change defaults in Windows Settings.",
+                            }).muted().text_sm();
 
                             ui.row().pt(2).w_fill().gap(8).items_center().children(|ui| {
-                                if ui
+                                if !packaged && ui
                                     .button(if zh {
-                                        "应用关联"
+                                        "应用注册"
                                     } else {
-                                        "Apply associations"
+                                        "Apply"
                                     })
                                     .primary()
                                     .small()
@@ -423,119 +435,68 @@ fn render_settings_sheet(app: &mut ZiplynApp, ui: &mut Ui<'_>) {
                                 {
                                     want_system_defaults = true;
                                 }
+                                if ui.button(if zh { "刷新" } else { "Refresh" }).small().ghost().disabled(busy).clicked() {
+                                    app.integration_action(Action::Query);
+                                }
                             });
 
-                            if let Some(rep) = &app.integration.assoc_report {
-                                let t = ui.theme();
-                                let msg = if rep.needs_system_confirm.is_empty() {
-                                    if rep.active.is_empty() {
-                                        if zh {
-                                            "已移除 Ziplyn 文件格式注册。".to_string()
-                                        } else {
-                                            "Cleared Ziplyn file format registrations.".to_string()
-                                        }
-                                    } else if zh {
-                                        format!(
-                                            "已直接生效（{} 项）：{}",
-                                            rep.active.len(),
-                                            rep.active.join(", ")
-                                        )
-                                    } else {
-                                        format!(
-                                            "Applied ({} active): {}",
-                                            rep.active.len(),
-                                            rep.active.join(", ")
-                                        )
+                            if !packaged {
+                                if app.integration.dirty {
+                                    ui.text(if zh { "勾选已更改，尚未应用" } else { "Registration changes pending" }).muted().text_sm();
+                                }
+                                ui.row().w_fill().gap(6).items_center().children(|ui| {
+                                    if ui
+                                        .button(if zh { "常用格式" } else { "Common" })
+                                        .outline()
+                                        .small()
+                                        .disabled(busy)
+                                        .clicked()
+                                    {
+                                        app.integration.dirty = true;
+                                        app.integration.selected_exts =
+                                            COMMON_EXTENSIONS.iter().copied().collect();
                                     }
-                                } else {
-                                    let locked_preview = if rep.needs_system_confirm.len() > 8 {
-                                        format!(
-                                            "{}…（共 {} 项）",
-                                            rep.needs_system_confirm[..8].join(", "),
-                                            rep.needs_system_confirm.len()
-                                        )
-                                    } else {
-                                        rep.needs_system_confirm.join(", ")
-                                    };
-                                    if zh {
-                                        format!(
-                                            "已更新注册（{} 项已生效）。受 Windows 默认应用保护，以下格式需点击「系统默认应用…」确认：{locked_preview}",
-                                            rep.active.len()
-                                        )
-                                    } else {
-                                        format!(
-                                            "Updated ({} active). Protected by Windows default-app lock — confirm in Windows Defaults: {}",
-                                            rep.active.len(),
-                                            rep.needs_system_confirm.join(", ")
-                                        )
+                                    if ui
+                                        .button(if zh { "全选" } else { "Select all" })
+                                        .outline()
+                                        .small()
+                                        .disabled(busy)
+                                        .clicked()
+                                    {
+                                        app.integration.dirty = true;
+                                        app.integration.selected_exts =
+                                            EXTENSIONS.iter().copied().collect();
                                     }
-                                };
-                                ui.row()
-                                    .w_fill()
-                                    .p(10)
-                                    .rounded(t.radius)
-                                    .bg(t.muted)
-                                    .children(|ui| {
-                                        ui.text(msg).text_sm();
-                                    });
+                                    if ui
+                                        .button(if zh { "清空" } else { "Clear" })
+                                        .ghost()
+                                        .small()
+                                        .disabled(busy)
+                                        .clicked()
+                                    {
+                                        app.integration.dirty = true;
+                                        app.integration.selected_exts.clear();
+                                    }
+                                });
                             }
-
-                            ui.row().w_fill().gap(6).items_center().children(|ui| {
-                                if ui
-                                    .button(if zh { "常用格式" } else { "Common" })
-                                    .outline()
-                                    .small()
-                                    .disabled(busy)
-                                    .clicked()
-                                {
-                                    app.integration.selected_exts =
-                                        COMMON_EXTENSIONS.iter().copied().collect();
-                                }
-                                if ui
-                                    .button(if zh { "全选" } else { "Select all" })
-                                    .outline()
-                                    .small()
-                                    .disabled(busy)
-                                    .clicked()
-                                {
-                                    app.integration.selected_exts =
-                                        EXTENSIONS.iter().copied().collect();
-                                }
-                                if ui
-                                    .button(if zh { "清空" } else { "Clear" })
-                                    .ghost()
-                                    .small()
-                                    .disabled(busy)
-                                    .clicked()
-                                {
-                                    app.integration.selected_exts.clear();
-                                }
-                            });
-
                             // 3-column aligned format checkbox grid
                             ui.column().w_fill().gap(6).pt(2).children(|ui| {
                                 for row in EXTENSIONS.chunks(3) {
                                     ui.row().w_fill().gap(8).items_center().children(|ui| {
                                         for &ext in row {
-                                            let is_default = app
-                                                .integration
-                                                .defaults
-                                                .iter()
-                                                .find(|&&(e, _)| e == ext)
-                                                .is_some_and(|&(_, st)| st == Some(true));
-                                            let mut checked =
-                                                app.integration.selected_exts.contains(ext);
-                                            let label = if is_default {
-                                                format!("{ext} ✓")
-                                            } else {
-                                                ext.to_string()
+                                            let state = app.integration.defaults.iter()
+                                                .find(|&&(e, _)| e == ext).and_then(|&(_, value)| value);
+                                            let label = match state {
+                                                Some(true) => format!("{ext} ✓"),
+                                                None if !busy => format!("{ext} ?"),
+                                                _ => ext.to_string(),
                                             };
+                                            let mut checked = app.integration.selected_exts.contains(ext);
                                             ui.row().w(116).items_center().children(|ui| {
-                                                if ui
-                                                    .checkbox(&mut checked, label)
-                                                    .disabled(busy)
-                                                    .changed()
-                                                {
+                                                if packaged {
+                                                    ui.text(label).text_sm();
+                                                } else if ui.checkbox(&mut checked, label).disabled(busy).changed() {
+                                                    app.integration.dirty = true;
                                                     if checked {
                                                         app.integration.selected_exts.insert(ext);
                                                     } else {
@@ -549,9 +510,9 @@ fn render_settings_sheet(app: &mut ZiplynApp, ui: &mut Ui<'_>) {
                             });
 
                             ui.text(if zh {
-                                "✓ 表示当前系统默认已使用 Ziplyn 打开"
+                                "✓ 当前默认使用 Ziplyn    ? 暂无法查询"
                             } else {
-                                "✓ Active Windows default is Ziplyn"
+                                "✓ Ziplyn is the default    ? Unknown"
                             })
                             .muted()
                             .text_sm();
@@ -582,6 +543,7 @@ fn render_settings_sheet(app: &mut ZiplynApp, ui: &mut Ui<'_>) {
     }
     #[cfg(windows)]
     if want_apply_assoc {
+        app.integration.dirty = false;
         let selected: Vec<&'static str> = app.integration.selected_exts.iter().copied().collect();
         app.integration_action(Action::ApplyAssociations(selected));
     }

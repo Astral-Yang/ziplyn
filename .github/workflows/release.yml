@@ -147,6 +147,8 @@ jobs:
         run: cargo build --release --target x86_64-pc-windows-msvc -p ziplyn-desktop -p ziplyn-shell-ext -p ziplark-cli -p ziplark-mcp
       - name: Clean-machine PE import smoke test
         run: pwsh scripts/windows-smoke.ps1 -BinDir target/x86_64-pc-windows-msvc/release -GuiBin ziplyn.exe
+      - name: Verify per-format file icon mappings
+        run: python -B packaging/test_file_icons.py
       - name: Build Microsoft Store MSIX (full package)
         shell: pwsh
         env:

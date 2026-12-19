@@ -11,6 +11,7 @@ description = "Windows 11 top-level File Explorer context menu COM extension (IE
 crate-type = ["cdylib", "rlib"]
 
 [target.'cfg(windows)'.dependencies]
+winreg = "0.55"
 windows-core = "0.62"
 windows = { version = "0.62", features = [
     "Win32_Foundation",

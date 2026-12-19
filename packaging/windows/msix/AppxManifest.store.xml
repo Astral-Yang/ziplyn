@@ -47,7 +47,7 @@
           <com:ComServer>
             <com:SurrogateServer DisplayName="Ziplyn Shell Extension">
               <com:Class
-                Id="E8A31B20-4C6F-4F92-9A51-7C1D8E30B401"
+                Id="E8A31B20-4C6F-4F92-9A51-7C1D8E30B406"
                 Path="ziplyn_shell_ext.dll"
                 ThreadingModel="STA" />
             </com:SurrogateServer>
@@ -57,54 +57,15 @@
         <desktop4:Extension Category="windows.fileExplorerContextMenus">
           <desktop4:FileExplorerContextMenus>
             <desktop5:ItemType Type="*">
-              <desktop5:Verb Id="ZiplynRoot" Clsid="E8A31B20-4C6F-4F92-9A51-7C1D8E30B401" />
+              <desktop5:Verb Id="ZiplynRoot" Clsid="E8A31B20-4C6F-4F92-9A51-7C1D8E30B406" />
             </desktop5:ItemType>
             <desktop5:ItemType Type="Directory">
-              <desktop5:Verb Id="ZiplynRoot" Clsid="E8A31B20-4C6F-4F92-9A51-7C1D8E30B401" />
+              <desktop5:Verb Id="ZiplynRoot" Clsid="E8A31B20-4C6F-4F92-9A51-7C1D8E30B406" />
             </desktop5:ItemType>
           </desktop4:FileExplorerContextMenus>
         </desktop4:Extension>
 
-        <!-- Archive file type associations -->
-        <uap:Extension Category="windows.fileTypeAssociation">
-          <uap:FileTypeAssociation Name="ziplynarchives">
-            <uap:DisplayName>Ziplyn Archive</uap:DisplayName>
-            <uap:SupportedFileTypes>
-              <uap:FileType>.zip</uap:FileType>
-              <uap:FileType>.7z</uap:FileType>
-              <uap:FileType>.rar</uap:FileType>
-              <uap:FileType>.tar</uap:FileType>
-              <uap:FileType>.gz</uap:FileType>
-              <uap:FileType>.bz2</uap:FileType>
-              <uap:FileType>.xz</uap:FileType>
-              <uap:FileType>.zst</uap:FileType>
-              <uap:FileType>.lz4</uap:FileType>
-              <uap:FileType>.tgz</uap:FileType>
-              <uap:FileType>.tbz2</uap:FileType>
-              <uap:FileType>.txz</uap:FileType>
-              <uap:FileType>.tzst</uap:FileType>
-              <uap:FileType>.tlz4</uap:FileType>
-              <uap:FileType>.iso</uap:FileType>
-              <uap:FileType>.deb</uap:FileType>
-              <uap:FileType>.rpm</uap:FileType>
-              <uap:FileType>.cpio</uap:FileType>
-              <uap:FileType>.ar</uap:FileType>
-              <uap:FileType>.cab</uap:FileType>
-              <uap:FileType>.xar</uap:FileType>
-              <uap:FileType>.pkg</uap:FileType>
-              <uap:FileType>.jar</uap:FileType>
-              <uap:FileType>.apk</uap:FileType>
-              <uap:FileType>.whl</uap:FileType>
-              <uap:FileType>.nupkg</uap:FileType>
-              <uap:FileType>.crx</uap:FileType>
-              <uap:FileType>.cbz</uap:FileType>
-              <uap:FileType>.cbr</uap:FileType>
-              <uap:FileType>.cb7</uap:FileType>
-              <uap:FileType>.cbt</uap:FileType>
-              <uap:FileType>.cpgz</uap:FileType>
-            </uap:SupportedFileTypes>
-          </uap:FileTypeAssociation>
-        </uap:Extension>
+        <!-- ZIPLYN_FILE_TYPES -->
       </Extensions>
     </Application>
   </Applications>

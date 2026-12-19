@@ -1,4 +1,4 @@
-"""Build Finder and freedesktop resources from the same PNG frames as Explorer."""
+"""Build MSIX, Finder and freedesktop resources from the same PNG frames as Explorer."""
 from pathlib import Path
 import plistlib
 import struct
@@ -97,5 +97,28 @@ def linux(share):
     ET.ElementTree(xml).write(packages / "ziplyn.xml", encoding="utf-8")
 
 
+def msix(stage):
+    manifest = stage / "AppxManifest.xml"
+    template = manifest.read_text(encoding="utf-8")
+    marker = "<!-- ZIPLYN_FILE_TYPES -->"
+    if template.count(marker) != 1:
+        raise ValueError("Expected one file association placeholder")
+    folder = stage / "Assets" / "Files"
+    folder.mkdir(parents=True, exist_ok=True)
+    entries = []
+    for ext in MIME:
+        (folder / f"{ext}.png").write_bytes(frames(ext)[256])
+        # Keep the old association identity for ZIP when upgrading.
+        name = "ziplynarchives" if ext == "zip" else f"ziplyn{ext}"
+        entries.append(f"""<uap:Extension Category="windows.fileTypeAssociation">
+          <uap:FileTypeAssociation Name="{name}">
+            <uap:DisplayName>Ziplyn {ext.upper()} Archive</uap:DisplayName>
+            <uap:Logo>Assets\\Files\\{ext}.png</uap:Logo>
+            <uap:SupportedFileTypes><uap:FileType>.{ext}</uap:FileType></uap:SupportedFileTypes>
+          </uap:FileTypeAssociation>
+        </uap:Extension>""")
+    manifest.write_text(template.replace(marker, "\n        ".join(entries)), encoding="utf-8")
+
+
 if __name__ == "__main__":
-    {"linux": linux, "macos": macos}[sys.argv[1]](Path(sys.argv[2]))
+    {"linux": linux, "macos": macos, "msix": msix}[sys.argv[1]](Path(sys.argv[2]))

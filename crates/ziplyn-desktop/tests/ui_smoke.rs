@@ -564,8 +564,16 @@ fn sidebar_tree_and_settings_layout() {
     {
         assert!(harness.find(Role::Label, "文件关联").is_some());
         assert!(harness.find(Role::Button, "常用格式").is_some());
-        assert!(harness.find(Role::Button, "应用关联").is_some());
+        assert!(harness.find(Role::Button, "应用注册").is_some());
         assert!(harness.find(Role::Button, "系统默认应用…").is_some());
+        assert!(harness.find(Role::Button, "刷新").is_some());
+        let defaults = ziplark_core::shell::windows::defaults().unwrap();
+        let count = defaults
+            .iter()
+            .filter(|(_, state)| *state == Some(true))
+            .count();
+        let label = format!("默认打开 {count}/{}", defaults.len());
+        assert!(harness.find(Role::Label, &label).is_some(), "{label}");
     }
 
     if let Ok(out_dir) = std::env::var("ZIPLYN_DUMP_SHOTS") {
@@ -657,4 +665,44 @@ fn dump_snapshot_bmp(snap: &cpui::Snapshot, path: &std::path::Path) {
         let _ = fs::create_dir_all(parent);
     }
     let _ = fs::write(path, buf);
+}
+
+/// The packaged branch is exercised by scripts/test-msix-menu.ps1 with a
+/// disposable package identity. Never change a real installation's settings.
+#[cfg(windows)]
+#[test]
+fn explorer_menu_switch_is_package_only() {
+    use ziplark_core::shell;
+    let mut harness = new_english_harness();
+    harness.click(Role::Button, "Settings");
+    let label = "Show Ziplyn in the context menu";
+    let family = shell::windows::package_family();
+    for _ in 0..100 {
+        harness.frame();
+        if harness.find(Role::Label, "Windows Explorer").is_some()
+            || harness.find(Role::Switch, label).is_some()
+        {
+            break;
+        }
+        thread::sleep(Duration::from_millis(15));
+    }
+    assert_eq!(
+        harness.find(Role::Switch, label).is_some(),
+        family.is_some()
+    );
+    if family
+        .as_deref()
+        .is_some_and(|name| name.starts_with("AstralLab.Ziplyn.MenuCheck_"))
+    {
+        // Wait for the sheet animation and the focus-triggered query to settle.
+        for _ in 0..16 {
+            harness.frame();
+            thread::sleep(Duration::from_millis(20));
+        }
+        let visible = shell::status().unwrap().installed;
+        harness.click(Role::Switch, label);
+        pump_until(&mut harness, |_| {
+            shell::status().unwrap().installed != visible
+        });
+    }
 }

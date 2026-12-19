@@ -4199,6 +4199,7 @@ version = "1.0.5"
 dependencies = [
  "windows",
  "windows-core",
+ "winreg",
 ]
 
 [[package]]

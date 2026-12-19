@@ -8,8 +8,8 @@
 //!   3. Extract here (`extract-here`, archive files only)
 //!   4. Extract to… (`extract-to`, archive files only)
 //!
-//! All `GetTitle` / `GetIcon` / `GetState` calls are pure in-memory checks (zero disk I/O)
-//! so the Explorer STA thread never stalls.
+//! The full MSIX root reads one per-user visibility value on each menu query.
+//! No file scans, processes or package management run in GetState.
 
 /// Archive extensions recognized for showing `Extract here` / `Extract to…` in the
 /// top-level menu (mirrors `ziplark_core::shell::windows::EXTENSIONS` plus split volumes).
@@ -143,6 +143,8 @@ mod win_com {
 
     /// Registered in `AppxManifest.xml` as the single top-level Win11 `FileExplorerContextMenus` verb.
     pub const CLSID_ZIPLYN_ROOT: GUID = GUID::from_u128(0xe8a31b20_4c6f_4f92_9a51_7c1d8e30b401);
+    // Separate identity so a full MSIX preference never hides the sparse EXE verb.
+    const CLSID_STORE_ROOT: GUID = GUID::from_u128(0xe8a31b20_4c6f_4f92_9a51_7c1d8e30b406);
     const CLSID_COMPRESS_ZIP: GUID = GUID::from_u128(0xe8a31b20_4c6f_4f92_9a51_7c1d8e30b402);
     const CLSID_COMPRESS_TO: GUID = GUID::from_u128(0xe8a31b20_4c6f_4f92_9a51_7c1d8e30b403);
     const CLSID_EXTRACT_HERE: GUID = GUID::from_u128(0xe8a31b20_4c6f_4f92_9a51_7c1d8e30b404);
@@ -255,12 +257,14 @@ mod win_com {
 
     #[implement(IExplorerCommand)]
     pub struct ZiplynRootCommand {
+        clsid: GUID,
         _guard: RefGuard,
     }
 
     impl ZiplynRootCommand {
-        pub fn new() -> Self {
+        pub fn new(clsid: GUID) -> Self {
             Self {
+                clsid,
                 _guard: RefGuard::new(),
             }
         }
@@ -283,7 +287,7 @@ mod win_com {
         }
 
         fn GetCanonicalName(&self) -> windows_core::Result<GUID> {
-            Ok(CLSID_ZIPLYN_ROOT)
+            Ok(self.clsid)
         }
 
         fn GetState(
@@ -295,7 +299,13 @@ mod win_com {
                 .as_ref()
                 .and_then(|a| unsafe { a.GetCount() }.ok())
                 .unwrap_or(0);
-            if count > 0 {
+            // Fail open on first use or if the preference is unreadable.
+            let hidden = self.clsid == CLSID_STORE_ROOT
+                && winreg::RegKey::predef(winreg::enums::HKEY_CURRENT_USER)
+                    .open_subkey(r"Software\Ziplyn\MSIX")
+                    .and_then(|key| key.get_value::<u32, _>("HideContextMenu"))
+                    .is_ok_and(|flag| flag == 1);
+            if count > 0 && !hidden {
                 Ok(ECS_ENABLED.0 as u32)
             } else {
                 Ok(ECS_HIDDEN.0 as u32)
@@ -488,12 +498,14 @@ mod win_com {
 
     #[implement(IClassFactory)]
     struct ZiplynClassFactory {
+        clsid: GUID,
         _guard: RefGuard,
     }
 
     impl ZiplynClassFactory {
-        fn new() -> Self {
+        fn new(clsid: GUID) -> Self {
             Self {
+                clsid,
                 _guard: RefGuard::new(),
             }
         }
@@ -515,7 +527,7 @@ mod win_com {
             if punkouter.is_some() {
                 return Err(Error::from(CLASS_E_NOAGGREGATION));
             }
-            let cmd: IExplorerCommand = ZiplynRootCommand::new().into();
+            let cmd: IExplorerCommand = ZiplynRootCommand::new(self.clsid).into();
             unsafe { cmd.query(riid, ppvobject) }.ok()
         }
 
@@ -551,10 +563,10 @@ mod win_com {
             return E_POINTER;
         }
         *ppv = std::ptr::null_mut();
-        if *rclsid != CLSID_ZIPLYN_ROOT {
+        if *rclsid != CLSID_ZIPLYN_ROOT && *rclsid != CLSID_STORE_ROOT {
             return CLASS_E_CLASSNOTAVAILABLE;
         }
-        let factory: IClassFactory = ZiplynClassFactory::new().into();
+        let factory: IClassFactory = ZiplynClassFactory::new(*rclsid).into();
         factory.query(riid, ppv)
     }
 

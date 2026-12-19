@@ -6,7 +6,7 @@ use std::{
 };
 use windows_sys::Win32::UI::Shell::*;
 use winreg::{
-    enums::{HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, KEY_WRITE},
+    enums::{HKEY_CLASSES_ROOT, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, KEY_WRITE},
     RegKey,
 };
 
@@ -28,9 +28,10 @@ pub const COMMON_EXTENSIONS: &[&str] = &[
 pub struct ApplyAssociationsReport {
     /// Selected extensions where Ziplyn is now the active Windows handler.
     pub active: Vec<&'static str>,
-    /// Selected extensions registered in Ziplyn Capabilities, but locked by Windows
-    /// default-app protection (`UserChoice` / existing handler) and needing confirmation in Settings.
+    /// Registered formats for which another handler is effective.
     pub needs_system_confirm: Vec<&'static str>,
+    /// Shell returned no usable information for these extensions.
+    pub unknown: Vec<&'static str>,
 }
 const MENU: &str = r"Software\Classes\AllFilesystemObjects\shell\Ziplyn";
 const APP: &str = r"Software\Classes\Applications\ziplyn.exe";
@@ -267,7 +268,23 @@ fn try_unregister_sparse_package(bin: &str) {
         .status();
 }
 
+// The packaged Explorer command reads this preference on every GetState.
+const MSIX_PREFS: &str = r"Software\Ziplyn\MSIX";
+const HIDE_MENU: &str = "HideContextMenu";
+
+fn set_packaged_menu(visible: bool) -> Result<()> {
+    root()
+        .create_subkey(MSIX_PREFS)?
+        .0
+        .set_value(HIDE_MENU, &u32::from(!visible))?;
+    refresh();
+    Ok(())
+}
+
 pub fn install_localized(zh: bool) -> Result<()> {
+    if package_family().is_some() {
+        return set_packaged_menu(true);
+    }
     let bin = current_exe_string()?;
     let fresh = get(MENU, "MUIVerb")?.is_none();
     let result = write_menu(&bin, zh);
@@ -286,6 +303,9 @@ pub fn install() -> Result<()> {
     )
 }
 pub fn uninstall() -> Result<()> {
+    if package_family().is_some() {
+        return set_packaged_menu(false);
+    }
     if let Ok(bin) = current_exe_string() {
         try_unregister_sparse_package(&bin);
     }
@@ -295,6 +315,22 @@ pub fn uninstall() -> Result<()> {
     Ok(())
 }
 pub fn status() -> Result<ShellStatus> {
+    if package_family().is_some() {
+        let installed = match root()
+            .open_subkey(MSIX_PREFS)
+            .and_then(|key| key.get_value::<u32, _>(HIDE_MENU))
+        {
+            Ok(flag) => flag != 1,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => true,
+            Err(e) => return Err(e.into()),
+        };
+        return Ok(ShellStatus {
+            supported: true,
+            installed,
+            platform: "Windows Explorer (MSIX)",
+            details: Vec::new(),
+        });
+    }
     let bin = current_exe_string()?;
     let mut details = Vec::new();
     for &(verb, action, _, _, _) in MENU_VERBS {
@@ -386,6 +422,13 @@ pub fn registered_extensions() -> Result<Vec<&'static str>> {
 /// Apply user-selected archive file associations without bypassing Windows UserChoice protection
 /// or overwriting other apps' associations.
 pub fn apply_associations(selected: &[&str]) -> Result<ApplyAssociationsReport> {
+    if package_family().is_some() {
+        return Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "MSIX file types are managed by Windows",
+        )
+        .into());
+    }
     let wanted: HashSet<&str> = selected.iter().copied().collect();
     let bin = current_exe_string()?;
     let icon = format!(r#""{bin}",0"#);
@@ -443,14 +486,19 @@ pub fn apply_associations(selected: &[&str]) -> Result<ApplyAssociationsReport> 
         }
         if state == Some(true) {
             report.active.push(ext);
-        } else {
+        } else if state == Some(false) {
             report.needs_system_confirm.push(ext);
+        } else {
+            report.unknown.push(ext);
         }
     }
     Ok(report)
 }
 
 pub fn register() -> Result<()> {
+    if package_family().is_some() {
+        return Ok(());
+    }
     let bin = current_exe_string()?;
     let icon = format!(r#""{bin}",0"#);
     let command = format!(r#""{bin}" "%1""#);
@@ -465,8 +513,13 @@ pub fn register() -> Result<()> {
         "Browse, create and extract archives",
     )?;
     put(CAPS, "ApplicationIcon", &icon)?;
+    // An in-place upgrade should refresh paths and icons without opting a
+    // user back into formats they explicitly removed.
+    let previous = registered_extensions()?;
     for ext in EXTENSIONS {
-        register_ext(ext, &icon, &command, false)?;
+        if previous.is_empty() || previous.contains(ext) {
+            register_ext(ext, &icon, &command, false)?;
+        }
     }
     put(REGISTERED, "Ziplyn", CAPS)?;
     // Preserve an explicit legacy default on upgrade.
@@ -482,6 +535,9 @@ pub fn register() -> Result<()> {
     Ok(())
 }
 pub fn register_install() -> Result<()> {
+    if package_family().is_some() {
+        return Ok(());
+    }
     register()?;
     if let Ok(bin) = current_exe_string() {
         try_register_sparse_package(&bin);
@@ -492,6 +548,9 @@ pub fn register_install() -> Result<()> {
     Ok(())
 }
 pub fn unregister() -> Result<()> {
+    if package_family().is_some() {
+        return Ok(());
+    }
     let bin = current_exe_string()?;
     // Legacy or incomplete uninstalls can leave the menu container without verbs.
     let mut owns_menu =
@@ -560,6 +619,58 @@ pub fn unregister() -> Result<()> {
     refresh();
     Ok(())
 }
+/// A full MSIX installation has package identity. A classic installation with
+/// a separate sparse shell extension still uses the Win32 registration.
+pub fn package_family() -> Option<String> {
+    use windows_sys::Win32::Storage::Packaging::Appx::GetCurrentPackageFamilyName;
+    let mut buf = [0u16; 256];
+    let mut len = buf.len() as u32;
+    let result = unsafe { GetCurrentPackageFamilyName(&mut len, buf.as_mut_ptr()) };
+    (result == 0 && len > 1)
+        .then(|| String::from_utf16_lossy(&buf[..len as usize - 1]))
+        .filter(|family| !family.starts_with("AstralLab.Ziplyn.Shell_"))
+}
+
+fn ziplyn_app_id(id: &str) -> bool {
+    id.split_once('_')
+        .is_some_and(|(prefix, _)| prefix.eq_ignore_ascii_case("AstralLab.Ziplyn"))
+        && id
+            .split_once('!')
+            .is_some_and(|(_, app)| app.eq_ignore_ascii_case("Ziplyn"))
+}
+
+fn is_handler(
+    progid: Option<&str>,
+    app_id: Option<&str>,
+    exe: Option<&str>,
+    bin: &str,
+) -> Option<bool> {
+    if app_id.is_some_and(ziplyn_app_id) {
+        return Some(true);
+    }
+    if let Some(id) = progid {
+        if id.eq_ignore_ascii_case("Ziplyn.Archive")
+            || id
+                .get(..6)
+                .is_some_and(|prefix| prefix.eq_ignore_ascii_case("Ziplyn"))
+                && EXTENSIONS
+                    .iter()
+                    .any(|ext| ext.eq_ignore_ascii_case(&id[6..]))
+            || id.eq_ignore_ascii_case(r"Applications\ziplyn.exe")
+        {
+            return Some(true);
+        }
+    }
+    if let Some(path) = exe {
+        return Some(
+            path.trim_matches('"')
+                .trim_start_matches(r"\\?\")
+                .eq_ignore_ascii_case(bin.trim_start_matches(r"\\?\")),
+        );
+    }
+    progid.or(app_id).map(|_| false)
+}
+
 pub fn defaults() -> Result<Vec<(&'static str, Option<bool>)>> {
     let bin = current_exe_string()?;
     let mut buf = vec![0u16; 32768];
@@ -567,30 +678,71 @@ pub fn defaults() -> Result<Vec<(&'static str, Option<bool>)>> {
         .iter()
         .map(|&ext| {
             let wide: Vec<u16> = ext.encode_utf16().chain([0]).collect();
-            let mut len = buf.len() as u32;
-            // The effective Shell handler includes the user's protected choice.
-            let hr = unsafe {
-                AssocQueryStringW(
-                    0,
-                    ASSOCSTR_EXECUTABLE,
-                    wide.as_ptr(),
-                    ptr::null(),
-                    buf.as_mut_ptr(),
-                    &mut len,
+            let mut query = |field| {
+                let mut len = buf.len() as u32;
+                let hr = unsafe {
+                    AssocQueryStringW(
+                        0,
+                        field,
+                        wide.as_ptr(),
+                        ptr::null(),
+                        buf.as_mut_ptr(),
+                        &mut len,
+                    )
+                };
+                if hr == 0 && len > 1 {
+                    Ok(String::from_utf16_lossy(&buf[..len as usize - 1]))
+                } else {
+                    Err(hr)
+                }
+            };
+            // Read the effective choice, not UserChoice records left by an uninstall.
+            let progid = query(ASSOCSTR_PROGID);
+            let id = progid.as_deref().ok();
+            let app_id = query(ASSOCSTR_APPID).ok().or_else(|| {
+                let key = id.filter(|name| name.starts_with("AppX") && !name.contains('\\'))?;
+                get_in(
+                    RegKey::predef(HKEY_CLASSES_ROOT),
+                    &format!(r"{key}\Application"),
+                    "AppUserModelID",
                 )
-            };
-            let state = match hr {
-                0 => Some(
-                    String::from_utf16_lossy(&buf[..len.saturating_sub(1) as usize])
-                        .eq_ignore_ascii_case(&bin),
-                ),
-                -2147023741 => Some(false), // HRESULT_FROM_WIN32(ERROR_NO_ASSOCIATION)
-                _ => None,
-            };
+                .ok()
+                .flatten()
+            });
+            let exe = query(ASSOCSTR_EXECUTABLE);
+            let state =
+                is_handler(id, app_id.as_deref(), exe.as_deref().ok(), &bin).or_else(|| {
+                    (progid == Err(-2147023741) || exe == Err(-2147023741)).then_some(false)
+                });
             (ext, state)
         })
         .collect())
 }
+
+#[test]
+fn effective_handler_recognizes_packaged_and_classic_registrations() {
+    let bin = r"C:\Ziplyn\ziplyn.exe";
+    assert_eq!(
+        is_handler(
+            Some("AppX123"),
+            Some("AstralLab.Ziplyn_abc!Ziplyn"),
+            None,
+            bin
+        ),
+        Some(true)
+    );
+    assert_eq!(
+        is_handler(Some("AppX123"), Some("Other.App_abc!Ziplyn"), None, bin),
+        Some(false)
+    );
+    assert_eq!(is_handler(Some("Ziplyn.zip"), None, None, bin), Some(true));
+    assert_eq!(
+        is_handler(None, None, Some(r"\\?\C:\ziplyn\ziplyn.exe"), bin),
+        Some(true)
+    );
+    assert_eq!(is_handler(None, None, None, bin), None);
+}
+
 #[test]
 fn registered_extensions_are_supported() {
     for ext in EXTENSIONS {

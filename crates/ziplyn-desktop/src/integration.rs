@@ -2,8 +2,6 @@ use crate::i18n::Lang;
 #[cfg(windows)]
 use std::collections::BTreeSet;
 use std::sync::mpsc::{self, Receiver};
-#[cfg(windows)]
-use ziplark_core::shell::windows::ApplyAssociationsReport;
 use ziplark_core::shell::{self, ShellStatus};
 
 #[derive(Clone)]
@@ -28,9 +26,10 @@ pub(crate) struct Integration {
     #[cfg(windows)]
     pub selected_exts: BTreeSet<&'static str>,
     #[cfg(windows)]
-    pub selection_initialized: bool,
+    pub dirty: bool,
+    pub refresh_pending: bool,
     #[cfg(windows)]
-    pub assoc_report: Option<ApplyAssociationsReport>,
+    pub packaged: bool,
 }
 
 #[derive(Default)]
@@ -42,23 +41,25 @@ pub(crate) struct WorkerResult {
     #[cfg(windows)]
     registered: Vec<&'static str>,
     #[cfg(windows)]
-    assoc_report: Option<ApplyAssociationsReport>,
+    packaged: bool,
 }
 
 impl Integration {
     pub fn start(&mut self, action: Action, lang: Lang, waker: Option<cpui::Waker>) {
         if self.pending.is_some() {
+            self.refresh_pending |= matches!(action, Action::Query);
             return;
         }
+        self.refresh_pending = false;
         let (tx, rx) = mpsc::channel();
         self.pending = Some(rx);
         self.error = None;
-        #[cfg(windows)]
-        if matches!(action, Action::ApplyAssociations(_)) {
-            self.assoc_report = None;
-        }
         std::thread::spawn(move || {
             let mut result = WorkerResult::default();
+            #[cfg(windows)]
+            {
+                result.packaged = shell::windows::package_family().is_some();
+            }
             if crate::platform::is_sandboxed() {
                 result.status = Some(ShellStatus {
                     supported: false,
@@ -79,13 +80,7 @@ impl Integration {
                     Action::Remove => shell::uninstall(),
                     #[cfg(windows)]
                     Action::ApplyAssociations(exts) => {
-                        match shell::windows::apply_associations(&exts) {
-                            Ok(rep) => {
-                                result.assoc_report = Some(rep);
-                                Ok(())
-                            }
-                            Err(e) => Err(e),
-                        }
+                        shell::windows::apply_associations(&exts).map(|_| ())
                     }
                     #[cfg(windows)]
                     Action::OpenSystemDefaults => open_defaults(),
@@ -101,8 +96,13 @@ impl Integration {
                         Ok(v) => result.defaults = v,
                         Err(e) => result.error = Some(e.to_string()),
                     }
-                    if let Ok(reg) = shell::windows::registered_extensions() {
-                        result.registered = reg;
+                    if result.packaged {
+                        result.registered = shell::windows::EXTENSIONS.to_vec();
+                    } else {
+                        match shell::windows::registered_extensions() {
+                            Ok(reg) => result.registered = reg,
+                            Err(e) => result.error = Some(e.to_string()),
+                        }
                     }
                 }
             }
@@ -123,27 +123,9 @@ impl Integration {
                     #[cfg(windows)]
                     {
                         self.defaults = result.defaults;
-                        if let Some(rep) = result.assoc_report {
-                            self.assoc_report = Some(rep);
-                        }
-                        if !self.selection_initialized {
-                            self.selected_exts.clear();
-                            if !result.registered.is_empty() {
-                                self.selected_exts.extend(result.registered);
-                            } else {
-                                let active: Vec<&'static str> = self
-                                    .defaults
-                                    .iter()
-                                    .filter_map(|&(ext, st)| (st == Some(true)).then_some(ext))
-                                    .collect();
-                                if !active.is_empty() {
-                                    self.selected_exts.extend(active);
-                                } else {
-                                    self.selected_exts
-                                        .extend(shell::windows::COMMON_EXTENSIONS.iter().copied());
-                                }
-                            }
-                            self.selection_initialized = true;
+                        self.packaged = result.packaged;
+                        if (!self.dirty || result.packaged) && self.error.is_none() {
+                            self.selected_exts = result.registered.into_iter().collect();
                         }
                     }
                 }
@@ -160,10 +142,14 @@ impl Integration {
 pub fn open_defaults() -> ziplark_core::Result<()> {
     use std::ptr::{null, null_mut};
     use windows_sys::Win32::UI::Shell::ShellExecuteW;
-    for uri in [
-        "ms-settings:defaultapps?registeredAppUser=Ziplyn",
-        "ms-settings:defaultapps",
-    ] {
+    let target = if let Some(family) = ziplark_core::shell::windows::package_family() {
+        format!("ms-settings:defaultapps?registeredAUMID={family}%21Ziplyn")
+    } else if ziplark_core::shell::windows::registered_extensions()?.is_empty() {
+        "ms-settings:defaultapps".to_owned()
+    } else {
+        "ms-settings:defaultapps?registeredAppUser=Ziplyn".to_owned()
+    };
+    for uri in [target.as_str(), "ms-settings:defaultapps"] {
         let wide: Vec<u16> = uri.encode_utf16().chain([0]).collect();
         if unsafe { ShellExecuteW(null_mut(), null(), wide.as_ptr(), null(), null(), 1) } as isize
             > 32
@@ -174,4 +160,45 @@ pub fn open_defaults() -> ziplark_core::Result<()> {
     Err(ziplark_core::Error::other(
         "Cannot open Windows Default Apps",
     ))
+}
+
+#[cfg(all(test, windows))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn refresh_updates_defaults_without_erasing_unsaved_choices() {
+        let mut state = Integration::default();
+        state.selected_exts.insert(".rar");
+        state.dirty = true;
+        let (tx, rx) = mpsc::channel();
+        state.pending = Some(rx);
+        state.start(Action::Query, Lang::En, None);
+        assert!(state.refresh_pending);
+        tx.send(WorkerResult {
+            defaults: vec![(".zip", Some(true))],
+            registered: vec![".zip"],
+            ..Default::default()
+        })
+        .unwrap();
+        state.update();
+        assert!(state.selected_exts.contains(".rar"));
+        assert_eq!(state.defaults, vec![(".zip", Some(true))]);
+    }
+
+    #[test]
+    fn queries_actual_windows_handlers_without_changing_them() {
+        let mut state = Integration::default();
+        state.start(Action::Query, Lang::En, None);
+        for _ in 0..500 {
+            state.update();
+            if state.pending.is_none() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        assert!(state.error.is_none(), "{:?}", state.error);
+        assert_eq!(state.defaults.len(), shell::windows::EXTENSIONS.len());
+        println!("Windows defaults: {:?}", state.defaults);
+    }
 }

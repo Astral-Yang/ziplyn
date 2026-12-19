@@ -1121,6 +1121,9 @@ impl ZiplynApp {
 
     pub(crate) fn process_task_events(&mut self) {
         self.integration.update();
+        if self.integration.refresh_pending && self.integration.pending.is_none() {
+            self.integration_action(crate::integration::Action::Query);
+        }
         if let Some(version) = self.updates.poll() {
             let message = if self.lang == Lang::ZhCn {
                 format!("发现 Ziplyn {version}，可在设置中下载更新")

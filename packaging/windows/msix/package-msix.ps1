@@ -63,6 +63,8 @@ try {
     )
 
     if ($Mode -eq 'store') {
+        python (Join-Path $repoRoot 'packaging/file_icons.py') msix $stage
+        if ($LASTEXITCODE -ne 0) { throw 'Failed to generate MSIX file associations' }
         $exePath = Join-Path $BinDir 'ziplyn.exe'
         $dllPath = Join-Path $BinDir 'ziplyn_shell_ext.dll'
         if (-not (Test-Path -LiteralPath $exePath -PathType Leaf)) {
