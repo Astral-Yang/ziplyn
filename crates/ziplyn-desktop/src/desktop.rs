@@ -433,6 +433,13 @@ impl App for ZiplynDesktop {
             }
         }
 
+        // 2b. Drain macOS Finder / "Open With" `application:openURLs:` events.
+        crate::macos_open::set_waker(waker.clone());
+        let opened = crate::macos_open::take_opened_paths();
+        if !opened.is_empty() {
+            self.open_or_focus_paths(opened, None, app);
+        }
+
         // 3. Handle macOS Dock icon clicks when all windows were closed.
         if app.reopened() && app.windows().is_empty() {
             let mut state = ZiplynApp::new(None);
@@ -507,7 +514,7 @@ impl App for ZiplynDesktop {
             }
         }
 
-        if app.windows().is_empty() && !app.reopened() {
+        if app.windows().is_empty() && !app.reopened() && self.pending_open_windows.is_empty() {
             if let Some(n) = &self.notifications {
                 n.clear();
             }
@@ -632,5 +639,34 @@ mod tests {
             .windows
             .retain(|w, _| open_set.contains(w) || desktop.pending_open_windows.contains(w));
         assert!(desktop.window_app(w2).is_some());
+    }
+
+    #[test]
+    fn macos_opened_paths_drain_into_archive_windows() {
+        let _guard = crate::macos_open::test_lock();
+        let _ = crate::macos_open::take_opened_paths();
+
+        let dir = std::env::temp_dir().join(format!("ziplyn-macos-open-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let archive = dir.join("sample.zip");
+        fs::write(&archive, b"PK\x05\x06\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0").unwrap();
+
+        crate::macos_open::push_opened_paths(vec![archive.clone(), archive.clone()]);
+        let drained = crate::macos_open::take_opened_paths();
+        assert_eq!(drained, vec![archive.clone()]);
+        assert!(crate::macos_open::take_opened_paths().is_empty());
+
+        let mut desktop = ZiplynDesktop::new(Vec::new(), None);
+        let (win, _opts) = desktop.alloc_window(drained.into_iter().next());
+        desktop.pending_open_windows.insert(win);
+        let open_set: HashSet<Window> = HashSet::new();
+        assert!(
+            !(open_set.is_empty() && desktop.pending_open_windows.is_empty()),
+            "pending macOS open window must prevent same-tick quit"
+        );
+        assert!(desktop.window_app(win).is_some());
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }
