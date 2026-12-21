@@ -36,6 +36,23 @@ ICONSET = {
 }
 
 
+def reference_iconset(directory, images):
+    """Convert the expected frames independently of the production ICNS writer."""
+    source = directory / "source.iconset"
+    source.mkdir()
+    for filename, size in ICONSET.items():
+        (source / filename).write_bytes(images[size])
+    reference = directory / "reference.icns"
+    subprocess.run(["iconutil", "-c", "icns", str(source), "-o", str(reference)], check=True)
+    return unpack_icon(reference)
+
+
+def unpack_icon(path):
+    iconset = path.with_suffix(".iconset")
+    subprocess.run(["iconutil", "-c", "iconset", str(path), "-o", str(iconset)], check=True)
+    return iconset
+
+
 class FileIcons(unittest.TestCase):
     def assert_fallback(self, icns, images):
         self.assertEqual(struct.unpack(">4sI", icns[:8]), (b"icns", len(icns)))
@@ -57,6 +74,15 @@ class FileIcons(unittest.TestCase):
             # The fallback emits only literal packets of 128 samples per plane.
             self.assertEqual(len(payload), 4 + 4 * size * size // 128 * 129)
             self.assertEqual(set(payload[4::129]), {127})
+            if sys.platform == "darwin":
+                from PIL import Image
+
+                # Check the actual stored pixels before Apple's reader can transform them.
+                with Image.open(io.BytesIO(images[size])) as source:
+                    rgba = source.convert("RGBA")
+                    expected = b"".join(rgba.getchannel(c).tobytes() for c in "ARGB")
+                samples = b"".join(payload[i + 1:i + 129] for i in range(4, len(payload), 129))
+                self.assertEqual(samples, expected, f"Wrong ARGB for {tag!r}")
 
     def test_wrong_document_icon_is_rejected(self):
         other = build_icns(frames("zip"), use_iconutil=False)
@@ -80,18 +106,24 @@ class FileIcons(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "checksum"):
             _small_argb(png.replace(b"PLTE", b"plte"), 16)
 
-    def assert_round_trip(self, path, images):
+    def assert_round_trip(self, path, reference=None):
         from PIL import Image, ImageChops
 
-        iconset = path.with_suffix(".iconset")
-        subprocess.run(["iconutil", "-c", "iconset", str(path), "-o", str(iconset)], check=True)
+        iconset = unpack_icon(path)
         for filename, size in ICONSET.items():
-            with Image.open(iconset / filename) as actual, Image.open(io.BytesIO(images[size])) as source:
-                self.assertEqual(actual.size, (size, size), filename)
-                # Ignore invisible RGB and allow rounding when converting premultiplied alpha.
-                diff = ImageChops.difference(actual.convert("RGBA").convert("RGBa"),
-                                             source.convert("RGBA").convert("RGBa"))
-                self.assertLessEqual(max(hi for _, hi in diff.getextrema()), 1, f"{path.name}: {filename}")
+            with self.subTest(writer=path.parent.name, frame=filename):
+                with Image.open(iconset / filename) as image:
+                    self.assertEqual(image.size, (size, size))
+                    actual = image.convert("RGBA")
+                low, high = actual.getchannel("A").getextrema()
+                self.assertLess(low, high, "Missing document transparency or empty icon")
+                if reference is not None:
+                    # Compare like-for-like. iconutil's decoded small icons can differ
+                    # from the original indexed PNG by much more than rounding.
+                    with Image.open(reference / filename) as image:
+                        expected = image.convert("RGBA")
+                    diff = ImageChops.difference(actual.convert("RGBa"), expected.convert("RGBa"))
+                    self.assertEqual(diff.getextrema(), ((0, 0),) * 4, path.name)
 
     def test_msix_icons(self):
         with tempfile.TemporaryDirectory() as temp:
@@ -173,16 +205,18 @@ class FileIcons(unittest.TestCase):
                 self.assertEqual(icons[ext], f"ziplyn-{ext}.icns")
                 path = out / "Resources" / icons[ext]
                 images = frames(ext)
-                with self.subTest(ext=ext):
-                    fallback = build_icns(images, use_iconutil=False)
+                fallback = build_icns(images, use_iconutil=False)
+                with self.subTest(ext=ext, encoder="fallback"):
                     self.assert_fallback(fallback, images)
                     if native:
-                        self.assert_round_trip(path, images)
                         alternate = out / icons[ext]
                         alternate.write_bytes(fallback)
-                        self.assert_round_trip(alternate, images)
+                        self.assert_round_trip(alternate)
                     else:
                         self.assertEqual(path.read_bytes(), fallback, ext)
+                if native:
+                    with self.subTest(ext=ext, encoder="iconutil"), tempfile.TemporaryDirectory() as temp:
+                        self.assert_round_trip(path, reference_iconset(Path(temp), images))
                 self.assertEqual(set(images), {16, 24, 32, 48, 64, 128, 256})
                 for n, png in images.items():
                     path = out / f"icons/hicolor/{n}x{n}/mimetypes/ziplyn-{ext}.png"
