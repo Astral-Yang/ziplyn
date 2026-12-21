@@ -17,6 +17,9 @@ jobs:
         os: [ubuntu-latest, macos-26-intel]
     steps:
       - uses: actions/checkout@v5
+      - name: Verify Finder icons with iconutil
+        if: runner.os == 'macOS'
+        run: bash packaging/macos/test-file-icons.sh
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt, clippy

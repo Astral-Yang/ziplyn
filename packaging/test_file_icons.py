@@ -1,16 +1,98 @@
-"""Run with python3 packaging/test_file_icons.py."""
+"""Run with python3 packaging/test_file_icons.py (macOS round trips need Pillow)."""
+import io
 import plistlib
 import re
+import shutil
 import struct
+import subprocess
+import sys
 import tempfile
 import unittest
-from pathlib import Path
-
 import xml.etree.ElementTree as ET
-from file_icons import MACOS_IMPORTED_CONFORMS, MACOS_UTI, MIME, ROOT, frames, linux, macos, msix
+import zlib
+from pathlib import Path
+from unittest.mock import patch
+
+from file_icons import (
+    MACOS_IMPORTED_CONFORMS,
+    MACOS_UTI,
+    MIME,
+    ROOT,
+    _small_argb,
+    build_icns,
+    frames,
+    linux,
+    macos,
+    msix,
+)
+
+
+PNG_SLOTS = {b"ic11": 32, b"ic12": 64, b"ic07": 128, b"ic13": 256, b"ic08": 256}
+ICONSET = {
+    "icon_16x16.png": 16, "icon_16x16@2x.png": 32,
+    "icon_32x32.png": 32, "icon_32x32@2x.png": 64,
+    "icon_128x128.png": 128, "icon_128x128@2x.png": 256,
+    "icon_256x256.png": 256,
+}
 
 
 class FileIcons(unittest.TestCase):
+    def assert_fallback(self, icns, images):
+        self.assertEqual(struct.unpack(">4sI", icns[:8]), (b"icns", len(icns)))
+        chunks = {}
+        pos = 8
+        while pos < len(icns):
+            tag, size = struct.unpack_from(">4sI", icns, pos)
+            self.assertGreater(size, 8)
+            self.assertLessEqual(pos + size, len(icns))
+            self.assertNotIn(tag, chunks)
+            chunks[tag] = icns[pos + 8:pos + size]
+            pos += size
+        self.assertEqual(set(chunks), set(PNG_SLOTS) | {b"ic04", b"ic05"})
+        for tag, size in PNG_SLOTS.items():
+            self.assertEqual(chunks[tag], images[size], f"Wrong PNG for {tag!r}")
+        for tag, size in ((b"ic04", 16), (b"ic05", 32)):
+            payload = chunks[tag]
+            self.assertEqual(payload[:4], b"ARGB")
+            # The fallback emits only literal packets of 128 samples per plane.
+            self.assertEqual(len(payload), 4 + 4 * size * size // 128 * 129)
+            self.assertEqual(set(payload[4::129]), {127})
+
+    def test_wrong_document_icon_is_rejected(self):
+        other = build_icns(frames("zip"), use_iconutil=False)
+        with self.assertRaisesRegex(AssertionError, "Wrong PNG"):
+            self.assert_fallback(other, frames("rar"))
+
+    def test_small_icon_channels_and_transparency(self):
+        def chunk(tag, data):
+            return struct.pack(">I", len(data)) + tag + data + struct.pack(">I", zlib.crc32(tag + data))
+
+        # The first palette entry is translucent, the second implicitly opaque.
+        png = (b"\x89PNG\r\n\x1a\n"
+               + chunk(b"IHDR", struct.pack(">IIBBBBB", 16, 16, 8, 3, 0, 0, 0))
+               + chunk(b"PLTE", bytes([1, 2, 3, 4, 5, 6]))
+               + chunk(b"tRNS", bytes([128]))
+               + chunk(b"IDAT", zlib.compress((b"\0" + bytes([0, 1]) * 8) * 16))
+               + chunk(b"IEND", b""))
+        planes = [(128, 255), (1, 4), (2, 5), (3, 6)]
+        expected = b"ARGB" + b"".join((b"\x7f" + bytes(pair) * 64) * 2 for pair in planes)
+        self.assertEqual(_small_argb(png, 16), expected)
+        with self.assertRaisesRegex(ValueError, "checksum"):
+            _small_argb(png.replace(b"PLTE", b"plte"), 16)
+
+    def assert_round_trip(self, path, images):
+        from PIL import Image, ImageChops
+
+        iconset = path.with_suffix(".iconset")
+        subprocess.run(["iconutil", "-c", "iconset", str(path), "-o", str(iconset)], check=True)
+        for filename, size in ICONSET.items():
+            with Image.open(iconset / filename) as actual, Image.open(io.BytesIO(images[size])) as source:
+                self.assertEqual(actual.size, (size, size), filename)
+                # Ignore invisible RGB and allow rounding when converting premultiplied alpha.
+                diff = ImageChops.difference(actual.convert("RGBA").convert("RGBa"),
+                                             source.convert("RGBA").convert("RGBa"))
+                self.assertLessEqual(max(hi for _, hi in diff.getextrema()), 1, f"{path.name}: {filename}")
+
     def test_msix_icons(self):
         with tempfile.TemporaryDirectory() as temp:
             stage = Path(temp)
@@ -60,7 +142,13 @@ class FileIcons(unittest.TestCase):
             out = Path(temp)
             (out / "Resources").mkdir()
             (out / "Info.plist").write_bytes((ROOT / "macos/Info.plist").read_bytes())
-            macos(out)
+            native = sys.platform == "darwin"
+            if native:
+                self.assertIsNotNone(shutil.which("iconutil"), "macOS must exercise iconutil")
+            with patch("file_icons.subprocess.run", wraps=subprocess.run) as run:
+                macos(out)
+                if native:
+                    self.assertEqual(run.call_count, len(names))
             linux(out)
             info = plistlib.loads((out / "Info.plist").read_bytes())
             docs = info["CFBundleDocumentTypes"]
@@ -81,15 +169,24 @@ class FileIcons(unittest.TestCase):
                     self.assertEqual(decl["UTTypeConformsTo"], MACOS_IMPORTED_CONFORMS[ext])
                     self.assertEqual(decl["UTTypeTagSpecification"]["public.filename-extension"], [ext])
                     self.assertEqual(decl["UTTypeTagSpecification"]["public.mime-type"], [f"application/{MIME[ext]}"])
-                icns = (out / "Resources" / icons[ext]).read_bytes()
-                self.assertEqual(struct.unpack(">4sI", icns[:8]), (b"icns", len(icns)))
+                    self.assertEqual(decl["UTTypeIconFile"], icons[ext])
+                self.assertEqual(icons[ext], f"ziplyn-{ext}.icns")
+                path = out / "Resources" / icons[ext]
                 images = frames(ext)
+                with self.subTest(ext=ext):
+                    fallback = build_icns(images, use_iconutil=False)
+                    self.assert_fallback(fallback, images)
+                    if native:
+                        self.assert_round_trip(path, images)
+                        alternate = out / icons[ext]
+                        alternate.write_bytes(fallback)
+                        self.assert_round_trip(alternate, images)
+                    else:
+                        self.assertEqual(path.read_bytes(), fallback, ext)
                 self.assertEqual(set(images), {16, 24, 32, 48, 64, 128, 256})
                 for n, png in images.items():
                     path = out / f"icons/hicolor/{n}x{n}/mimetypes/ziplyn-{ext}.png"
                     self.assertEqual(path.read_bytes(), png)
-                    if n not in (24, 48):
-                        self.assertIn(png, icns)
 
 
 if __name__ == "__main__":
