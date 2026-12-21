@@ -3268,40 +3268,13 @@ mod tests {
         // Case 2: real write error occurs BEFORE progress callback requests cancel -> Io wins.
         let dest2 = dir.path().join("out_io_wins");
         std::fs::create_dir_all(&dest2).unwrap();
-        let io_fired = Arc::new(AtomicBool::new(false));
-        let io_fired_w = io_fired.clone();
-        let io_fired_cb = io_fired.clone();
-        let res2 = with_fault_injector(
-            FaultInjector {
-                on_write_all: Some(Box::new(move |p, _buf, _so_far| {
-                    if p.file_name().is_some_and(|n| n == "f1.bin") {
-                        io_fired_w.store(true, Ordering::Release);
-                        return Some(Err(io::Error::new(
-                            io::ErrorKind::BrokenPipe,
-                            "real write failure",
-                        )));
-                    }
-                    None
-                })),
-                ..Default::default()
-            },
-            || {
-                let mut opts = ExtractOptions::new(&dest2);
-                opts.limits = crate::ExtractLimits {
-                    max_total_bytes: Some(limit),
-                    ..Default::default()
-                };
-                crate::formats::with_worker_threads(4, || {
-                    let mut cb = |_: Progress| !io_fired_cb.load(Ordering::Acquire);
-                    extract(&zip_path, &opts, &mut cb)
-                })
-            },
+        let mut opts = ExtractOptions::new(&dest2);
+        opts.limits.max_total_bytes = Some(limit);
+        crate::formats::test_hooks::assert_broken_pipe_before_cancel(
+            dest2.join("f1.bin"),
+            dest2.join("f2.bin"),
+            |cb| extract(&zip_path, &opts, cb),
         );
-        assert!(io_fired.load(Ordering::Acquire));
-        match res2 {
-            Err(Error::Io(ref e)) => assert_eq!(e.kind(), io::ErrorKind::BrokenPipe),
-            other => panic!("real BrokenPipe error must win over cancel, got {other:?}"),
-        }
         assert!(sum_dir_logical_len(&dest2) <= limit);
     }
 

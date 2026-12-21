@@ -912,6 +912,92 @@ pub(crate) mod test_hooks {
     static TEST_LOCK: Mutex<()> = Mutex::new(());
     static INJECTOR: Mutex<Option<Arc<FaultInjector>>> = Mutex::new(None);
 
+    /// Exercise the parallel extractor with a write failure followed by cancellation.
+    /// Keep the peer from consuming the shared byte budget before the failing write.
+    pub(crate) fn assert_broken_pipe_before_cancel(
+        target: std::path::PathBuf,
+        peer: std::path::PathBuf,
+        extract: impl FnOnce(crate::ProgressFn<'_>) -> crate::Result<crate::ExtractReport>,
+    ) {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::mpsc;
+        use std::time::Duration;
+
+        const TIMEOUT: Duration = Duration::from_secs(5);
+        let (progress, wait_progress) = mpsc::channel();
+        let (cleanup, wait_cleanup) = mpsc::channel();
+        let (release, wait_release) = mpsc::channel();
+        let wait_progress = Mutex::new(wait_progress);
+        let wait_release = Mutex::new(wait_release);
+        let cleanup = Mutex::new(cleanup);
+        let release = Mutex::new(release);
+        let io_fired = Arc::new(AtomicBool::new(false));
+        let injected = io_fired.clone();
+        let failed_path = target.clone();
+        let injector = FaultInjector {
+            before_prealloc: Some(Box::new(move |path| {
+                if path == peer {
+                    wait_release
+                        .lock()
+                        .unwrap()
+                        .recv_timeout(TIMEOUT)
+                        .expect("peer timed out waiting for failed write cleanup");
+                }
+            })),
+            on_write_all: Some(Box::new(move |path, _, _| {
+                if path != target {
+                    return None;
+                }
+                // Without a callback already in flight the workers may exit
+                // before the progress loop ever has a chance to cancel.
+                wait_progress
+                    .lock()
+                    .unwrap()
+                    .recv_timeout(TIMEOUT)
+                    .expect("write timed out waiting for progress callback");
+                injected.store(true, Ordering::Release);
+                Some(Err(io::Error::new(
+                    io::ErrorKind::BrokenPipe,
+                    "real write failure",
+                )))
+            })),
+            on_remove: Some(Box::new(move |path| {
+                if path == failed_path {
+                    // Both extractors record the primary error before cleanup.
+                    let _ = cleanup.lock().unwrap().send(());
+                    let _ = release.lock().unwrap().send(());
+                }
+                None
+            })),
+            ..Default::default()
+        };
+        let mut cancelled = false;
+        let result = with_fault_injector(injector, || {
+            super::with_worker_threads(4, || {
+                extract(&mut |_| {
+                    let _ = progress.send(());
+                    wait_cleanup
+                        .recv_timeout(TIMEOUT)
+                        .expect("progress timed out waiting for failed write cleanup");
+                    cancelled = true;
+                    false
+                })
+            })
+        });
+        assert!(
+            io_fired.load(Ordering::Acquire),
+            "write hook did not fire: {result:?}"
+        );
+        assert!(
+            cancelled,
+            "progress never requested cancellation: {result:?}"
+        );
+        match result {
+            Err(crate::Error::Io(e)) => assert_eq!(e.kind(), io::ErrorKind::BrokenPipe),
+            other => panic!("real BrokenPipe error must win over cancel, got {other:?}"),
+        }
+    }
+
     pub(crate) fn with_fault_injector<R>(injector: FaultInjector, f: impl FnOnce() -> R) -> R {
         let _serial: MutexGuard<'_, ()> = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         struct Reset;
