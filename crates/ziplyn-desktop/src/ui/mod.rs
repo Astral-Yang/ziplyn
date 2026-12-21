@@ -707,6 +707,11 @@ pub fn render_status_bar(app: &mut ZiplynApp, ui: &mut Ui<'_>) {
                 {
                     reveal_clicked = true;
                 }
+
+                ui.text(format!("v{}", crate::updates::CURRENT))
+                    .muted()
+                    .text_sm()
+                    .tabular_nums(true);
             }
         });
 
