@@ -18,7 +18,8 @@ inc=$(realpath "$(dirname "$kernel")/../include")
 for h in PowrProf.h Wbemidl.h; do ln -sf "$inc/${h,,}" "$work/include/$h"; done
 export CC_x86_64_pc_windows_gnu=x86_64-w64-mingw32-gcc CXX_x86_64_pc_windows_gnu=x86_64-w64-mingw32-g++ AR_x86_64_pc_windows_gnu=x86_64-w64-mingw32-ar
 export CXXFLAGS_x86_64_pc_windows_gnu="-I$work/include"
-x86_64-w64-mingw32-g++ -O2 -std=c++14 -DRAR_SMP -DRARDLL -I"$work/include" -c "$rar/vendor/unrar/isnt.cpp" -o "$work/isnt.o"
+# Match UnRAR's os.hpp before MinGW headers supply their own defaults.
+x86_64-w64-mingw32-g++ -O2 -std=c++14 -D_WIN32_WINNT=_WIN32_WINNT_WINXP -DRARDLL -I"$work/include" -c "$rar/vendor/unrar/isnt.cpp" -o "$work/isnt.o"
 for lib in pthread winpthread stdc++ gcc_s; do file=$(x86_64-w64-mingw32-g++ -print-file-name=lib$lib.a); if [[ -f "$file" ]]; then ln -sf "$file" "$work/lib$lib.a"; fi; done
 cat > "$work/ziplyn-gcc" <<'EOF'
 #!/bin/sh

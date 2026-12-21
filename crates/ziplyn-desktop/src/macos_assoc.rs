@@ -1,4 +1,5 @@
-//! macOS default archive handler query and registration via `NSWorkspace` / `UTType` (macOS 12+).
+//! macOS default archive handler query, registration, and fallback restoration
+//! via `NSWorkspace` / `UTType` (macOS 12+).
 //!
 //! Kept in `ziplyn-desktop` so `ziplark-core` stays free of AppKit / GUI dependencies.
 //! Non-macOS targets compile only the pure extension/UTI metadata tables and helpers.
@@ -45,6 +46,15 @@ pub const COMMON_EXTENSIONS: &[&str] = &[
     ".zip", ".7z", ".rar", ".tar", ".gz", ".bz2", ".xz", ".zst", ".tgz", ".tbz2", ".txz",
 ];
 
+/// Outcome of applying macOS default archive handlers.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct ApplyReport {
+    /// One post-apply snapshot drives both the checkboxes and the explanation.
+    pub defaults: Vec<(&'static str, Option<bool>)>,
+    /// Unchecked formats still handled by Ziplyn, including shared content types.
+    pub unrevertable: Vec<&'static str>,
+}
+
 /// Return all 32 supported extension strings (dot-prefixed).
 pub fn all_extensions() -> Vec<&'static str> {
     EXTENSIONS.iter().map(|&(ext, _)| ext).collect()
@@ -58,246 +68,219 @@ pub fn uti_for_extension(ext: &str) -> Option<&'static str> {
         .map(|&(_, uti)| uti)
 }
 
+/// Preferred built-in macOS system application bundle ID to restore when a user
+/// unchecks a natively supported format.
+pub fn native_fallback_bundle_id(ext: &str) -> Option<&'static str> {
+    match ext.to_ascii_lowercase().as_str() {
+        ".zip" | ".tar" | ".gz" | ".bz2" | ".xz" | ".tgz" | ".tbz2" | ".txz" | ".cpio"
+        | ".cpgz" | ".xar" => Some("com.apple.archiveutility"),
+        ".iso" => Some("com.apple.DiskImageMounter"),
+        ".pkg" => Some("com.apple.installer"),
+        ".jar" => Some("com.apple.JarLauncher"),
+        _ => None,
+    }
+}
+
+// Prefer an imported subtype over a parent inferred from the extension (e.g.
+// a ZIP-based package). Never promote an extension to a broader declared type.
+#[cfg(any(target_os = "macos", test))]
+fn prefer_declared(dynamic: bool, declared_is_subtype: bool) -> bool {
+    dynamic || declared_is_subtype
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn changes_by_type(types: &[(&'static str, String)], selected: &[&str]) -> Vec<(usize, bool)> {
+    use std::collections::HashSet;
+    let mut seen = HashSet::new();
+    let mut plan = Vec::new();
+    // A checked extension always wins over unchecked aliases, regardless of order.
+    for checked in [true, false] {
+        for (index, (ext, id)) in types.iter().enumerate() {
+            if selected.iter().any(|s| s.eq_ignore_ascii_case(ext)) == checked
+                && seen.insert(id.to_ascii_lowercase())
+            {
+                plan.push((index, checked));
+            }
+        }
+    }
+    plan
+}
+
 #[cfg(target_os = "macos")]
 pub use macos::{defaults, set_defaults};
 
 #[cfg(target_os = "macos")]
 mod macos {
-    use super::{uti_for_extension, EXTENSIONS};
+    use super::{
+        changes_by_type, native_fallback_bundle_id, prefer_declared, ApplyReport, EXTENSIONS,
+    };
     use block2::RcBlock;
-    use objc2::rc::{autoreleasepool, Allocated, Retained};
-    use objc2::runtime::AnyObject;
-    use objc2::{class, msg_send};
-    use std::collections::HashSet;
-    use std::ffi::{c_char, c_void, CStr, OsString};
-    use std::os::unix::ffi::OsStringExt;
-    use std::path::{Path, PathBuf};
-    use std::sync::{mpsc, Mutex};
+    use objc2::rc::{autoreleasepool, Retained};
+    use objc2_app_kit::NSWorkspace;
+    use objc2_foundation::{NSBundle, NSError, NSString, NSURL};
+    use objc2_uniform_type_identifiers::UTType;
+    use std::sync::mpsc;
     use std::time::Duration;
 
-    const UTF8: usize = 4;
-
-    #[link(name = "AppKit", kind = "framework")]
-    extern "C" {}
-
-    #[link(name = "UniformTypeIdentifiers", kind = "framework")]
-    extern "C" {}
-
-    fn ns_string(text: &str) -> Option<Retained<AnyObject>> {
-        // SAFETY: `alloc` is initialized immediately with valid UTF-8 bytes and exact length.
-        unsafe {
-            let string: Allocated<AnyObject> = msg_send![class!(NSString), alloc];
-            let bytes = text.as_ptr().cast::<c_void>();
-            msg_send![string, initWithBytes: bytes, length: text.len(), encoding: UTF8]
-        }
-    }
-
-    /// # Safety
-    /// `ns` must be null or a valid `NSString *`.
-    unsafe fn rust_string(ns: *mut AnyObject) -> Option<String> {
-        if ns.is_null() {
+    fn main_app() -> Option<(Retained<NSURL>, Retained<NSString>)> {
+        let bundle = NSBundle::mainBundle();
+        let url = bundle.bundleURL();
+        if url.to_file_path()?.extension()? != "app" {
             return None;
         }
-        // SAFETY: Caller guarantees `ns` is a valid non-null `NSString *`.
-        unsafe {
-            let utf8: *const c_char = msg_send![ns, UTF8String];
-            (!utf8.is_null()).then(|| CStr::from_ptr(utf8).to_string_lossy().into_owned())
-        }
+        Some((url, bundle.bundleIdentifier()?))
     }
 
-    /// # Safety
-    /// `url` must be null or a valid file `NSURL *`.
-    unsafe fn url_path(url: *mut AnyObject) -> Option<PathBuf> {
-        if url.is_null() {
-            return None;
-        }
-        // SAFETY: Caller guarantees `url` is a valid non-null file `NSURL *`.
-        unsafe {
-            let raw: *const c_char = msg_send![url, fileSystemRepresentation];
-            if raw.is_null() {
-                return None;
+    fn bundle_id(url: &NSURL) -> Option<Retained<NSString>> {
+        NSBundle::bundleWithURL(url)?.bundleIdentifier()
+    }
+
+    // Read and write exactly the same type. The extension and Info.plist
+    // identifiers can resolve to unrelated handlers on the same machine.
+    fn content_type(ext: &str, uti: &str) -> Option<Retained<UTType>> {
+        let inferred =
+            UTType::typeWithFilenameExtension(&NSString::from_str(ext.trim_start_matches('.')));
+        let declared = UTType::typeWithIdentifier(&NSString::from_str(uti));
+        match (inferred, declared) {
+            (Some(found), Some(known))
+                if prefer_declared(found.isDynamic(), known.isSubtypeOfType(&found)) =>
+            {
+                Some(known)
             }
-            let bytes = CStr::from_ptr(raw).to_bytes();
-            (!bytes.is_empty()).then(|| PathBuf::from(OsString::from_vec(bytes.to_vec())))
+            (found, known) => found.or(known),
         }
     }
 
-    fn normalize_path(path: &Path) -> PathBuf {
-        std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
+    fn owned(workspace: &NSWorkspace, ty: &UTType, app_id: &NSString) -> bool {
+        workspace
+            .URLForApplicationToOpenContentType(ty)
+            .and_then(|url| bundle_id(&url))
+            .as_deref()
+            == Some(app_id)
     }
 
-    /// # Safety
-    /// Must run inside an `autoreleasepool`. Returns a borrowed `NSURL *` valid for the pool
-    /// lifetime along with its normalized path and whether the process has a bundle identifier.
-    unsafe fn main_app_bundle() -> Option<(*mut AnyObject, PathBuf, bool)> {
-        // SAFETY: `NSBundle.mainBundle` is safe to query from any thread on macOS.
-        unsafe {
-            let bundle: *mut AnyObject = msg_send![class!(NSBundle), mainBundle];
-            if bundle.is_null() {
-                return None;
+    fn fallback(
+        workspace: &NSWorkspace,
+        ext: &str,
+        ty: &UTType,
+        app_id: &NSString,
+    ) -> Option<Retained<NSURL>> {
+        if let Some(id) = native_fallback_bundle_id(ext) {
+            if let Some(url) =
+                workspace.URLForApplicationWithBundleIdentifier(&NSString::from_str(id))
+            {
+                if bundle_id(&url).is_some_and(|other| *other != *app_id) {
+                    return Some(url);
+                }
             }
-            let bundle_id: *mut AnyObject = msg_send![bundle, bundleIdentifier];
-            let has_id = !bundle_id.is_null();
-            let app_url: *mut AnyObject = msg_send![bundle, bundleURL];
-            let app_path = url_path(app_url)?;
-            Some((app_url, normalize_path(&app_path), has_id))
+        }
+        // Compare bundle IDs so a second copy of Ziplyn.app cannot be a fallback.
+        workspace
+            .URLsForApplicationsToOpenContentType(ty)
+            .to_vec()
+            .into_iter()
+            .find(|url| bundle_id(url).is_some_and(|other| *other != *app_id))
+    }
+
+    fn set_handler(
+        workspace: &NSWorkspace,
+        url: &NSURL,
+        ty: &UTType,
+        ext: &str,
+    ) -> Result<(), String> {
+        let (tx, rx) = mpsc::channel();
+        // The escaping block owns its sender. No borrowed Cocoa object crosses
+        // the channel, even if Launch Services calls back after the timeout.
+        let block = RcBlock::new(move |err: *mut NSError| {
+            // SAFETY: NSWorkspace passes nil or an NSError valid for this call.
+            let error = unsafe { err.as_ref() }.map(|e| e.localizedDescription().to_string());
+            let _ = tx.send(error);
+        });
+        workspace.setDefaultApplicationAtURL_toOpenContentType_completionHandler(
+            url,
+            ty,
+            Some(&block),
+        );
+        match rx.recv_timeout(Duration::from_secs(60)) {
+            Ok(None) => Ok(()),
+            Ok(Some(msg)) => Err(format!("{ext}: {msg}")),
+            Err(_) => Err(format!(
+                "{ext}: timed out waiting for macOS Launch Services"
+            )),
         }
     }
 
-    /// # Safety
-    /// Must run inside an `autoreleasepool`.
-    unsafe fn ut_type_for_extension(bare_ext: &str) -> *mut AnyObject {
-        let Some(ns_ext) = ns_string(bare_ext) else {
-            return std::ptr::null_mut();
-        };
-        // SAFETY: `UTType` is linked via UniformTypeIdentifiers.framework (macOS 12+).
-        unsafe { msg_send![class!(UTType), typeWithFilenameExtension: &*ns_ext] }
-    }
-
-    /// # Safety
-    /// Must run inside an `autoreleasepool`.
-    unsafe fn ut_type_for_identifier(uti: &str) -> *mut AnyObject {
-        let Some(ns_uti) = ns_string(uti) else {
-            return std::ptr::null_mut();
-        };
-        // SAFETY: `UTType` is linked via UniformTypeIdentifiers.framework (macOS 12+).
-        unsafe { msg_send![class!(UTType), typeWithIdentifier: &*ns_uti] }
-    }
-
-    /// # Safety
-    /// `ut_type` must be a valid non-null `UTType *`.
-    unsafe fn ut_type_identifier(ut_type: *mut AnyObject) -> Option<String> {
-        // SAFETY: Caller guarantees `ut_type` is a valid non-null `UTType *`.
-        unsafe {
-            let id: *mut AnyObject = msg_send![ut_type, identifier];
-            rust_string(id)
-        }
-    }
-
-    /// Query whether Ziplyn is currently the default macOS application for each archive format.
     pub fn defaults() -> Result<Vec<(&'static str, Option<bool>)>, String> {
         Ok(autoreleasepool(|_| {
-            // SAFETY: AppKit / UniformTypeIdentifiers queries inside an active autorelease pool.
-            unsafe {
-                let workspace: *mut AnyObject = msg_send![class!(NSWorkspace), sharedWorkspace];
-                if workspace.is_null() {
-                    return EXTENSIONS.iter().map(|&(ext, _)| (ext, None)).collect();
-                }
-                let self_app = main_app_bundle()
-                    .filter(|(_, path, has_id)| {
-                        *has_id && path.extension().and_then(|e| e.to_str()) == Some("app")
-                    })
-                    .map(|(_, path, _)| path);
-
-                EXTENSIONS
-                    .iter()
-                    .map(|&(ext, uti)| {
-                        let Some(self_path) = self_app.as_deref() else {
-                            return (ext, None);
-                        };
-                        let bare = ext.trim_start_matches('.');
-                        let mut ut_type = ut_type_for_extension(bare);
-                        if ut_type.is_null() {
-                            ut_type = ut_type_for_identifier(uti);
-                        }
-                        if ut_type.is_null() {
-                            return (ext, None);
-                        }
-                        let handler_url: *mut AnyObject =
-                            msg_send![workspace, URLForApplicationToOpenContentType: ut_type];
-                        let is_default = url_path(handler_url)
-                            .is_some_and(|handler| normalize_path(&handler) == self_path);
-                        (ext, Some(is_default))
-                    })
-                    .collect()
-            }
+            let Some((_, app_id)) = main_app() else {
+                return EXTENSIONS.iter().map(|&(ext, _)| (ext, None)).collect();
+            };
+            let workspace = NSWorkspace::sharedWorkspace();
+            EXTENSIONS
+                .iter()
+                .map(|&(ext, uti)| {
+                    let state = content_type(ext, uti).map(|ty| owned(&workspace, &ty, &app_id));
+                    (ext, state)
+                })
+                .collect()
         }))
     }
 
-    /// Set Ziplyn.app as the default macOS handler for all selected archive extensions.
-    pub fn set_defaults(selected: &[&str]) -> Result<(), String> {
-        if selected.is_empty() {
-            return Ok(());
-        }
+    pub fn set_defaults(selected: &[&str]) -> Result<ApplyReport, String> {
         autoreleasepool(|_| {
-            // SAFETY: AppKit / UniformTypeIdentifiers calls inside an active autorelease pool.
-            unsafe {
-                let (app_url, app_path, has_id) = main_app_bundle()
-                    .ok_or_else(|| "Cannot determine Ziplyn.app bundle path.".to_string())?;
-                if !has_id || app_path.extension().and_then(|e| e.to_str()) != Some("app") {
-                    return Err(
-                        "Setting default apps on macOS requires running Ziplyn.app.".to_string()
-                    );
-                }
-                let workspace: *mut AnyObject = msg_send![class!(NSWorkspace), sharedWorkspace];
-                if workspace.is_null() {
-                    return Err("NSWorkspace is unavailable.".to_string());
-                }
-
-                let mut seen_ids = HashSet::new();
-                let mut errors = Vec::new();
-                for &ext in selected {
-                    let bare = ext.trim_start_matches('.');
-                    let mut targets = Vec::with_capacity(2);
-                    let by_ext = ut_type_for_extension(bare);
-                    if !by_ext.is_null() {
-                        targets.push(by_ext);
-                    }
-                    if let Some(uti) = uti_for_extension(ext) {
-                        let by_id = ut_type_for_identifier(uti);
-                        if !by_id.is_null() {
-                            targets.push(by_id);
-                        }
-                    }
-                    if targets.is_empty() {
-                        errors.push(format!("{ext}: unknown content type"));
-                        continue;
-                    }
-                    for ut_type in targets {
-                        if let Some(id) = ut_type_identifier(ut_type) {
-                            if !seen_ids.insert(id) {
-                                continue;
-                            }
-                        }
-                        let (tx, rx) = mpsc::channel::<Option<String>>();
-                        let tx = Mutex::new(tx);
-                        let block = RcBlock::new(move |err: *mut AnyObject| {
-                            let msg = if err.is_null() {
-                                None
-                            } else {
-                                // SAFETY: `err` is a valid non-null `NSError *` for this callback.
-                                let desc: *mut AnyObject = msg_send![err, localizedDescription];
-                                rust_string(desc).or_else(|| {
-                                    Some("Failed to set default application".to_string())
-                                })
-                            };
-                            if let Ok(sender) = tx.lock() {
-                                let _ = sender.send(msg);
-                            }
-                        });
-                        let (): () = msg_send![
-                            workspace,
-                            setDefaultApplicationAtURL: app_url,
-                            toOpenContentType: ut_type,
-                            completionHandler: &*block
-                        ];
-                        match rx.recv_timeout(Duration::from_secs(10)) {
-                            Ok(None) => {}
-                            Ok(Some(msg)) => errors.push(format!("{ext}: {msg}")),
-                            Err(_) => {
-                                errors.push(format!(
-                                    "{ext}: timed out waiting for macOS Launch Services"
-                                ));
-                            }
-                        }
-                    }
-                }
-                if errors.is_empty() {
-                    Ok(())
-                } else {
-                    Err(errors.join("; "))
+            let (url, app_id) = main_app().ok_or_else(|| {
+                "Setting default apps on macOS requires running Ziplyn.app.".to_owned()
+            })?;
+            let workspace = NSWorkspace::sharedWorkspace();
+            let mut types = Vec::new();
+            let mut keys = Vec::new();
+            for &(ext, uti) in EXTENSIONS {
+                if let Some(ty) = content_type(ext, uti) {
+                    keys.push((ext, ty.identifier().to_string()));
+                    types.push(ty);
+                } else if selected.iter().any(|s| s.eq_ignore_ascii_case(ext)) {
+                    return Err(format!("{ext}: unknown content type"));
                 }
             }
+            let plan = changes_by_type(&keys, selected);
+            for &(index, checked) in &plan {
+                let ty = &types[index];
+                let ext = keys[index].0;
+                let is_ours = owned(&workspace, ty, &app_id);
+                if checked {
+                    // Pin inherited defaults before releasing an unchecked parent.
+                    if !is_ours
+                        || plan
+                            .iter()
+                            .any(|&(i, keep)| !keep && ty.isSubtypeOfType(&types[i]))
+                    {
+                        set_handler(&workspace, &url, ty, ext)?;
+                    }
+                } else if is_ours {
+                    if let Some(other) = fallback(&workspace, ext, ty, &app_id) {
+                        set_handler(&workspace, &other, ty, ext)?;
+                    }
+                }
+            }
+            // Recheck after both passes. A shared UTI or inherited handler may
+            // still resolve to Ziplyn even if another assignment succeeded.
+            let defaults = defaults()?;
+            let mut unrevertable = Vec::new();
+            for &(ext, state) in &defaults {
+                if selected.iter().any(|s| s.eq_ignore_ascii_case(ext)) {
+                    if state != Some(true) {
+                        return Err(format!(
+                            "{ext}: macOS did not apply the new default application"
+                        ));
+                    }
+                } else if state == Some(true) {
+                    unrevertable.push(ext);
+                }
+            }
+            Ok(ApplyReport {
+                defaults,
+                unrevertable,
+            })
         })
     }
 }
@@ -331,5 +314,53 @@ mod tests {
                 "common extension missing from EXTENSIONS: {common}"
             );
         }
+    }
+
+    #[test]
+    fn selected_aliases_win_and_are_written_once() {
+        let types = vec![
+            (".zip", "public.zip-archive".to_owned()),
+            (".whl", "PUBLIC.ZIP-ARCHIVE".to_owned()),
+            (".tar", "public.tar-archive".to_owned()),
+        ];
+        assert_eq!(changes_by_type(&types, &[".WHL"]), [(1, true), (2, false)]);
+        assert_eq!(changes_by_type(&types, &[]), [(0, false), (2, false)]);
+        assert_eq!(
+            changes_by_type(&types, &[".zip", ".whl"]),
+            [(0, true), (2, false)]
+        );
+    }
+
+    #[test]
+    fn inferred_type_is_replaced_only_for_dynamic_types_or_more_specific_declarations() {
+        assert!(prefer_declared(true, false));
+        assert!(prefer_declared(false, true));
+        assert!(!prefer_declared(false, false));
+    }
+
+    #[test]
+    fn native_fallbacks_cover_builtin_macos_formats() {
+        for ext in [
+            ".zip", ".tar", ".gz", ".bz2", ".xz", ".tgz", ".tbz2", ".txz", ".cpio", ".cpgz", ".xar",
+        ] {
+            assert_eq!(
+                native_fallback_bundle_id(ext),
+                Some("com.apple.archiveutility")
+            );
+        }
+        assert_eq!(
+            native_fallback_bundle_id(".iso"),
+            Some("com.apple.DiskImageMounter")
+        );
+        assert_eq!(
+            native_fallback_bundle_id(".pkg"),
+            Some("com.apple.installer")
+        );
+        assert_eq!(
+            native_fallback_bundle_id(".jar"),
+            Some("com.apple.JarLauncher")
+        );
+        assert_eq!(native_fallback_bundle_id(".7z"), None);
+        assert_eq!(native_fallback_bundle_id(".rar"), None);
     }
 }

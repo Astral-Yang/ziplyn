@@ -958,7 +958,7 @@ pub fn remove(
             .filter(|e| selector.matches(&e.path))
             .map(|e| e.path.clone())
             .collect();
-        matched_paths.sort_by(|a, b| b.len().cmp(&a.len()));
+        matched_paths.sort_by_key(|path| std::cmp::Reverse(path.len()));
 
         for rel in &matched_paths {
             if let Ok(target) = formats::safe_join(&stage, rel) {

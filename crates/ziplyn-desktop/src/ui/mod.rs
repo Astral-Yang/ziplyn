@@ -68,6 +68,29 @@ pub fn any_modal_open(ui: &Ui<'_>) -> bool {
     .any(|k| ui.is_dialog_open(k))
 }
 
+#[cfg(any(target_os = "macos", test))]
+fn mac_header_height(native: f32, center: Option<f32>, control: f32) -> f32 {
+    if native <= 0.0 {
+        // Full screen and headless windows have no visible title bar.
+        return 42.0_f32.max(control);
+    }
+    let height = center
+        .filter(|&y| y > 0.0 && y <= native)
+        .map_or(native, |y| 2.0 * y);
+    height.max(control)
+}
+
+#[cfg(test)]
+#[test]
+fn mac_header_follows_native_buttons_and_keeps_controls_visible() {
+    assert_eq!(mac_header_height(28.0, Some(14.0), 24.0), 28.0);
+    assert_eq!(mac_header_height(36.0, Some(16.5), 24.0), 33.0);
+    assert_eq!(mac_header_height(22.0, Some(11.0), 24.0), 24.0);
+    assert_eq!(mac_header_height(28.0, None, 24.0), 28.0);
+    assert_eq!(mac_header_height(28.0, Some(800.0), 24.0), 28.0);
+    assert_eq!(mac_header_height(0.0, None, 24.0), 42.0);
+}
+
 /// Compact unified top bar / integrated title bar:
 /// - Windows: single-row 42px integrated title bar (`decorations = false`, CPUI DWM sizing frame,
 ///   draggable empty space, native double-click maximize/restore, Snap Layouts via `maximize_button()`,
@@ -150,9 +173,15 @@ pub fn render_header(app: &mut ZiplynApp, ui: &mut Ui<'_>) {
         #[cfg(target_os = "macos")]
         {
             let insets = ui.title_bar_insets();
+            let center = if insets.left > 0.0 {
+                crate::platform::traffic_light_center(ui)
+            } else {
+                None
+            };
+            let height = mac_header_height(insets.height, center, t.control_height_sm);
             ui.row()
                 .w_fill()
-                .h(insets.height.max(42.0))
+                .h(height)
                 .pl(insets.left.max(12.0))
                 .pr(insets.right.max(12.0))
                 .gap(6)

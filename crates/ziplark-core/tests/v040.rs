@@ -9,7 +9,7 @@ use flate2::write::{DeflateEncoder, GzEncoder};
 use flate2::Compression;
 use std::fs;
 use std::io::Write;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use ziplark_core::*;
 
 fn tmp(name: &str) -> PathBuf {
@@ -59,14 +59,14 @@ fn read_entry_works_across_formats_with_offset_and_truncation() {
     }
 
     // Also verify RAR & ISO fixtures can be read in-memory without touching disk
-    let rar = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/sample.rar");
+    let rar = PathBuf::from("tests/fixtures/sample.rar");
     let rar_info = list(&rar, &ListOptions::default()).unwrap();
     let first_rar_file = rar_info.entries.iter().find(|e| !e.is_dir).unwrap();
     let rar_read = read_entry(&rar, &first_rar_file.path, &ReadOptions::default()).unwrap();
     assert_eq!(rar_read.bytes.len() as u64, first_rar_file.size);
     assert!(!rar_read.truncated);
 
-    let iso = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/sample.iso");
+    let iso = PathBuf::from("tests/fixtures/sample.iso");
     let iso_info = list(&iso, &ListOptions::default()).unwrap();
     let first_iso_file = iso_info.entries.iter().find(|e| !e.is_dir).unwrap();
     let iso_read = read_entry(&iso, &first_iso_file.path, &ReadOptions::default()).unwrap();

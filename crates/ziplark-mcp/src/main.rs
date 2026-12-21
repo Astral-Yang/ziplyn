@@ -1056,9 +1056,7 @@ mod tests {
     }
 
     fn fixture(name: &str) -> PathBuf {
-        Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../ziplark-core/tests/fixtures")
-            .join(name)
+        Path::new("../ziplark-core/tests/fixtures").join(name)
     }
 
     fn call(name: &str, args: Value) -> Value {

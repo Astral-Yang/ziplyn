@@ -67,7 +67,7 @@ pub fn detect(path: &Path) -> Option<Format> {
         if lname.ends_with(".cpio.gz") || lname.ends_with(".cpgz") {
             return Some(Format::Cpio);
         }
-        return Some(if is_tar_name(&lname, "gz") {
+        return Some(if is_tar_name(lname, "gz") {
             Format::TarGz
         } else {
             Format::Gz
@@ -77,7 +77,7 @@ pub fn detect(path: &Path) -> Option<Format> {
         if lname.ends_with(".cpio.bz2") {
             return Some(Format::Cpio);
         }
-        return Some(if is_tar_name(&lname, "bz2") {
+        return Some(if is_tar_name(lname, "bz2") {
             Format::TarBz2
         } else {
             Format::Bz2
@@ -87,7 +87,7 @@ pub fn detect(path: &Path) -> Option<Format> {
         if lname.ends_with(".cpio.xz") {
             return Some(Format::Cpio);
         }
-        return Some(if is_tar_name(&lname, "xz") {
+        return Some(if is_tar_name(lname, "xz") {
             Format::TarXz
         } else {
             Format::Xz
@@ -97,7 +97,7 @@ pub fn detect(path: &Path) -> Option<Format> {
         if lname.ends_with(".cpio.zst") {
             return Some(Format::Cpio);
         }
-        return Some(if is_tar_name(&lname, "zst") {
+        return Some(if is_tar_name(lname, "zst") {
             Format::TarZst
         } else {
             Format::Zst
@@ -107,7 +107,7 @@ pub fn detect(path: &Path) -> Option<Format> {
         if lname.ends_with(".cpio.lz4") {
             return Some(Format::Cpio);
         }
-        return Some(if is_tar_name(&lname, "lz4") {
+        return Some(if is_tar_name(lname, "lz4") {
             Format::TarLz4
         } else {
             Format::Lz4
@@ -340,9 +340,7 @@ mod tests {
     use super::*;
 
     fn fixture(name: &str) -> std::path::PathBuf {
-        Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("tests/fixtures")
-            .join(name)
+        Path::new("tests/fixtures").join(name)
     }
 
     #[test]

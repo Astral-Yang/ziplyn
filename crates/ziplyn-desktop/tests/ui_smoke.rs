@@ -560,13 +560,45 @@ fn sidebar_tree_and_settings_layout() {
         "Safety Limits section should be removed from Settings"
     );
 
+    #[cfg(any(windows, target_os = "macos", target_os = "linux"))]
+    {
+        #[cfg(windows)]
+        let editable = ziplark_core::shell::windows::package_family().is_none();
+        #[cfg(not(windows))]
+        let editable = true;
+        for _ in 0..200 {
+            if harness.find(Role::Label, "正在更新…").is_none() {
+                break;
+            }
+            harness.frame();
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert!(harness.find(Role::Label, "文件关联").is_some());
+        assert!(harness.find(Role::Button, "刷新").is_some());
+        for label in ["常用格式", "全选", "清空"] {
+            assert_eq!(
+                harness.find(Role::Button, label).is_some(),
+                editable,
+                "{label}"
+            );
+        }
+    }
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    {
+        assert!(harness.find(Role::Button, "应用").is_some());
+        assert!(harness.find(Role::Button, "应用注册").is_none());
+        assert!(harness.find(Role::Button, "系统默认应用…").is_none());
+        for ext in ziplyn_desktop::macos_assoc::all_extensions() {
+            assert!(harness.find(Role::CheckBox, ext).is_some(), "{ext}");
+        }
+    }
     #[cfg(windows)]
     {
-        assert!(harness.find(Role::Label, "文件关联").is_some());
-        assert!(harness.find(Role::Button, "常用格式").is_some());
-        assert!(harness.find(Role::Button, "应用注册").is_some());
+        let family = ziplark_core::shell::windows::package_family();
+        println!("Windows package: {family:?}");
+        let packaged = family.is_some();
+        assert_eq!(harness.find(Role::Button, "应用注册").is_some(), !packaged);
         assert!(harness.find(Role::Button, "系统默认应用…").is_some());
-        assert!(harness.find(Role::Button, "刷新").is_some());
         let defaults = ziplark_core::shell::windows::defaults().unwrap();
         let count = defaults
             .iter()
@@ -574,6 +606,22 @@ fn sidebar_tree_and_settings_layout() {
             .count();
         let label = format!("默认打开 {count}/{}", defaults.len());
         assert!(harness.find(Role::Label, &label).is_some(), "{label}");
+        for (ext, state) in defaults {
+            let suffix = match state {
+                Some(true) => " ✓",
+                None => " ?",
+                Some(false) => "",
+            };
+            let checkbox = format!("{ext}{suffix}");
+            assert_eq!(
+                harness.find(Role::CheckBox, &checkbox).is_some(),
+                !packaged,
+                "{checkbox}"
+            );
+            if packaged {
+                assert!(harness.find(Role::Label, &checkbox).is_some(), "{checkbox}");
+            }
+        }
     }
 
     if let Ok(out_dir) = std::env::var("ZIPLYN_DUMP_SHOTS") {

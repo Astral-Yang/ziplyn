@@ -84,9 +84,6 @@ const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
 /// Returns `true` if `md` represents a symbolic link or (on Windows) any NTFS
 /// reparse point (directory junction / mount point / symlink).
 pub fn is_symlink_or_reparse(md: &Metadata) -> bool {
-    if md.file_type().is_symlink() {
-        return true;
-    }
     #[cfg(windows)]
     {
         use std::os::windows::fs::MetadataExt;
@@ -94,7 +91,7 @@ pub fn is_symlink_or_reparse(md: &Metadata) -> bool {
             return true;
         }
     }
-    false
+    md.file_type().is_symlink()
 }
 
 /// Runtime extraction budget enforcing [`ExtractLimits`] across all backends.

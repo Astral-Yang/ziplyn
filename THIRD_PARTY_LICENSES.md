@@ -106,12 +106,12 @@ The following third-party crates appear in Ziplyn's resolved dependency graph
 `foldhash 0.1.5`, `foldhash 0.2.0`, `zlib-rs 0.6.7`
 
 **Zlib OR Apache-2.0 OR MIT**
-`bytemuck 1.25.0`, `bytemuck_derive 1.12.1`, `dispatch2 0.3.1`, `objc2-core-foundation 0.3.2`, `objc2-core-graphics 0.3.2`, `objc2-core-text 0.3.2`, `objc2-io-surface 0.3.2`, `objc2-quartz-core 0.3.2`
+`bytemuck 1.25.0`, `bytemuck_derive 1.12.1`, `dispatch2 0.3.1`, `objc2-app-kit 0.3.2`, `objc2-core-foundation 0.3.2`, `objc2-core-graphics 0.3.2`, `objc2-core-text 0.3.2`, `objc2-io-surface 0.3.2`, `objc2-quartz-core 0.3.2`, `objc2-uniform-type-identifiers 0.3.2`
 
 **bzip2-1.0.6**
 `libbz2-rs-sys 0.2.5`
 
-_Total: 418 third-party crates (all permissive or Unicode/Zlib; zero WebView/Tauri/GPL dependencies)._
+_Total: 420 third-party crates (all permissive or Unicode/Zlib; zero WebView/Tauri/GPL dependencies)._
 
 ## Notes
 

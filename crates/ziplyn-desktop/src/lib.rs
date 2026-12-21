@@ -6,6 +6,7 @@ pub mod desktop;
 pub mod format;
 pub mod i18n;
 pub mod integration;
+pub mod linux_assoc;
 pub mod macos_assoc;
 pub mod macos_open;
 pub mod platform;

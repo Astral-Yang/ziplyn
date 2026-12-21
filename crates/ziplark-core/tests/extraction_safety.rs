@@ -293,6 +293,7 @@ fn rejects_windows_reserved_device_names_and_ads() {
             matches!(err, Err(Error::PathTraversal(_))),
             "expected '{bad}' to be refused, got {err:?}"
         );
+        sb.assert_nothing_escaped();
     }
 }
 

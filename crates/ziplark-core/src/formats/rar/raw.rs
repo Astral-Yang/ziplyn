@@ -874,8 +874,7 @@ mod platform {
     /// such. Everywhere else it is 32 bits and holds code points directly.
     #[cfg(windows)]
     pub fn wide_to_string(buf: &[sys::WCHAR]) -> String {
-        let units: Vec<u16> = buf.iter().map(|c| *c as u16).collect();
-        String::from_utf16_lossy(&units)
+        String::from_utf16_lossy(buf)
     }
 
     #[cfg(windows)]

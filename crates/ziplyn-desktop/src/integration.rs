@@ -1,5 +1,9 @@
 use crate::i18n::Lang;
-#[cfg(any(windows, target_os = "macos"))]
+#[cfg(target_os = "linux")]
+use crate::linux_assoc as assoc;
+#[cfg(target_os = "macos")]
+use crate::macos_assoc as assoc;
+#[cfg(any(windows, target_os = "macos", target_os = "linux"))]
 use std::collections::BTreeSet;
 use std::sync::mpsc::{self, Receiver};
 use ziplark_core::shell::{self, ShellStatus};
@@ -9,7 +13,7 @@ pub(crate) enum Action {
     Query,
     Install,
     Remove,
-    #[cfg(any(windows, target_os = "macos"))]
+    #[cfg(any(windows, target_os = "macos", target_os = "linux"))]
     ApplyAssociations(Vec<&'static str>),
     #[cfg(windows)]
     OpenSystemDefaults,
@@ -21,12 +25,14 @@ pub(crate) struct Integration {
     pub pending: Option<Receiver<WorkerResult>>,
     pub error: Option<String>,
     pub focused: bool,
-    #[cfg(any(windows, target_os = "macos"))]
+    #[cfg(any(windows, target_os = "macos", target_os = "linux"))]
     pub defaults: Vec<(&'static str, Option<bool>)>,
-    #[cfg(any(windows, target_os = "macos"))]
+    #[cfg(any(windows, target_os = "macos", target_os = "linux"))]
     pub selected_exts: BTreeSet<&'static str>,
-    #[cfg(any(windows, target_os = "macos"))]
-    pub dirty: bool,
+    #[cfg(any(windows, target_os = "macos", target_os = "linux"))]
+    registered: BTreeSet<&'static str>,
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    pub unrevertable: Vec<&'static str>,
     pub refresh_pending: bool,
     #[cfg(windows)]
     pub packaged: bool,
@@ -36,15 +42,31 @@ pub(crate) struct Integration {
 pub(crate) struct WorkerResult {
     status: Option<ShellStatus>,
     error: Option<String>,
-    #[cfg(any(windows, target_os = "macos"))]
+    #[cfg(any(windows, target_os = "macos", target_os = "linux"))]
     defaults: Vec<(&'static str, Option<bool>)>,
-    #[cfg(any(windows, target_os = "macos"))]
+    #[cfg(any(windows, target_os = "macos", target_os = "linux"))]
     registered: Vec<&'static str>,
+    #[cfg(any(windows, target_os = "macos", target_os = "linux"))]
+    applied: bool,
+    #[cfg(target_os = "macos")]
+    unrevertable: Vec<&'static str>,
     #[cfg(windows)]
     packaged: bool,
 }
 
 impl Integration {
+    #[cfg(any(windows, target_os = "macos", target_os = "linux"))]
+    pub fn dirty(&self) -> bool {
+        self.selected_exts != self.registered
+    }
+
+    #[cfg(any(windows, target_os = "macos", target_os = "linux"))]
+    pub fn edit_selection(&mut self) -> &mut BTreeSet<&'static str> {
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        self.unrevertable.clear();
+        &mut self.selected_exts
+    }
+
     pub fn start(&mut self, action: Action, lang: Lang, waker: Option<cpui::Waker>) {
         if self.pending.is_some() {
             self.refresh_pending |= matches!(action, Action::Query);
@@ -60,7 +82,9 @@ impl Integration {
             {
                 result.packaged = shell::windows::package_family().is_some();
             }
-            if crate::platform::is_sandboxed() {
+            #[cfg(any(windows, target_os = "macos", target_os = "linux"))]
+            let applying = matches!(action, Action::ApplyAssociations(_));
+            if cfg!(target_os = "macos") && crate::platform::is_sandboxed() {
                 result.status = Some(ShellStatus {
                     supported: false,
                     installed: false,
@@ -84,47 +108,67 @@ impl Integration {
                     }
                     #[cfg(target_os = "macos")]
                     Action::ApplyAssociations(exts) => {
-                        crate::macos_assoc::set_defaults(&exts).map_err(ziplark_core::Error::other)
+                        match crate::macos_assoc::set_defaults(&exts) {
+                            Ok(report) => {
+                                result.defaults = report.defaults;
+                                result.unrevertable = report.unrevertable;
+                                Ok(())
+                            }
+                            Err(e) => Err(ziplark_core::Error::other(e)),
+                        }
+                    }
+                    #[cfg(target_os = "linux")]
+                    Action::ApplyAssociations(exts) => {
+                        crate::linux_assoc::set_defaults(&exts).map_err(ziplark_core::Error::other)
                     }
                     #[cfg(windows)]
                     Action::OpenSystemDefaults => open_defaults(),
                 };
+                #[cfg(any(windows, target_os = "macos", target_os = "linux"))]
+                {
+                    result.applied = applying && op.is_ok();
+                }
                 result.error = op.err().map(|e| e.to_string());
                 match shell::status() {
                     Ok(s) => result.status = Some(s),
-                    Err(e) => result.error = Some(e.to_string()),
+                    Err(e) => {
+                        result.error.get_or_insert_with(|| e.to_string());
+                    }
                 }
                 #[cfg(windows)]
                 {
                     match shell::windows::defaults() {
                         Ok(v) => result.defaults = v,
-                        Err(e) => result.error = Some(e.to_string()),
+                        Err(e) => {
+                            result.error.get_or_insert_with(|| e.to_string());
+                        }
                     }
                     if result.packaged {
                         result.registered = shell::windows::EXTENSIONS.to_vec();
                     } else {
                         match shell::windows::registered_extensions() {
                             Ok(reg) => result.registered = reg,
-                            Err(e) => result.error = Some(e.to_string()),
-                        }
-                    }
-                }
-                #[cfg(target_os = "macos")]
-                {
-                    match crate::macos_assoc::defaults() {
-                        Ok(v) => {
-                            result.registered = v
-                                .iter()
-                                .filter_map(|&(ext, state)| (state == Some(true)).then_some(ext))
-                                .collect();
-                            result.defaults = v;
-                        }
-                        Err(e) => {
-                            if result.error.is_none() {
-                                result.error = Some(e);
+                            Err(e) => {
+                                result.error.get_or_insert_with(|| e.to_string());
                             }
                         }
                     }
+                }
+                #[cfg(any(target_os = "macos", target_os = "linux"))]
+                {
+                    if result.defaults.is_empty() {
+                        match assoc::defaults() {
+                            Ok(v) => result.defaults = v,
+                            Err(e) => {
+                                result.error.get_or_insert(e);
+                            }
+                        }
+                    }
+                    result.registered = result
+                        .defaults
+                        .iter()
+                        .filter_map(|&(ext, state)| (state == Some(true)).then_some(ext))
+                        .collect();
                 }
             }
             let _ = tx.send(result);
@@ -141,19 +185,47 @@ impl Integration {
                     self.pending = None;
                     self.status = result.status;
                     self.error = result.error;
+                    // An Apply already queried the platform. A focus event from a
+                    // system consent dialog must not immediately erase its report.
+                    if self.error.is_some() {
+                        self.refresh_pending = false;
+                    }
                     #[cfg(windows)]
                     {
-                        self.defaults = result.defaults;
                         self.packaged = result.packaged;
-                        if (!self.dirty || result.packaged) && self.error.is_none() {
-                            self.selected_exts = result.registered.into_iter().collect();
-                        }
                     }
-                    #[cfg(target_os = "macos")]
+                    #[cfg(any(windows, target_os = "macos", target_os = "linux"))]
                     {
                         self.defaults = result.defaults;
-                        if !self.dirty && self.error.is_none() {
-                            self.selected_exts = result.registered.into_iter().collect();
+                        if self.error.is_none() {
+                            let preserve_edits = self.dirty() && !result.applied;
+                            #[cfg(windows)]
+                            let preserve_edits = preserve_edits && !result.packaged;
+                            self.registered = result.registered.into_iter().collect();
+                            #[cfg(any(target_os = "macos", target_os = "linux"))]
+                            if result.applied {
+                                self.refresh_pending = false;
+                                #[cfg(target_os = "macos")]
+                                {
+                                    self.unrevertable = result.unrevertable;
+                                }
+                                #[cfg(target_os = "linux")]
+                                {
+                                    self.unrevertable = self
+                                        .selected_exts
+                                        .symmetric_difference(&self.registered)
+                                        .copied()
+                                        .collect();
+                                }
+                            } else {
+                                self.unrevertable.retain(|ext| {
+                                    self.registered.contains(ext)
+                                        == self.selected_exts.contains(ext)
+                                });
+                            }
+                            if !preserve_edits {
+                                self.selected_exts.clone_from(&self.registered);
+                            }
                         }
                     }
                 }
@@ -190,7 +262,7 @@ pub fn open_defaults() -> ziplark_core::Result<()> {
     ))
 }
 
-#[cfg(all(test, windows))]
+#[cfg(all(test, any(windows, target_os = "macos", target_os = "linux")))]
 mod tests {
     use super::*;
 
@@ -198,7 +270,7 @@ mod tests {
     fn refresh_updates_defaults_without_erasing_unsaved_choices() {
         let mut state = Integration::default();
         state.selected_exts.insert(".rar");
-        state.dirty = true;
+        assert!(state.dirty());
         let (tx, rx) = mpsc::channel();
         state.pending = Some(rx);
         state.start(Action::Query, Lang::En, None);
@@ -214,6 +286,84 @@ mod tests {
         assert_eq!(state.defaults, vec![(".zip", Some(true))]);
     }
 
+    fn deliver(state: &mut Integration, result: WorkerResult) {
+        let (tx, rx) = mpsc::channel();
+        state.pending = Some(rx);
+        tx.send(result).unwrap();
+        state.update();
+    }
+
+    #[test]
+    fn failed_apply_and_refresh_keep_edits_until_success_or_manual_undo() {
+        let mut state = Integration::default();
+        state.edit_selection().insert(".zip");
+        state.refresh_pending = true;
+        deliver(
+            &mut state,
+            WorkerResult {
+                error: Some("denied".into()),
+                ..Default::default()
+            },
+        );
+        assert!(state.dirty());
+        assert!(!state.refresh_pending);
+        deliver(&mut state, WorkerResult::default());
+        assert!(state.dirty());
+        state.edit_selection().clear();
+        assert!(!state.dirty());
+        state.edit_selection().insert(".zip");
+        deliver(
+            &mut state,
+            WorkerResult {
+                applied: true,
+                registered: vec![".zip"],
+                ..Default::default()
+            },
+        );
+        assert!(!state.dirty());
+        state.edit_selection().clear();
+        assert!(state.dirty());
+        deliver(
+            &mut state,
+            WorkerResult {
+                applied: true,
+                ..Default::default()
+            },
+        );
+        assert!(!state.dirty());
+        assert!(state.selected_exts.is_empty());
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn partial_restore_survives_focus_refresh_until_next_edit() {
+        let mut state = Integration::default();
+        let actual = || WorkerResult {
+            registered: vec![".rar"],
+            ..Default::default()
+        };
+        deliver(&mut state, actual());
+        state.edit_selection().clear();
+        deliver(
+            &mut state,
+            WorkerResult {
+                applied: true,
+                #[cfg(target_os = "macos")]
+                unrevertable: vec![".rar"],
+                ..actual()
+            },
+        );
+        assert_eq!(state.unrevertable, [".rar"]);
+        assert!(state.selected_exts.contains(".rar"));
+        assert!(!state.dirty());
+        deliver(&mut state, actual());
+        assert_eq!(state.unrevertable, [".rar"]);
+        state.edit_selection().insert(".zip");
+        assert!(state.unrevertable.is_empty());
+        assert!(state.dirty());
+    }
+
+    #[cfg(windows)]
     #[test]
     fn queries_actual_windows_handlers_without_changing_them() {
         let mut state = Integration::default();

@@ -43,6 +43,6 @@
 
 - [x] 根目录 `LICENSE` 保留上游 `Copyright (c) 2026 doaipm` 声明。
 - [x] 根目录维护 `NOTICE` 文件，满足 CPUI（Apache-2.0）及其他 Apache-2.0 依赖的 NOTICE 传递要求。
-- [x] 已于 P3 更新 `THIRD_PARTY_LICENSES.md` 以匹配移除 Tauri、引入 CPUI 后的精确 `Cargo.lock` 快照（418 个 crate，已彻底清除 `cssparser`/`selectors` 等 `MPL-2.0` 依赖）。
+- [x] 已于 P3 更新 `THIRD_PARTY_LICENSES.md` 以匹配移除 Tauri、引入 CPUI 后的精确 `Cargo.lock` 快照（420 个第三方 crate，含文件关联使用的 objc2 绑定，已彻底清除 `cssparser`/`selectors` 等 `MPL-2.0` 依赖）。
 - [x] 确认未包含任何 Winc（GPL-3.0）代码片段或资源文件。
 - [x] 在桌面端设置面板底部与项目文档中保留 MIT 声明、Ziplark/`ziplark-core` 致谢与 UnRAR 许可说明。

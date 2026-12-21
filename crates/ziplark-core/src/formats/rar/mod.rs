@@ -159,7 +159,7 @@ pub fn extract(path: &Path, opts: &ExtractOptions, progress: ProgressFn) -> Resu
         .entries
         .iter()
         .any(|e| !e.is_dir && selector.matches(&e.path) && e.encrypted);
-    if needs_pw && opts.password.as_deref().map_or(true, str::is_empty) {
+    if needs_pw && opts.password.as_deref().is_none_or(str::is_empty) {
         return Err(Error::PasswordRequired);
     }
 
@@ -211,9 +211,7 @@ pub fn extract(path: &Path, opts: &ExtractOptions, progress: ProgressFn) -> Resu
             continue;
         }
 
-        if let Err(e) = budget.record_entry(&entry.name) {
-            return Err(e);
-        }
+        budget.record_entry(&entry.name)?;
 
         // Nothing the guard rejects is handed to libunrar at all, so a refused
         // entry writes nothing and the archive stays usable.
@@ -375,7 +373,7 @@ fn cleanup_empty_ancestors(leaf: &Path, dest: &Path, remove_dest: bool) {
 pub fn test(path: &Path, opts: &ListOptions, progress: ProgressFn) -> Result<TestReport> {
     let first = first_volume(path);
     let info = list(&first, Format::Rar, opts)?;
-    if opts.password.as_deref().map_or(true, str::is_empty)
+    if opts.password.as_deref().is_none_or(str::is_empty)
         && info.entries.iter().any(|e| !e.is_dir && e.encrypted)
     {
         return Err(Error::PasswordRequired);

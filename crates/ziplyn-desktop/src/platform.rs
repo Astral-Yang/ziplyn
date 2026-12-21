@@ -156,6 +156,37 @@ pub fn is_sandboxed() -> bool {
     std::env::var_os("APP_SANDBOX_CONTAINER_ID").is_some()
 }
 
+/// Native traffic-light center in logical points from the top of this window's content.
+#[cfg(target_os = "macos")]
+pub(crate) fn traffic_light_center(ui: &cpui::Ui<'_>) -> Option<f32> {
+    use cpui::raw_window_handle::{HasWindowHandle, RawWindowHandle};
+    use objc2::MainThreadMarker;
+    use objc2_app_kit::{NSView, NSWindowButton};
+
+    MainThreadMarker::new()?;
+    let handle = ui.window_handle().ok()?;
+    let RawWindowHandle::AppKit(appkit) = handle.as_raw() else {
+        return None;
+    };
+    // SAFETY: CPUI borrows a live winit NSView for this frame on the main thread.
+    let view = unsafe { appkit.ns_view.cast::<NSView>().as_ref() };
+    let window = view.window()?;
+    let button = window.standardWindowButton(NSWindowButton::CloseButton)?;
+    if button.isHidden() {
+        return None;
+    }
+    // The button's frame is relative to the title bar, not the CPUI view.
+    let rect = view.convertRect_fromView(button.bounds(), Some(&button));
+    let bounds = view.bounds();
+    let mid = rect.origin.y + rect.size.height * 0.5 - bounds.origin.y;
+    let y = if view.isFlipped() {
+        mid
+    } else {
+        bounds.size.height - mid
+    };
+    Some(y as f32)
+}
+
 /// On Windows, ensure the top edge and top corners of a frameless (`decorations = false`)
 /// resizable window return `HTTOP` / `HTTOPLEFT` / `HTTOPRIGHT` when not maximized.
 ///

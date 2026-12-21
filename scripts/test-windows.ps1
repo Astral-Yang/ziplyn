@@ -85,7 +85,9 @@ try {
                 }
             }
         }
-        [void](Wait-ZiplynControl $main 'File associations')
+        foreach($control in 'File associations','Apply',('Windows Defaults'+[char]0x2026),'Refresh','Common','Select all','Clear'){
+            [void](Wait-ZiplynControl $main $control)
+        }
         (Wait-ZiplynControl $main 'Close').GetCurrentPattern([Windows.Automation.InvokePattern]::Pattern).Invoke()
         [void](Wait-ZiplynControl $main 'Browse')
     }

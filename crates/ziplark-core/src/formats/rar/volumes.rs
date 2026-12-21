@@ -30,7 +30,7 @@ enum Scheme {
 /// The name of one volume of a set, without its directory.
 fn volume_name(scheme: &Scheme, n: usize) -> Option<String> {
     match scheme {
-        Scheme::Single => (n == 0).then(|| String::new()),
+        Scheme::Single => (n == 0).then(String::new),
         Scheme::Numbered { stem, width } => {
             Some(format!("{stem}.part{:0width$}.rar", n + 1, width = *width))
         }

@@ -44,8 +44,6 @@ sevenz-rust2 = { version = "0.22", default-features = false, features = [
 # archives read out of bounds there, a failed entry destroys the handle, and its
 # struct layouts do not match the library's packed headers).
 unrar_sys = "0.5"
-# Wide strings for that C API — libunrar takes paths as wchar_t off Linux.
-widestring = "1"
 # Restoring file modification times on extract (already in the tree via tar)
 filetime = "0.2"
 # LZ4 frame format (.lz4 / .tar.lz4) — pure Rust, read + write
@@ -60,6 +58,10 @@ encoding_rs = "0.8"
 sha2 = "0.10"
 sha1 = "0.10"
 crc32fast = "1"
+
+# Match the wide-path backend in formats/rar/raw.rs.
+[target.'cfg(not(any(target_os = "linux", target_os = "netbsd")))'.dependencies]
+widestring = "1"
 
 # sysctl hw.memsize: a RAR 7 entry can need tens of gigabytes of dictionary to
 # unpack, and how much this machine has decides whether we let it try.

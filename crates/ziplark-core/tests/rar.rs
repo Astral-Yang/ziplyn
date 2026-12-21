@@ -11,9 +11,7 @@ use std::path::{Path, PathBuf};
 use ziplark_core::*;
 
 fn fixture(name: &str) -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("tests/fixtures")
-        .join(name)
+    Path::new("tests/fixtures").join(name)
 }
 
 fn tmp(name: &str) -> PathBuf {

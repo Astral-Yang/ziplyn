@@ -206,7 +206,7 @@ fn rejects_zip_slip() {
 
 #[test]
 fn rar_list_and_extract() {
-    let rar = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/sample.rar");
+    let rar = PathBuf::from("tests/fixtures/sample.rar");
     let info = list(&rar, &ListOptions::default()).unwrap();
     assert_eq!(info.format, Format::Rar);
     assert!(!info.entries.is_empty());
@@ -245,7 +245,7 @@ fn single_stream_lz4_roundtrip() {
 
 
 fn iso_extract_check(fixture: &str) {
-    let iso = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures").join(fixture);
+    let iso = Path::new("tests/fixtures").join(fixture);
     let info = list(&iso, &ListOptions::default()).unwrap();
     assert_eq!(info.format, Format::Iso, "{fixture}: detected format");
     assert!(info.entries.iter().any(|e| !e.is_dir), "{fixture}: should list files");
