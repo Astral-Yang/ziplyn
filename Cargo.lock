@@ -4177,6 +4177,7 @@ dependencies = [
 name = "ziplyn-desktop"
 version = "1.0.5"
 dependencies = [
+ "block2 0.6.2",
  "cpui",
  "cpui-desktop",
  "cpui-notify",

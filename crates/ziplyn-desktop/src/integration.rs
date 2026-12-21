@@ -1,5 +1,5 @@
 use crate::i18n::Lang;
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 use std::collections::BTreeSet;
 use std::sync::mpsc::{self, Receiver};
 use ziplark_core::shell::{self, ShellStatus};
@@ -9,7 +9,7 @@ pub(crate) enum Action {
     Query,
     Install,
     Remove,
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     ApplyAssociations(Vec<&'static str>),
     #[cfg(windows)]
     OpenSystemDefaults,
@@ -21,11 +21,11 @@ pub(crate) struct Integration {
     pub pending: Option<Receiver<WorkerResult>>,
     pub error: Option<String>,
     pub focused: bool,
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     pub defaults: Vec<(&'static str, Option<bool>)>,
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     pub selected_exts: BTreeSet<&'static str>,
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     pub dirty: bool,
     pub refresh_pending: bool,
     #[cfg(windows)]
@@ -36,9 +36,9 @@ pub(crate) struct Integration {
 pub(crate) struct WorkerResult {
     status: Option<ShellStatus>,
     error: Option<String>,
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     defaults: Vec<(&'static str, Option<bool>)>,
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     registered: Vec<&'static str>,
     #[cfg(windows)]
     packaged: bool,
@@ -82,6 +82,10 @@ impl Integration {
                     Action::ApplyAssociations(exts) => {
                         shell::windows::apply_associations(&exts).map(|_| ())
                     }
+                    #[cfg(target_os = "macos")]
+                    Action::ApplyAssociations(exts) => {
+                        crate::macos_assoc::set_defaults(&exts).map_err(ziplark_core::Error::other)
+                    }
                     #[cfg(windows)]
                     Action::OpenSystemDefaults => open_defaults(),
                 };
@@ -105,6 +109,23 @@ impl Integration {
                         }
                     }
                 }
+                #[cfg(target_os = "macos")]
+                {
+                    match crate::macos_assoc::defaults() {
+                        Ok(v) => {
+                            result.registered = v
+                                .iter()
+                                .filter_map(|&(ext, state)| (state == Some(true)).then_some(ext))
+                                .collect();
+                            result.defaults = v;
+                        }
+                        Err(e) => {
+                            if result.error.is_none() {
+                                result.error = Some(e);
+                            }
+                        }
+                    }
+                }
             }
             let _ = tx.send(result);
             if let Some(w) = waker {
@@ -125,6 +146,13 @@ impl Integration {
                         self.defaults = result.defaults;
                         self.packaged = result.packaged;
                         if (!self.dirty || result.packaged) && self.error.is_none() {
+                            self.selected_exts = result.registered.into_iter().collect();
+                        }
+                    }
+                    #[cfg(target_os = "macos")]
+                    {
+                        self.defaults = result.defaults;
+                        if !self.dirty && self.error.is_none() {
                             self.selected_exts = result.registered.into_iter().collect();
                         }
                     }

@@ -41,6 +41,65 @@ cbt x-cbt
 cpgz x-ziplyn-cpgz
 """.strip().splitlines())
 
+MACOS_UTI = {
+    "zip": "public.zip-archive",
+    "7z": "org.7-zip.7-zip-archive",
+    "rar": "com.rarlab.rar-archive",
+    "tar": "public.tar-archive",
+    "gz": "org.gnu.gnu-zip-archive",
+    "bz2": "public.bzip2-archive",
+    "xz": "org.tukaani.xz-archive",
+    "zst": "org.zstd.zstd-archive",
+    "lz4": "org.lz4.lz4-archive",
+    "tgz": "org.gnu.gnu-zip-tar-archive",
+    "tbz2": "org.bzip.bzip2-tar-archive",
+    "txz": "org.tukaani.xz-tar-archive",
+    "tzst": "org.zstd.zstd-tar-archive",
+    "tlz4": "org.lz4.lz4-tar-archive",
+    "iso": "public.iso-image",
+    "deb": "org.debian.deb-archive",
+    "rpm": "org.rpm.rpm-archive",
+    "cpio": "public.cpio-archive",
+    "ar": "public.ar-archive",
+    "cab": "com.microsoft.cab-archive",
+    "xar": "com.apple.xar-archive",
+    "pkg": "com.apple.installer-package-archive",
+    "jar": "com.sun.java-archive",
+    "apk": "com.android.package-archive",
+    "whl": "org.python.wheel",
+    "nupkg": "org.nuget.package",
+    "crx": "com.google.chrome.extension",
+    "cbz": "public.cbz-archive",
+    "cbr": "public.cbr-archive",
+    "cb7": "public.cb7-archive",
+    "cbt": "public.cbt-archive",
+    "cpgz": "com.apple.bom-compressed-cpio",
+}
+
+MACOS_IMPORTED_CONFORMS = {
+    "7z": ["public.archive", "public.data"],
+    "rar": ["public.archive", "public.data"],
+    "xz": ["public.archive", "public.data"],
+    "zst": ["public.archive", "public.data"],
+    "lz4": ["public.archive", "public.data"],
+    "tbz2": ["public.archive", "public.data"],
+    "txz": ["public.archive", "public.data"],
+    "tzst": ["public.archive", "public.data"],
+    "tlz4": ["public.archive", "public.data"],
+    "deb": ["public.archive", "public.data"],
+    "rpm": ["public.archive", "public.data"],
+    "ar": ["public.archive", "public.data"],
+    "cab": ["public.archive", "public.data"],
+    "apk": ["public.zip-archive", "public.data"],
+    "whl": ["public.zip-archive", "public.data"],
+    "nupkg": ["public.zip-archive", "public.data"],
+    "crx": ["public.archive", "public.data"],
+    "cbz": ["public.zip-archive", "public.data"],
+    "cbr": ["public.archive", "public.data"],
+    "cb7": ["public.archive", "public.data"],
+    "cbt": ["public.tar-archive", "public.data"],
+}
+
 
 def frames(ext):
     data = (ROOT / f"icons/files/{ext}.ico").read_bytes()
@@ -60,6 +119,7 @@ def macos(contents):
     path = contents / "Info.plist"
     info = plistlib.loads(path.read_bytes())
     docs = []
+    imported = []
     for ext in MIME:
         images = frames(ext)
         body = bytearray()
@@ -69,10 +129,26 @@ def macos(contents):
         name = f"ziplyn-{ext}.icns"
         (contents / "Resources" / name).write_bytes(
             struct.pack(">4sI", b"icns", len(body) + 8) + body)
-        docs.append(dict(CFBundleTypeName=f"{ext.upper()} Archive",
+        uti = MACOS_UTI[ext]
+        type_name = f"{ext.upper()} Archive"
+        docs.append(dict(CFBundleTypeName=type_name,
                          CFBundleTypeRole="Editor", LSHandlerRank="Alternate",
-                         CFBundleTypeExtensions=[ext], CFBundleTypeIconFile=name))
+                         CFBundleTypeExtensions=[ext],
+                         LSItemContentTypes=[uti],
+                         CFBundleTypeIconFile=name))
+        if ext in MACOS_IMPORTED_CONFORMS:
+            imported.append(dict(
+                UTTypeIdentifier=uti,
+                UTTypeDescription=type_name,
+                UTTypeConformsTo=MACOS_IMPORTED_CONFORMS[ext],
+                UTTypeIconFile=name,
+                UTTypeTagSpecification={
+                    "public.filename-extension": [ext],
+                    "public.mime-type": [f"application/{MIME[ext]}"],
+                },
+            ))
     info["CFBundleDocumentTypes"] = docs
+    info["UTImportedTypeDeclarations"] = imported
     path.write_bytes(plistlib.dumps(info, sort_keys=False))
 
 

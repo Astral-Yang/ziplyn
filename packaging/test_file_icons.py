@@ -7,7 +7,7 @@ import unittest
 from pathlib import Path
 
 import xml.etree.ElementTree as ET
-from file_icons import MIME, ROOT, frames, linux, macos, msix
+from file_icons import MACOS_IMPORTED_CONFORMS, MACOS_UTI, MIME, ROOT, frames, linux, macos, msix
 
 
 class FileIcons(unittest.TestCase):
@@ -62,11 +62,25 @@ class FileIcons(unittest.TestCase):
             (out / "Info.plist").write_bytes((ROOT / "macos/Info.plist").read_bytes())
             macos(out)
             linux(out)
-            docs = plistlib.loads((out / "Info.plist").read_bytes())["CFBundleDocumentTypes"]
+            info = plistlib.loads((out / "Info.plist").read_bytes())
+            docs = info["CFBundleDocumentTypes"]
             icons = {d["CFBundleTypeExtensions"][0]: d["CFBundleTypeIconFile"] for d in docs}
+            doc_utis = {d["CFBundleTypeExtensions"][0]: d["LSItemContentTypes"] for d in docs}
+            imported = {d["UTTypeIdentifier"]: d for d in info["UTImportedTypeDeclarations"]}
+            self.assertEqual(set(MACOS_UTI), set(MIME))
+            self.assertEqual(len(imported), len(MACOS_IMPORTED_CONFORMS))
+            macos_assoc = (crates / "ziplyn-desktop/src/macos_assoc.rs").read_text(encoding="utf8")
+            assoc_pairs = dict(re.findall(r'\("\.(\w+)",\s*"([^"]+)"\)', macos_assoc))
+            self.assertEqual(assoc_pairs, MACOS_UTI)
             for i, ext in enumerate(names, 101):
                 self.assertIn(f'{i} ICON "../../packaging/icons/files/{ext}.ico"', rc)
                 self.assertIn(f"application/{MIME[ext]};", desktop)
+                self.assertEqual(doc_utis[ext], [MACOS_UTI[ext]])
+                if ext in MACOS_IMPORTED_CONFORMS:
+                    decl = imported[MACOS_UTI[ext]]
+                    self.assertEqual(decl["UTTypeConformsTo"], MACOS_IMPORTED_CONFORMS[ext])
+                    self.assertEqual(decl["UTTypeTagSpecification"]["public.filename-extension"], [ext])
+                    self.assertEqual(decl["UTTypeTagSpecification"]["public.mime-type"], [f"application/{MIME[ext]}"])
                 icns = (out / "Resources" / icons[ext]).read_bytes()
                 self.assertEqual(struct.unpack(">4sI", icns[:8]), (b"icns", len(icns)))
                 images = frames(ext)

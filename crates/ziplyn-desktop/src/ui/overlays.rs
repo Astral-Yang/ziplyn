@@ -266,7 +266,7 @@ fn render_settings_sheet(app: &mut ZiplynApp, ui: &mut Ui<'_>) {
         app.integration_action(Action::Query);
     }
     app.integration.focused = focused;
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     let mut want_apply_assoc = false;
     #[cfg(windows)]
     let mut want_system_defaults = false;
@@ -518,6 +518,159 @@ fn render_settings_sheet(app: &mut ZiplynApp, ui: &mut Ui<'_>) {
                             .text_sm();
                         });
                     }
+                    #[cfg(target_os = "macos")]
+                    {
+                        use crate::macos_assoc::{COMMON_EXTENSIONS, EXTENSIONS};
+
+                        ui.separator();
+                        ui.column().w_fill().gap(10).children(|ui| {
+                            ui.row().w_fill().items_center().children(|ui| {
+                                ui.text(if zh {
+                                    "文件关联"
+                                } else {
+                                    "File associations"
+                                })
+                                .font_medium()
+                                .text_sm();
+                                ui.spacer();
+                                let count = app
+                                    .integration
+                                    .defaults
+                                    .iter()
+                                    .filter(|(_, value)| *value == Some(true))
+                                    .count();
+                                ui.text(if zh {
+                                    format!("默认打开 {count}/{}", EXTENSIONS.len())
+                                } else {
+                                    format!("{count}/{} default", EXTENSIONS.len())
+                                })
+                                .muted()
+                                .text_sm();
+                            });
+
+                            ui.text(if zh {
+                                "勾选格式并点击“设为默认”即可让 macOS 使用 Ziplyn.app 打开。需运行打包后的 Ziplyn.app；如需改回其他应用，可在访达「显示简介 → 打开方式」中修改。"
+                            } else {
+                                "Select formats and click Set as default to open them with Ziplyn.app. Requires running the bundled Ziplyn.app; use Finder Get Info → Open with to switch a format to another app."
+                            })
+                            .muted()
+                            .text_sm();
+
+                            ui.row().pt(2).w_fill().gap(8).items_center().children(|ui| {
+                                if ui
+                                    .button(if zh {
+                                        "设为默认"
+                                    } else {
+                                        "Set as default"
+                                    })
+                                    .primary()
+                                    .small()
+                                    .disabled(busy || app.integration.selected_exts.is_empty())
+                                    .clicked()
+                                {
+                                    want_apply_assoc = true;
+                                }
+                                if ui
+                                    .button(if zh { "刷新" } else { "Refresh" })
+                                    .small()
+                                    .ghost()
+                                    .disabled(busy)
+                                    .clicked()
+                                {
+                                    app.integration_action(Action::Query);
+                                }
+                            });
+
+                            if app.integration.dirty {
+                                ui.text(if zh {
+                                    "勾选已更改，尚未应用"
+                                } else {
+                                    "Selection changes pending"
+                                })
+                                .muted()
+                                .text_sm();
+                            }
+
+                            ui.row().w_fill().gap(6).items_center().children(|ui| {
+                                if ui
+                                    .button(if zh { "常用格式" } else { "Common" })
+                                    .outline()
+                                    .small()
+                                    .disabled(busy)
+                                    .clicked()
+                                {
+                                    app.integration.dirty = true;
+                                    app.integration.selected_exts =
+                                        COMMON_EXTENSIONS.iter().copied().collect();
+                                }
+                                if ui
+                                    .button(if zh { "全选" } else { "Select all" })
+                                    .outline()
+                                    .small()
+                                    .disabled(busy)
+                                    .clicked()
+                                {
+                                    app.integration.dirty = true;
+                                    app.integration.selected_exts =
+                                        EXTENSIONS.iter().map(|&(ext, _)| ext).collect();
+                                }
+                                if ui
+                                    .button(if zh { "清空" } else { "Clear" })
+                                    .ghost()
+                                    .small()
+                                    .disabled(busy)
+                                    .clicked()
+                                {
+                                    app.integration.dirty = true;
+                                    app.integration.selected_exts.clear();
+                                }
+                            });
+
+                            ui.column().w_fill().gap(6).pt(2).children(|ui| {
+                                for row in EXTENSIONS.chunks(3) {
+                                    ui.row().w_fill().gap(8).items_center().children(|ui| {
+                                        for &(ext, _) in row {
+                                            let state = app
+                                                .integration
+                                                .defaults
+                                                .iter()
+                                                .find(|&&(e, _)| e == ext)
+                                                .and_then(|&(_, value)| value);
+                                            let label = match state {
+                                                Some(true) => format!("{ext} ✓"),
+                                                None if !busy => format!("{ext} ?"),
+                                                _ => ext.to_string(),
+                                            };
+                                            let mut checked =
+                                                app.integration.selected_exts.contains(ext);
+                                            ui.row().w(116).items_center().children(|ui| {
+                                                if ui
+                                                    .checkbox(&mut checked, label)
+                                                    .disabled(busy)
+                                                    .changed()
+                                                {
+                                                    app.integration.dirty = true;
+                                                    if checked {
+                                                        app.integration.selected_exts.insert(ext);
+                                                    } else {
+                                                        app.integration.selected_exts.remove(ext);
+                                                    }
+                                                }
+                                            });
+                                        }
+                                    });
+                                }
+                            });
+
+                            ui.text(if zh {
+                                "✓ 当前默认使用 Ziplyn    ? 暂无法查询"
+                            } else {
+                                "✓ Ziplyn is the default    ? Unknown"
+                            })
+                            .muted()
+                            .text_sm();
+                        });
+                    }
                 });
             });
 
@@ -541,7 +694,7 @@ fn render_settings_sheet(app: &mut ZiplynApp, ui: &mut Ui<'_>) {
     if want_uninstall_shell {
         app.integration_action(Action::Remove);
     }
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     if want_apply_assoc {
         app.integration.dirty = false;
         let selected: Vec<&'static str> = app.integration.selected_exts.iter().copied().collect();
