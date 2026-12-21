@@ -78,6 +78,8 @@ mod macos {
     const UTF8: usize = 4;
 
     #[link(name = "AppKit", kind = "framework")]
+    extern "C" {}
+
     #[link(name = "UniformTypeIdentifiers", kind = "framework")]
     extern "C" {}
 
@@ -264,12 +266,10 @@ mod macos {
                                 None
                             } else {
                                 // SAFETY: `err` is a valid non-null `NSError *` for this callback.
-                                unsafe {
-                                    let desc: *mut AnyObject = msg_send![err, localizedDescription];
-                                    rust_string(desc).or_else(|| {
-                                        Some("Failed to set default application".to_string())
-                                    })
-                                }
+                                let desc: *mut AnyObject = msg_send![err, localizedDescription];
+                                rust_string(desc).or_else(|| {
+                                    Some("Failed to set default application".to_string())
+                                })
                             };
                             if let Ok(sender) = tx.lock() {
                                 let _ = sender.send(msg);
