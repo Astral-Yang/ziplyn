@@ -631,8 +631,13 @@ pub fn create_file(path: &Path, overwrite: bool) -> Result<File> {
 
 /// Returns `true` if `component` is a Windows reserved DOS device name
 /// (`CON`, `PRN`, `AUX`, `NUL`, `COM1`..`COM9`, `LPT1`..`LPT9`, bare or with an extension).
+#[allow(dead_code)]
 fn is_windows_reserved_name(component: &str) -> bool {
-    let stem = component.split('.').next().unwrap_or(component);
+    let stem = component
+        .split('.')
+        .next()
+        .unwrap_or(component)
+        .trim_end_matches(' ');
     let upper = stem.to_ascii_uppercase();
     matches!(
         upper.as_str(),
@@ -661,29 +666,69 @@ fn is_windows_reserved_name(component: &str) -> bool {
     )
 }
 
-/// Validate a single normalized path component against cross-platform security hazards:
-/// control characters, NTFS Alternate Data Streams (`:`), Windows reserved device names,
-/// and trailing dots/spaces that Windows silently strips.
-fn validate_component(comp_str: &str, entry_path: &str) -> Result<()> {
-    if comp_str.bytes().any(|b| b < 0x20) {
-        return Err(Error::PathTraversal(entry_path.to_string()));
+/// Sanitize a single normalized path component for Windows filesystems,
+/// following 7-Zip / WinRAR / Bandizip conventions:
+/// - Replace control characters (`< 0x20`) and illegal Windows filename
+///   characters (`< > : " / \ | ? *`) with `_` (also neutralizes NTFS ADS).
+/// - Replace trailing dots and spaces with `_` (Windows silently strips them).
+/// - Prefix reserved DOS device names (`CON`, `NUL`, `COM1`, ...) with `_`.
+#[allow(dead_code)]
+fn sanitize_component_windows(comp_str: &str) -> String {
+    let mut chars: Vec<char> = comp_str
+        .chars()
+        .map(|ch| {
+            if (ch as u32) < 0x20
+                || matches!(ch, '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*')
+            {
+                '_'
+            } else {
+                ch
+            }
+        })
+        .collect();
+
+    for ch in chars.iter_mut().rev() {
+        if *ch == '.' || *ch == ' ' {
+            *ch = '_';
+        } else {
+            break;
+        }
     }
-    if comp_str.contains(':') {
-        return Err(Error::PathTraversal(entry_path.to_string()));
+
+    let sanitized: String = chars.into_iter().collect();
+    if is_windows_reserved_name(&sanitized) {
+        format!("_{sanitized}")
+    } else {
+        sanitized
     }
-    if comp_str.ends_with('.') || comp_str.ends_with(' ') {
-        return Err(Error::PathTraversal(entry_path.to_string()));
+}
+
+/// Sanitize a single normalized path component for the current host platform.
+///
+/// True path-traversal attempts (`..`, absolute paths, drive prefixes, `\0`,
+/// symlink escapes) are rejected with `Error::PathTraversal`. Here we only
+/// neutralize characters/names that are valid on one OS (e.g. `:` in
+/// macOS/Linux filenames like `5:条线.kml`) but illegal or hazardous on another.
+fn sanitize_component(comp_str: &str) -> String {
+    #[cfg(windows)]
+    {
+        sanitize_component_windows(comp_str)
     }
-    if is_windows_reserved_name(comp_str) {
-        return Err(Error::PathTraversal(entry_path.to_string()));
+    #[cfg(not(windows))]
+    {
+        comp_str
+            .chars()
+            .map(|ch| if (ch as u32) < 0x20 { '_' } else { ch })
+            .collect()
     }
-    Ok(())
 }
 
 /// Join an archive-internal entry path onto `dest`, refusing anything that
-/// would escape `dest` (absolute paths, `..`, drive prefixes, reserved device
-/// names, NTFS ADS, or control characters). This is the name-level half of the
-/// guard; extraction goes through [`DestGuard`], which adds the on-disk half.
+/// would escape `dest` (absolute paths, `..`, drive prefixes, or null bytes)
+/// and sanitizing platform-illegal filename characters (such as `:` / NTFS ADS,
+/// reserved device names, and trailing dots/spaces on Windows). This is the
+/// name-level half of the guard; extraction goes through [`DestGuard`], which
+/// adds the on-disk half.
 pub fn safe_join(dest: &Path, entry_path: &str) -> Result<PathBuf> {
     if entry_path.contains('\0') {
         return Err(Error::PathTraversal(entry_path.to_string()));
@@ -692,13 +737,24 @@ pub fn safe_join(dest: &Path, entry_path: &str) -> Result<PathBuf> {
     let normalized = entry_path.replace('\\', "/");
     let mut out = dest.to_path_buf();
 
-    for comp in Path::new(&normalized).components() {
+    for (idx, comp) in Path::new(&normalized).components().enumerate() {
         match comp {
             Component::Normal(c) => {
                 if let Some(s) = c.to_str() {
-                    validate_component(s, entry_path)?;
+                    // Reject a leading drive-letter component (e.g. `C:/foo`)
+                    // consistently across platforms (on Windows `Path::components`
+                    // already emits `Component::Prefix`, on Unix it is `Normal`).
+                    if idx == 0
+                        && s.len() == 2
+                        && s.as_bytes()[0].is_ascii_alphabetic()
+                        && s.as_bytes()[1] == b':'
+                    {
+                        return Err(Error::PathTraversal(entry_path.to_string()));
+                    }
+                    out.push(sanitize_component(s));
+                } else {
+                    out.push(c);
                 }
-                out.push(c);
             }
             Component::CurDir => {}
             // Reject anything that could climb out of `dest`.

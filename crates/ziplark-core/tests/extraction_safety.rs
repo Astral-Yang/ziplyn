@@ -274,19 +274,59 @@ fn write_zip(path: &Path, entries: &[(&str, &[u8])]) {
 // ─────────── Zip Bomb / resource limits, reserved names, tar streaming ───────────
 
 #[test]
-fn rejects_windows_reserved_device_names_and_ads() {
-    for bad in [
-        "CON",
-        "sub/NUL.txt",
-        "dir/com1.log",
-        "LPT9",
-        "aux.rs",
-        "file.txt:evil_stream",
-        "trailing_dot.",
-        "trailing_space ",
-    ] {
-        let sb = Sandbox::new(&format!("reserved-{}", bad.replace(['/', '.', ':', ' '], "_")));
-        let archive = sb.archive("bad.zip");
+fn sanitizes_windows_illegal_chars_reserved_names_and_ads() {
+    let cases: &[(&str, &str)] = &[
+        ("工程文件/kml/5:条线.kml", "工程文件/kml/5_条线.kml"),
+        ("CON", "_CON"),
+        ("sub/NUL.txt", "sub/_NUL.txt"),
+        ("dir/com1.log", "dir/_com1.log"),
+        ("LPT9", "_LPT9"),
+        ("aux.rs", "_aux.rs"),
+        ("file.txt:evil_stream", "file.txt_evil_stream"),
+        ("trailing_dot.", "trailing_dot_"),
+        ("trailing_space ", "trailing_space_"),
+        ("a*b?c\"d<e>f|g.txt", "a_b_c_d_e_f_g.txt"),
+    ];
+
+    for (i, (raw, win_expected)) in cases.iter().enumerate() {
+        let sb = Sandbox::new(&format!("sanitize-{i}"));
+        let archive = sb.archive("cross_os.zip");
+        write_zip(&archive, &[(raw, b"payload")]);
+        let rep = extract_into(&archive, &sb.dest)
+            .unwrap_or_else(|e| panic!("expected '{raw}' to sanitize and extract, got {e:?}"));
+        assert_eq!(rep.files_written, 1);
+
+        let expected_rel = if cfg!(windows) { *win_expected } else { *raw };
+        let expected_path = sb.dest.join(expected_rel);
+        assert_eq!(
+            fs::read(&expected_path).unwrap_or_else(|e| panic!(
+                "expected sanitized file '{}' for '{raw}': {e}",
+                expected_path.display()
+            )),
+            b"payload"
+        );
+        // For ADS input, ensure no bare base file was created.
+        if *raw == "file.txt:evil_stream" {
+            assert!(!sb.dest.join("file.txt").exists());
+        }
+        sb.assert_nothing_escaped();
+    }
+}
+
+#[test]
+fn rejects_drive_prefix_absolute_and_null_paths() {
+    for (i, bad) in [
+        "/etc/passwd",
+        "\\\\server\\share\\evil.txt",
+        "C:/Windows/evil.txt",
+        "C:\\Windows\\evil.txt",
+        "a\0b.txt",
+    ]
+    .iter()
+    .enumerate()
+    {
+        let sb = Sandbox::new(&format!("traversal-{i}"));
+        let archive = sb.archive("evil.zip");
         write_zip(&archive, &[(bad, b"payload")]);
         let err = extract_into(&archive, &sb.dest);
         assert!(
@@ -426,11 +466,11 @@ fn tar_rejects_fifo_and_supports_streaming_limits_and_cancel() {
 }
 
 #[test]
-fn stream_extract_rejects_reserved_name_and_enforces_limits() {
+fn stream_extract_sanitizes_reserved_name_and_enforces_limits() {
     use std::io::Write;
     let sb = Sandbox::new("stream-safety");
 
-    // Reserved Windows device name via .gz stream: `NUL.gz` -> `NUL`.
+    // Reserved Windows device name via .gz stream: `NUL.gz` -> `_NUL` on Windows (`NUL` on Unix).
     let nul_gz = sb.archive("NUL.gz");
     {
         let mut enc =
@@ -438,11 +478,10 @@ fn stream_extract_rejects_reserved_name_and_enforces_limits() {
         enc.write_all(b"hi").unwrap();
         enc.finish().unwrap();
     }
-    let err = extract_into(&nul_gz, &sb.dest);
-    assert!(
-        matches!(err, Err(Error::PathTraversal(_))),
-        "expected NUL.gz -> NUL to be refused, got {err:?}"
-    );
+    let rep = extract_into(&nul_gz, &sb.dest).unwrap();
+    assert_eq!(rep.files_written, 1);
+    let expected_name = if cfg!(windows) { "_NUL" } else { "NUL" };
+    assert_eq!(fs::read(sb.dest.join(expected_name)).unwrap(), b"hi");
 
     // Gz bomb exceeding limit is stopped & removed.
     let bomb_gz = sb.archive("bomb.txt.gz");
