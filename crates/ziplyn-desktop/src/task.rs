@@ -1327,12 +1327,13 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
         let archive = dir.join("ntfs_cancel.zip");
-        // Write two 16 MiB deflated entries so parallel extraction reliably runs past first progress.
+        // Write two 64 MiB deflated entries (~64 KiB compressed) so parallel extraction
+        // stays mid-flight long enough even with optimized codecs to reliably cancel.
         {
             let mut w = zip::ZipWriter::new(fs::File::create(&archive).unwrap());
             let opts = zip::write::SimpleFileOptions::default()
                 .compression_method(zip::CompressionMethod::Deflated);
-            let data = vec![b'Z'; 16 * 1024 * 1024];
+            let data = vec![b'Z'; 64 * 1024 * 1024];
             for name in ["dir/item_0000.txt", "dir/item_0001.txt"] {
                 w.start_file(name, opts).unwrap();
                 w.write_all(&data).unwrap();
@@ -1402,11 +1403,23 @@ mod tests {
                         active.request_cancel();
                         cancelled = true;
                     }
+                } else if !is_here
+                    && !cancelled
+                    && fs::metadata(&locked_path).is_ok_and(|m| m.len() > 0)
+                {
+                    // Wait until extraction has actually started writing `item_0000.txt`
+                    // before cancelling, so parallel worker 1 cannot trigger cancel
+                    // before `item_0000.txt` is opened and tracked for cleanup.
+                    active.request_cancel();
+                    cancelled = true;
                 }
                 for ev in runner.drain_events() {
                     match ev {
-                        TaskEvent::Progress { .. } => {
-                            if !is_here && !cancelled {
+                        TaskEvent::Progress { progress, .. } => {
+                            if !is_here
+                                && !cancelled
+                                && progress.current_path.contains("item_0000.txt")
+                            {
                                 active.request_cancel();
                                 cancelled = true;
                             }
