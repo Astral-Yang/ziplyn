@@ -65,3 +65,22 @@ opt-level = 3
 opt-level = 3
 [profile.release.package.sha1]
 opt-level = 3
+
+# Keep pure-Rust codec/crypto crates reasonably fast under `cargo test` (dev profile)
+# so heavy parallel compression/cancel tests don't flake on slower CI runners (e.g. macOS Intel).
+[profile.dev.package.flate2]
+opt-level = 2
+[profile.dev.package.zlib-rs]
+opt-level = 2
+[profile.dev.package.lzma-rust2]
+opt-level = 2
+[profile.dev.package.lz4_flex]
+opt-level = 2
+[profile.dev.package.crc32fast]
+opt-level = 2
+[profile.dev.package.aes]
+opt-level = 2
+[profile.dev.package.sha2]
+opt-level = 2
+[profile.dev.package.sha1]
+opt-level = 2

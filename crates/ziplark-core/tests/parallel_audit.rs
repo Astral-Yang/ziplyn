@@ -920,7 +920,7 @@ fn round2_p0_01_zip_create_budget_wait_cancel_and_worker_error() {
         let out = tmp.path().join(format!("cancel_8x16_{attempt}.zip"));
         let src_c = src8.clone();
         let out_c = out.clone();
-        let (res, cancel_wait_ms) = run_with_timeout(20, "p0_01_8x16m_cancel", move || {
+        let (res, cancel_wait_ms) = run_with_timeout(60, "p0_01_8x16m_cancel", move || {
             let mut opts = CreateOptions::new(Format::Zip);
             opts.level = Level::Fast;
             let mut cancel_at: Option<Instant> = None;
@@ -966,7 +966,7 @@ fn round2_p0_01_zip_create_budget_wait_cancel_and_worker_error() {
     let out12 = tmp.path().join("cancel_12x32.zip");
     let out12_c = out12.clone();
     let src12_c = src12.clone();
-    let res12 = run_with_timeout(30, "p0_01_12x32m_cancel", move || {
+    let res12 = run_with_timeout(60, "p0_01_12x32m_cancel", move || {
         let mut opts = CreateOptions::new(Format::Zip);
         opts.level = Level::Fast;
         let start = Instant::now();
@@ -992,7 +992,7 @@ fn round2_p0_01_zip_create_budget_wait_cancel_and_worker_error() {
     let enc_out = tmp.path().join("cancel_enc.zip");
     let enc_out_c = enc_out.clone();
     let src8_enc = src8.clone();
-    let res_enc = run_with_timeout(20, "p0_01_aes_cancel", move || {
+    let res_enc = run_with_timeout(60, "p0_01_aes_cancel", move || {
         let mut opts = CreateOptions::new(Format::Zip);
         opts.level = Level::Fast;
         opts.password = Some("s3cr3t!".to_string());
@@ -1029,7 +1029,7 @@ fn round2_p0_01_zip_create_budget_wait_cancel_and_worker_error() {
             let err_out = tmp.path().join("worker_io_err.zip");
             let err_out_c = err_out.clone();
             let src8_err = src8.clone();
-            let res_err = run_with_timeout(20, "p0_01_worker_io_err", move || {
+            let res_err = run_with_timeout(60, "p0_01_worker_io_err", move || {
                 let mut opts = CreateOptions::new(Format::Zip);
                 opts.level = Level::Fast;
                 with_worker_threads(8, || create(&err_out_c, &[src8_err], &opts, None))
@@ -1053,7 +1053,7 @@ fn round2_p0_01_zip_create_budget_wait_cancel_and_worker_error() {
         let err_out = tmp.path().join("worker_io_err.zip");
         let err_out_c = err_out.clone();
         let src8_err = src8.clone();
-        let res_err = run_with_timeout(20, "p0_01_worker_io_err", move || {
+        let res_err = run_with_timeout(60, "p0_01_worker_io_err", move || {
             let mut opts = CreateOptions::new(Format::Zip);
             opts.level = Level::Fast;
             with_worker_threads(8, || create(&err_out_c, &[src8_err], &opts, None))
