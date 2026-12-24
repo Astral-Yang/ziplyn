@@ -71,7 +71,7 @@ fn empty_state_renders_and_opens_real_zip_in_background() {
     assert!(harness.app.has_archive());
     assert_eq!(harness.app.visible_row_count(), 4); // docs, docs/说明.txt, src, src/main.rs
     assert!(harness.find(Role::Button, "Extract…").is_some());
-    assert!(harness.find(Role::Button, "Extract here").is_some());
+    assert!(harness.find(Role::Button, "Extract here (Smart)").is_some());
     assert!(harness.find(Role::Button, "Actions").is_some());
 
     // Switching language updates top toolbar labels cleanly.

@@ -441,7 +441,12 @@ pub fn single_top_level_item(entries: &[ArchiveEntry]) -> Option<String> {
             continue;
         }
         let first = p.split('/').next().unwrap_or("");
-        if first.is_empty() || first == "__MACOSX" || first == ".DS_Store" {
+        if first.is_empty()
+            || first == "__MACOSX"
+            || first == ".DS_Store"
+            || first.eq_ignore_ascii_case("Thumbs.db")
+            || first.eq_ignore_ascii_case("desktop.ini")
+        {
             continue;
         }
         roots.insert(first.to_string());
@@ -512,6 +517,138 @@ pub fn smart_dest(
     }
 }
 
+/// Extraction plan computed for smart anti-tarbomb / anti-double-nesting
+/// extraction.
+#[derive(Debug, Clone)]
+pub struct SmartExtractPlan {
+    /// Directory passed to the underlying backend extractor.
+    pub dest: PathBuf,
+    /// When a single-top-level directory collides with an existing sibling and
+    /// `avoid_clobber` is enabled, `dest` is a temporary sibling staging folder
+    /// and this holds `(root_name, desired_final_dir)`. Call
+    /// [`finalize_smart_extract`] after extraction to hoist the inner directory
+    /// up so the result is `<base>/<root> (2)/...` rather than
+    /// `<base>/<stem> (2)/<root>/...`.
+    pub unwrap_root: Option<(String, PathBuf)>,
+}
+
+/// Compute a smart extraction plan for `archive_path` into `base_dest`.
+///
+/// Matches [`smart_dest`] in all non-colliding cases, and aligns with
+/// Bandizip's smart extraction when a single-directory archive collides with an
+/// existing `<base>/<root>` while `avoid_clobber` is set: extracts via a
+/// temporary sibling directory and hoists `<root>` directly out to
+/// `<base>/<root> (N)` without double-nesting.
+pub fn smart_extract_plan(
+    archive_path: &Path,
+    base_dest: &Path,
+    entries: &[ArchiveEntry],
+    avoid_clobber: bool,
+) -> SmartExtractPlan {
+    let fname = archive_path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("Archive");
+    let stem = archive_stem(fname);
+    let dest_name = base_dest.file_name().and_then(|s| s.to_str());
+
+    if let Some(root) = single_top_level_item(entries) {
+        let root_is_dir = entries.iter().any(|e| {
+            let p = e.path.replace('\\', "/");
+            let p = p.trim_start_matches("./").trim_matches('/');
+            e.is_dir || p.contains('/')
+        });
+        if root_is_dir && dest_name == Some(root.as_str()) {
+            if let Some(parent) = base_dest.parent() {
+                if !parent.as_os_str().is_empty() && (!avoid_clobber || !base_dest.exists()) {
+                    return SmartExtractPlan {
+                        dest: parent.to_path_buf(),
+                        unwrap_root: None,
+                    };
+                }
+            }
+        }
+        let target_on_disk = base_dest.join(&root);
+        if avoid_clobber && target_on_disk.exists() {
+            let desired_final = if root_is_dir {
+                unique_sibling_dir(base_dest.join(&root))
+            } else {
+                unique_sibling_file(base_dest.join(&root))
+            };
+            let staging = unique_sibling_dir(base_dest.join(format!(".{stem}.ziplyn-tmp")));
+            return SmartExtractPlan {
+                dest: staging,
+                unwrap_root: Some((root, desired_final)),
+            };
+        }
+    }
+
+    SmartExtractPlan {
+        dest: smart_dest(archive_path, base_dest, entries, avoid_clobber),
+        unwrap_root: None,
+    }
+}
+
+/// Finalize a [`SmartExtractPlan`] after a successful backend extraction.
+///
+/// If the plan used a temporary staging folder to prevent double-nesting on a
+/// colliding single-directory or single-file archive, this renames the
+/// extracted top-level entry directly to `<base>/<root> (N)` (or
+/// `<base>/<stem> (N).<ext>` for a single file) and cleans up the staging
+/// folder.
+pub fn finalize_smart_extract(plan: &SmartExtractPlan, report: &mut ExtractReport) {
+    let Some((root, desired_final)) = &plan.unwrap_root else {
+        return;
+    };
+
+    let candidate = plan.dest.join(root);
+    let inner = if candidate.exists() {
+        Some(candidate)
+    } else {
+        // Fallback when platform filename sanitization adjusted `root` (e.g. `:` -> `_`).
+        let mut items = Vec::new();
+        if let Ok(rd) = std::fs::read_dir(&plan.dest) {
+            for entry in rd.flatten() {
+                let name = entry.file_name();
+                let name_s = name.to_string_lossy();
+                if name_s == "__MACOSX"
+                    || name_s == ".DS_Store"
+                    || name_s.eq_ignore_ascii_case("Thumbs.db")
+                    || name_s.eq_ignore_ascii_case("desktop.ini")
+                {
+                    continue;
+                }
+                items.push(entry.path());
+                if items.len() > 1 {
+                    items.clear();
+                    break;
+                }
+            }
+        }
+        items.pop()
+    };
+
+    if let Some(inner_path) = inner {
+        let final_dest = if inner_path.is_dir() {
+            unique_sibling_dir(desired_final.clone())
+        } else {
+            unique_sibling_file(desired_final.clone())
+        };
+        if std::fs::rename(&inner_path, &final_dest).is_ok() {
+            let _ = std::fs::remove_dir_all(&plan.dest);
+            report.dest = final_dest;
+        }
+    }
+}
+
+/// Remove a temporary smart-extract staging folder after a failed extraction
+/// when `keep_broken` is false.
+pub fn cleanup_smart_staging(plan: &SmartExtractPlan, keep_broken: bool) {
+    if !keep_broken && plan.unwrap_root.is_some() {
+        let _ = std::fs::remove_dir_all(&plan.dest);
+    }
+}
+
 /// Pick a non-existent path by appending `" (2)"`, `" (3)"`, … if `path`
 /// already exists.
 pub fn unique_sibling_dir(path: PathBuf) -> PathBuf {
@@ -525,6 +662,30 @@ pub fn unique_sibling_dir(path: PathBuf) -> PathBuf {
         .unwrap_or("Archive");
     for n in 2..1000 {
         let cand = parent.join(format!("{name} ({n})"));
+        if !cand.exists() {
+            return cand;
+        }
+    }
+    path
+}
+
+/// Pick a non-existent file path by inserting `" (2)"`, `" (3)"`, … before the
+/// extension (e.g. `report.txt` -> `report (2).txt`, `.gitignore` -> `.gitignore (2)`).
+pub fn unique_sibling_file(path: PathBuf) -> PathBuf {
+    if !path.exists() {
+        return path;
+    }
+    let parent = path.parent().unwrap_or(Path::new("."));
+    let name = path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("File");
+    let (base, ext) = match name.rsplit_once('.') {
+        Some((b, e)) if !b.is_empty() => (b, format!(".{e}")),
+        _ => (name, String::new()),
+    };
+    for n in 2..1000 {
+        let cand = parent.join(format!("{base} ({n}){ext}"));
         if !cand.exists() {
             return cand;
         }
@@ -597,6 +758,7 @@ pub fn extract(
     let fmt = detect(path).ok_or_else(|| Error::UnsupportedFormat(Some(path.to_path_buf())))?;
 
     let resolved_opts;
+    let mut smart_plan: Option<SmartExtractPlan> = None;
     let opts = if opts.smart && opts.include.is_empty() {
         let info = list(
             path,
@@ -605,12 +767,13 @@ pub fn extract(
                 encoding: opts.encoding.clone(),
             },
         )?;
-        let effective_dest = smart_dest(&info.path, &opts.dest, &info.entries, !opts.overwrite);
+        let plan = smart_extract_plan(&info.path, &opts.dest, &info.entries, !opts.overwrite);
         resolved_opts = ExtractOptions {
-            dest: effective_dest,
+            dest: plan.dest.clone(),
             smart: false,
             ..opts.clone()
         };
+        smart_plan = Some(plan);
         &resolved_opts
     } else {
         opts
@@ -618,7 +781,7 @@ pub fn extract(
 
     let mut local = noop_progress;
     let progress: ProgressFn = progress.unwrap_or(&mut local);
-    match fmt {
+    let result = match fmt {
         Format::Zip => formats::zip::extract(path, opts, progress),
         Format::SevenZ => formats::sevenz::extract(path, opts, progress),
         Format::Rar => formats::rar::extract(path, opts, progress),
@@ -636,6 +799,20 @@ pub fn extract(
         Format::Cpio | Format::Rpm => formats::cpio::extract(path, fmt, opts, progress),
         Format::Cab => formats::cab::extract(path, opts, progress),
         Format::Xar | Format::Pkg => formats::xar::extract(path, fmt, opts, progress),
+    };
+    if let Some(plan) = smart_plan {
+        match result {
+            Ok(mut report) => {
+                finalize_smart_extract(&plan, &mut report);
+                Ok(report)
+            }
+            Err(err) => {
+                cleanup_smart_staging(&plan, opts.keep_broken);
+                Err(err)
+            }
+        }
+    } else {
+        result
     }
 }
 

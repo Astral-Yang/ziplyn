@@ -53,7 +53,7 @@ fn en(key: &'static str) -> &'static str {
         "btn_stage_drag" => "Prepare drag",
         "btn_drag_out" => "Drag out",
         "btn_extract" => "Extract…",
-        "btn_extract_here" => "Extract here",
+        "btn_extract_here" => "Extract here (Smart)",
         "btn_extract_sel" => "Extract selected…",
         "btn_actions" => "Actions",
         "btn_close" => "Close",

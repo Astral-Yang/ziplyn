@@ -113,6 +113,95 @@ fn smart_extract_wraps_tarbombs_and_avoids_double_nesting() {
     extract(&clean_archive, &opts2, None).unwrap();
     assert!(target_dir.join("README.md").is_file());
     assert!(!target_dir.join("my-pkg/README.md").exists());
+
+    // Case C: Single-dir archive extracted where `<base>/<root>` ALREADY exists
+    // (avoid_clobber = true). Must preserve existing `<base>/<root>` AND hoist
+    // the extracted folder directly to `<base>/<root> (2)/` with NO nesting.
+    let same_dir = root.join("same-name");
+    fs::create_dir_all(&same_dir).unwrap();
+    fs::write(same_dir.join("hello.txt"), b"from-archive").unwrap();
+    let same_zip = root.join("same-name.zip");
+    create(&same_zip, &[same_dir], &CreateOptions::new(Format::Zip), None).unwrap();
+
+    let collide_base = root.join("collide");
+    fs::create_dir_all(collide_base.join("same-name")).unwrap();
+    fs::write(collide_base.join("same-name/existing.txt"), b"keep-me").unwrap();
+
+    let mut opts3 = ExtractOptions::new(&collide_base);
+    opts3.smart = true;
+    opts3.overwrite = false;
+    let rep3 = extract(&same_zip, &opts3, None).unwrap();
+    assert_eq!(
+        fs::read(collide_base.join("same-name/existing.txt")).unwrap(),
+        b"keep-me"
+    );
+    assert_eq!(rep3.dest, collide_base.join("same-name (2)"));
+    assert_eq!(
+        fs::read(collide_base.join("same-name (2)/hello.txt")).unwrap(),
+        b"from-archive"
+    );
+    assert!(!collide_base.join("same-name (2)/same-name").exists());
+
+    // Case D: Single-dir archive where archive stem != root dir name (`bundle.zip`
+    // containing `app/`), and `collide_base/app` already exists.
+    let app_dir = root.join("app");
+    fs::create_dir_all(&app_dir).unwrap();
+    fs::write(app_dir.join("main.rs"), b"fn main() {}").unwrap();
+    let thumbs = root.join("Thumbs.db");
+    fs::write(&thumbs, b"thumb").unwrap();
+    let bundle_zip = root.join("bundle.zip");
+    create(
+        &bundle_zip,
+        &[app_dir, thumbs],
+        &CreateOptions::new(Format::Zip),
+        None,
+    )
+    .unwrap();
+
+    fs::create_dir_all(collide_base.join("app")).unwrap();
+    fs::write(collide_base.join("app/old.txt"), b"old").unwrap();
+
+    let mut opts4 = ExtractOptions::new(&collide_base);
+    opts4.smart = true;
+    opts4.overwrite = false;
+    let rep4 = extract(&bundle_zip, &opts4, None).unwrap();
+    assert_eq!(
+        fs::read(collide_base.join("app/old.txt")).unwrap(),
+        b"old"
+    );
+    assert_eq!(rep4.dest, collide_base.join("app (2)"));
+    assert!(collide_base.join("app (2)/main.rs").is_file());
+    assert!(!collide_base.join("app (2)/app").exists());
+    assert!(!collide_base.join("bundle").exists());
+
+    // Case E: Single-file archive colliding with an existing file stays flat in
+    // `<base>` and renames to `<stem> (2).<ext>` without wrapping in a folder.
+    let single_file = root.join("report.txt");
+    fs::write(&single_file, b"new-report").unwrap();
+    let single_zip = root.join("single.zip");
+    create(
+        &single_zip,
+        &[single_file],
+        &CreateOptions::new(Format::Zip),
+        None,
+    )
+    .unwrap();
+
+    fs::write(collide_base.join("report.txt"), b"old-report").unwrap();
+    let mut opts5 = ExtractOptions::new(&collide_base);
+    opts5.smart = true;
+    opts5.overwrite = false;
+    let rep5 = extract(&single_zip, &opts5, None).unwrap();
+    assert_eq!(
+        fs::read(collide_base.join("report.txt")).unwrap(),
+        b"old-report"
+    );
+    assert_eq!(rep5.dest, collide_base.join("report (2).txt"));
+    assert_eq!(
+        fs::read(collide_base.join("report (2).txt")).unwrap(),
+        b"new-report"
+    );
+    assert!(!collide_base.join("single").exists());
 }
 
 // ---------------------------------------------------------------------------

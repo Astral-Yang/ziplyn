@@ -13,13 +13,14 @@ use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
 use ziplark_core::{
-    add as core_add, convert as core_convert, create as core_create, diff as core_diff,
-    extract as core_extract, grep as core_grep, hash as core_hash, list as core_list,
-    parse_byte_size, remove as core_remove, rename as core_rename, smart_dest, test as core_test,
-    ArchiveInfo, ConvertOptions, ConvertReport, CreateOptions, CreateReport, DiffOptions,
-    DiffReport, Error, ExtractLimits, ExtractOptions, ExtractReport, Format, GrepOptions,
-    GrepReport, HashAlgorithm, HashOptions, HashReport, Level, ListOptions, MatchMode, Progress,
-    RemoveOptions, RemoveReport, RenameOptions, RenameReport, TestReport,
+    add as core_add, cleanup_smart_staging, convert as core_convert, create as core_create,
+    diff as core_diff, extract as core_extract, finalize_smart_extract, grep as core_grep,
+    hash as core_hash, list as core_list, parse_byte_size, remove as core_remove,
+    rename as core_rename, smart_extract_plan, test as core_test, ArchiveInfo, ConvertOptions,
+    ConvertReport, CreateOptions, CreateReport, DiffOptions, DiffReport, Error, ExtractLimits,
+    ExtractOptions, ExtractReport, Format, GrepOptions, GrepReport, HashAlgorithm, HashOptions,
+    HashReport, Level, ListOptions, MatchMode, Progress, RemoveOptions, RemoveReport,
+    RenameOptions, RenameReport, TestReport,
 };
 
 /// Minimum interval between forwarded progress events.
@@ -501,10 +502,10 @@ impl TaskRunner {
                 if cancel.load(Ordering::Relaxed) {
                     return Err(Error::Cancelled);
                 }
-                let dest = smart_dest(&info.path, parent, &info.entries, true);
+                let plan = smart_extract_plan(&info.path, parent, &info.entries, true);
                 let opts = ExtractOptions {
                     password: clean_pw,
-                    dest,
+                    dest: plan.dest.clone(),
                     overwrite: true,
                     include: Vec::new(),
                     match_mode: MatchMode::Auto,
@@ -524,7 +525,16 @@ impl TaskRunner {
                     }
                     true
                 };
-                core_extract(&archive, &opts, Some(&mut on_progress))
+                match core_extract(&archive, &opts, Some(&mut on_progress)) {
+                    Ok(mut report) => {
+                        finalize_smart_extract(&plan, &mut report);
+                        Ok(report)
+                    }
+                    Err(err) => {
+                        cleanup_smart_staging(&plan, keep_broken);
+                        Err(err)
+                    }
+                }
             };
 
             let event = match run() {

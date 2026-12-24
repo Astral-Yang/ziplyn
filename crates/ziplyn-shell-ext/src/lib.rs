@@ -50,11 +50,11 @@ impl CommandAction {
         match (self, zh) {
             (CommandAction::CompressZip, true) => "压缩为 ZIP",
             (CommandAction::CompressTo, true) => "压缩为…",
-            (CommandAction::ExtractHere, true) => "解压到此处",
+            (CommandAction::ExtractHere, true) => "智能解压",
             (CommandAction::ExtractTo, true) => "解压到…",
             (CommandAction::CompressZip, false) => "Compress to ZIP",
             (CommandAction::CompressTo, false) => "Compress to…",
-            (CommandAction::ExtractHere, false) => "Extract here",
+            (CommandAction::ExtractHere, false) => "Extract here (Smart)",
             (CommandAction::ExtractTo, false) => "Extract to…",
         }
     }

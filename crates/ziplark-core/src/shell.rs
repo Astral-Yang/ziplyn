@@ -9,8 +9,9 @@
 use crate::error::{Error, Result};
 use crate::model::{CreateReport, ExtractReport, Format};
 use crate::{
-    create, extract, list, smart_dest, unique_sibling_dir, CreateOptions, ExtractOptions, Level,
-    ListOptions, MatchMode,
+    cleanup_smart_staging, create, extract, finalize_smart_extract, list, smart_extract_plan,
+    unique_sibling_dir, CreateOptions, ExtractOptions, Level, ListOptions, MatchMode,
+    SmartExtractPlan,
 };
 use serde::Serialize;
 use std::path::{Path, PathBuf};
@@ -40,22 +41,25 @@ pub fn extract_here_batch(
     for a in archives {
         let path = Path::new(a);
         let parent = path.parent().unwrap_or(Path::new("."));
-        let dest = match list(
+        let plan = match list(
             path,
             &ListOptions {
                 password: password.clone(),
                 encoding: None,
             },
         ) {
-            Ok(info) => smart_dest(&info.path, parent, &info.entries, true),
+            Ok(info) => smart_extract_plan(&info.path, parent, &info.entries, true),
             Err(_) => {
                 let name = path.file_name().and_then(|s| s.to_str()).unwrap_or(a);
-                unique_sibling_dir(parent.join(crate::archive_stem(name)))
+                SmartExtractPlan {
+                    dest: unique_sibling_dir(parent.join(crate::archive_stem(name))),
+                    unwrap_root: None,
+                }
             }
         };
         let opts = ExtractOptions {
             password: password.clone(),
-            dest,
+            dest: plan.dest.clone(),
             overwrite: true,
             include: Vec::new(),
             match_mode: MatchMode::Auto,
@@ -65,8 +69,14 @@ pub fn extract_here_batch(
             limits: crate::ExtractLimits::default(),
         };
         match extract(path, &opts, None) {
-            Ok(r) => reports.push(r),
-            Err(e) => errors.push(format!("{a}: {e}")),
+            Ok(mut r) => {
+                finalize_smart_extract(&plan, &mut r);
+                reports.push(r);
+            }
+            Err(e) => {
+                cleanup_smart_staging(&plan, keep_broken);
+                errors.push(format!("{a}: {e}"));
+            }
         }
     }
 

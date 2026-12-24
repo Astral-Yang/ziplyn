@@ -354,11 +354,11 @@ fn render_settings_sheet(app: &mut ZiplynApp, ui: &mut Ui<'_>) {
                                     let label = match (item.as_str(), zh) {
                                         ("compress-zip", true) => "压缩为 ZIP",
                                         ("compress-to", true) => "压缩为…",
-                                        ("extract-here", true) => "解压到此处",
+                                        ("extract-here", true) => "智能解压",
                                         ("extract-to", true) => "解压到…",
                                         ("compress-zip", false) => "Compress to ZIP",
                                         ("compress-to", false) => "Compress to…",
-                                        ("extract-here", false) => "Extract here",
+                                        ("extract-here", false) => "Extract here (Smart)",
                                         ("extract-to", false) => "Extract to…",
                                         _ => item.as_str(),
                                     };

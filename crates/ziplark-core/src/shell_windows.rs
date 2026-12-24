@@ -58,8 +58,8 @@ const MENU_VERBS: &[(&str, &str, &str, &str, bool)] = &[
     (
         "03Extract",
         "extract-here",
-        "解压到此处",
-        "Extract here",
+        "智能解压",
+        "Extract here (Smart)",
         true,
     ),
     ("04ExtractTo", "extract-to", "解压到…", "Extract to…", true),

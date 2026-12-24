@@ -71,10 +71,10 @@ pub fn run(mode: Mode, paths: Vec<PathBuf>) -> Result<(), cpui::Error> {
     let Preferences(lang, appearance) = Preferences::load();
     let title = match (&mode, lang) {
         (Mode::CompressZip, Lang::En) => "Compress to ZIP",
-        (Mode::ExtractHere, Lang::En) => "Extract here",
+        (Mode::ExtractHere, Lang::En) => "Extract here (Smart)",
         (Mode::ExtractTo { .. }, Lang::En) => "Extract to…",
         (Mode::CompressZip, Lang::ZhCn) => "压缩为 ZIP",
-        (Mode::ExtractHere, Lang::ZhCn) => "解压到此处",
+        (Mode::ExtractHere, Lang::ZhCn) => "智能解压",
         (Mode::ExtractTo { .. }, Lang::ZhCn) => "解压到…",
     };
     let opts = window_options(format!("{title} — Ziplyn"))
@@ -162,34 +162,54 @@ fn execute(
         (
             file,
             if paths.len() == 1 { name } else { "Archive" }.to_owned(),
-            ".zip",
+            ".zip".to_owned(),
         )
     } else {
         let out = stage.path().join("contents");
         std::fs::create_dir(&out)?;
         core::extract(first, &ExtractOptions::new(&out), Some(progress))?;
-        let mut entries = std::fs::read_dir(&out)?;
-        let single = entries.next().transpose()?;
-        if let Some(entry) = single.filter(|_| entries.next().is_none()) {
-            let target = target_root.join(entry.file_name());
-            if !cancel.load(Ordering::Relaxed) {
-                match publish(&entry.path(), &target) {
-                    Ok(()) => return Ok(target),
-                    Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
-                    Err(e) => return Err(e.into()),
-                }
+        let mut meaningful = Vec::new();
+        for res in std::fs::read_dir(&out)? {
+            let entry = res?;
+            let fname = entry.file_name();
+            let fname_s = fname.to_string_lossy();
+            if fname_s == "__MACOSX"
+                || fname_s == ".DS_Store"
+                || fname_s.eq_ignore_ascii_case("Thumbs.db")
+                || fname_s.eq_ignore_ascii_case("desktop.ini")
+            {
+                continue;
+            }
+            meaningful.push(entry);
+            if meaningful.len() > 1 {
+                break;
             }
         }
-        let stem = core::archive_stem(name);
-        (
-            out,
-            if matches!(stem.as_str(), "" | "." | "..") {
-                "Archive".to_owned()
+        if meaningful.len() == 1 {
+            let entry = meaningful.pop().unwrap();
+            let entry_path = entry.path();
+            let entry_name = entry.file_name().to_string_lossy().into_owned();
+            let (entry_base, entry_suffix) = if entry_path.is_dir() {
+                (entry_name, String::new())
             } else {
-                stem
-            },
-            "",
-        )
+                match entry_name.rsplit_once('.') {
+                    Some((b, e)) if !b.is_empty() => (b.to_owned(), format!(".{e}")),
+                    _ => (entry_name, String::new()),
+                }
+            };
+            (entry_path, entry_base, entry_suffix)
+        } else {
+            let stem = core::archive_stem(name);
+            (
+                out,
+                if matches!(stem.as_str(), "" | "." | "..") {
+                    "Archive".to_owned()
+                } else {
+                    stem
+                },
+                String::new(),
+            )
+        }
     };
     for i in 1..=10000 {
         if cancel.load(Ordering::Relaxed) {
@@ -641,10 +661,8 @@ mod tests {
         assert!(execute(files, &Mode::ExtractHere, &cancel, &mut |_| false).is_err());
         assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 3);
         let out = execute(files, &Mode::ExtractHere, &cancel, &mut |_| true).unwrap();
-        assert_eq!(
-            fs::read(out.join("测试 & file")).unwrap(),
-            fs::read(input).unwrap()
-        );
+        assert_eq!(out, dir.path().join("测试 & file (2)"));
+        assert_eq!(fs::read(&out).unwrap(), fs::read(&input).unwrap());
     }
 
     #[test]
@@ -690,13 +708,48 @@ mod tests {
         assert_eq!(out1, dest_dir.path().join("测试文档.txt"));
         assert_eq!(fs::read(&out1).unwrap(), b"hello extract-to");
 
-        // Second extraction into the same destination avoids overwriting existing file.
+        // Second extraction into the same destination avoids overwriting existing file
+        // by renaming it directly (`测试文档 (2).txt`) without wrapping in a folder.
         let out2 = execute(std::slice::from_ref(&zip), &mode, &cancel, &mut |_| true).unwrap();
-        assert_ne!(out2, out1);
-        assert_eq!(
-            fs::read(out2.join("测试文档.txt")).unwrap(),
-            b"hello extract-to"
-        );
+        assert_eq!(out2, dest_dir.path().join("测试文档 (2).txt"));
+        assert_eq!(fs::read(&out2).unwrap(), b"hello extract-to");
+    }
+
+    #[test]
+    fn extract_here_single_dir_collision_and_clutter_no_nesting() {
+        let dir = tempfile::tempdir().unwrap();
+        let folder = dir.path().join("project");
+        fs::create_dir_all(&folder).unwrap();
+        fs::write(folder.join("readme.txt"), b"from-zip").unwrap();
+        let thumbs = dir.path().join("Thumbs.db");
+        fs::write(&thumbs, b"thumb").unwrap();
+
+        let zip = dir.path().join("bundle.zip");
+        core::create(
+            &zip,
+            &[folder.clone(), thumbs],
+            &CreateOptions::new(Format::Zip),
+            None,
+        )
+        .unwrap();
+
+        // `dir/project` already exists on disk; smart extract-here must keep it
+        // intact and hoist the extracted folder directly to `dir/project (2)`
+        // without double-nesting (`dir/bundle/project` or `dir/project (2)/project`).
+        fs::write(folder.join("readme.txt"), b"original").unwrap();
+        let cancel = AtomicBool::new(false);
+        let out = execute(
+            std::slice::from_ref(&zip),
+            &Mode::ExtractHere,
+            &cancel,
+            &mut |_| true,
+        )
+        .unwrap();
+        assert_eq!(out, dir.path().join("project (2)"));
+        assert_eq!(fs::read(folder.join("readme.txt")).unwrap(), b"original");
+        assert_eq!(fs::read(out.join("readme.txt")).unwrap(), b"from-zip");
+        assert!(!out.join("project").exists());
+        assert!(!dir.path().join("bundle").exists());
     }
 
     #[test]
