@@ -1,33 +1,41 @@
-name: Bug report
-description: Something didn't work as expected
+name: Bug report / 问题反馈
+description: Report a bug or unexpected behavior / 反馈 Bug 或异常行为
 labels: [bug]
 body:
   - type: textarea
     id: what
     attributes:
-      label: What happened?
-      description: What did you do, what did you expect, what happened instead?
+      label: What happened? / 问题描述
+      description: What did you do, what did you expect, and what happened instead? / 请描述你的操作步骤、预期结果与实际表现。
     validations:
       required: true
   - type: input
     id: archive
     attributes:
-      label: Archive format
+      label: Archive format / 压缩包格式
       placeholder: "e.g. RAR5, encrypted 7z, tar.zst"
   - type: dropdown
     id: os
     attributes:
-      label: OS
-      options: [macOS, Windows, Linux]
+      label: OS / 操作系统
+      options:
+        - Windows
+        - macOS
+        - Linux
     validations:
       required: true
   - type: dropdown
     id: surface
     attributes:
-      label: How were you using Ziplark?
-      options: [Desktop app, CLI (ziplark), MCP server, Homebrew/Scoop]
+      label: How were you using Ziplyn? / 使用方式
+      options:
+        - Desktop app (桌面端)
+        - Context menu (右键菜单)
+        - CLI (ziplyn)
+        - MCP server
+        - Microsoft Store / Homebrew / Scoop
   - type: input
     id: version
     attributes:
-      label: Version
-      placeholder: "ziplark --version, e.g. 0.1.0"
+      label: Version / 版本号
+      placeholder: "e.g. v1.0.9 (About / ziplyn --version)"

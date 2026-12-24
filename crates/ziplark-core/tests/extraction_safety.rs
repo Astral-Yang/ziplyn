@@ -369,9 +369,11 @@ fn enforces_zip_bomb_total_and_per_file_byte_limits_and_cleans_partial() {
         matches!(err, Err(Error::ResourceLimit(_))),
         "expected per-file ResourceLimit, got {err:?}"
     );
-    assert!(!sb.dest.join("a.bin").exists(), "partial file must be removed");
+    assert!(!sb.dest.join("a.bin").exists(), "partial file a.bin must be removed");
+    assert!(!sb.dest.join("b.bin").exists(), "partial file b.bin must be removed");
 
-    // Cumulative limit: 700 KiB -> a.bin fits, b.bin exceeds total and is removed.
+    // Cumulative limit: 700 KiB -> at most one 512 KiB file can complete (in either
+    // order under parallel ZIP extraction), and no partial file may remain on disk.
     let mut opts2 = ExtractOptions::new(&sb.dest);
     opts2.overwrite = true;
     opts2.limits = ExtractLimits {
@@ -384,7 +386,23 @@ fn enforces_zip_bomb_total_and_per_file_byte_limits_and_cleans_partial() {
         matches!(err2, Err(Error::ResourceLimit(_))),
         "expected total ResourceLimit, got {err2:?}"
     );
-    assert!(!sb.dest.join("b.bin").exists(), "partial second file must be removed");
+    let mut completed = 0usize;
+    for name in ["a.bin", "b.bin"] {
+        let p = sb.dest.join(name);
+        if p.exists() {
+            let len = std::fs::metadata(&p).unwrap().len();
+            assert_eq!(
+                len,
+                payload.len() as u64,
+                "partial file {name} must be removed (found {len} bytes)"
+            );
+            completed += 1;
+        }
+    }
+    assert!(
+        completed <= 1,
+        "at most one 512 KiB file may complete within 700 KiB cumulative limit, found {completed}"
+    );
 }
 
 #[test]

@@ -1,11 +1,11 @@
-name: Feature request
-description: Suggest an improvement or a new format
+name: Feature request / 功能建议
+description: Suggest an improvement or a new format / 提出功能改进或新格式支持建议
 labels: [enhancement]
 body:
   - type: textarea
     id: idea
     attributes:
-      label: What would you like?
-      description: Describe the feature and the problem it solves.
+      label: What would you like? / 建议内容
+      description: Describe the feature and the problem it solves. / 请描述希望增加的功能以及它能解决的使用场景。
     validations:
       required: true

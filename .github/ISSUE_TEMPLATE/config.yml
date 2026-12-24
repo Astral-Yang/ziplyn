@@ -1,8 +1,5 @@
 blank_issues_enabled: false
 contact_links:
-  - name: Ziplark website
-    url: https://ziplark.com
-    about: Downloads, formats and FAQ.
-  - name: Security vulnerability
-    url: https://github.com/zhitongblog/ziplark/security/advisories/new
-    about: Please report security issues privately, not as a public issue.
+  - name: Releases & Downloads / 下载与更新日志
+    url: https://github.com/Astral-Yang/ziplyn/releases
+    about: Download the latest Ziplyn builds and view release notes. / 下载最新版 Ziplyn 与查看更新说明。

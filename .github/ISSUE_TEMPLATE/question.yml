@@ -1,0 +1,39 @@
+name: Question / 使用提问
+description: Ask a question about usage, installation, or configuration / 使用、安装或配置相关提问
+labels: [question]
+body:
+  - type: textarea
+    id: question
+    attributes:
+      label: What is your question? / 你的问题是什么？
+      description: Describe what you are trying to do and where you got stuck. / 请尽量说明你想完成什么操作、遇到了什么疑惑或卡点。
+    validations:
+      required: true
+  - type: textarea
+    id: context
+    attributes:
+      label: Additional context / 补充信息（可选）
+      description: Commands, archive formats, screenshots, or settings that might help. / 可附带相关命令、压缩包格式、截图或配置项。
+  - type: dropdown
+    id: surface
+    attributes:
+      label: How are you using Ziplyn? / 使用方式
+      options:
+        - Desktop app (桌面端)
+        - Context menu (右键菜单)
+        - CLI (ziplyn)
+        - MCP server
+        - Other (其他)
+  - type: dropdown
+    id: os
+    attributes:
+      label: OS / 操作系统
+      options:
+        - Windows
+        - macOS
+        - Linux
+  - type: input
+    id: version
+    attributes:
+      label: Version / 版本号
+      placeholder: "e.g. v1.0.9 (About / ziplyn --version)"
