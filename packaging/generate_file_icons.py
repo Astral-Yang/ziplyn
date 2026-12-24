@@ -380,16 +380,20 @@ def encode_indexed_png_filter0(img: Image.Image) -> bytes:
         indices = [lut[p] for p in pixels]
     else:
         q = rgba.quantize(colors=256, method=Image.Quantize.FASTOCTREE, dither=Image.Dither.NONE)
-        raw_pal = q.getpalette() or []
-        trns = q.info.get("transparency", b"")
-        trns_bytes = bytes([255] * trns + [0]) if isinstance(trns, int) else bytes(trns)
+        pal_mode = q.palette.mode if q.palette else "RGB"
+        raw_pal = q.palette.tobytes() if q.palette else bytes(q.getpalette() or [])
         idx_data = list(q.getdata())
         used = sorted(set(idx_data))
         remap = {old: new for new, old in enumerate(used)}
-        palette_rgba = [
-            (raw_pal[o * 3], raw_pal[o * 3 + 1], raw_pal[o * 3 + 2], trns_bytes[o] if o < len(trns_bytes) else 255)
-            for o in used
-        ]
+        if pal_mode == "RGBA":
+            palette_rgba = [tuple(raw_pal[o * 4 : o * 4 + 4]) for o in used]
+        else:
+            trns = q.info.get("transparency", b"")
+            trns_bytes = bytes([255] * trns + [0]) if isinstance(trns, int) else bytes(trns)
+            palette_rgba = [
+                (raw_pal[o * 3], raw_pal[o * 3 + 1], raw_pal[o * 3 + 2], trns_bytes[o] if o < len(trns_bytes) else 255)
+                for o in used
+            ]
         indices = [remap[i] for i in idx_data]
 
     plte = bytearray()
