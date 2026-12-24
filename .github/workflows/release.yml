@@ -40,18 +40,42 @@ jobs:
     needs: meta
     name: package linux (deb + AppImage + CLI/MCP)
     runs-on: ubuntu-latest
+    container:
+      image: ubuntu:22.04
     steps:
       - uses: actions/checkout@v5
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
-      - name: Install Linux CPUI build deps
+      - name: Install Linux CPUI build deps and Rust toolchain
+        env:
+          DEBIAN_FRONTEND: noninteractive
         run: |
-          sudo apt-get update
-          sudo apt-get install -y libfontconfig1-dev libdbus-1-dev libxkbcommon-dev libx11-dev libwayland-dev
+          apt-get update
+          apt-get install -y --no-install-recommends \
+            build-essential pkg-config curl ca-certificates python3 \
+            libfontconfig1-dev libdbus-1-dev libxkbcommon-dev libx11-dev libwayland-dev
+          curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs \
+            | sh -s -- -y --default-toolchain stable --profile minimal
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: linux-glibc235
       - name: Build release binaries
         env:
           ZIPLYN_RELEASE_VERSION: ${{ needs.meta.outputs.version }}
         run: cargo build --release -p ziplyn-desktop -p ziplark-cli -p ziplark-mcp
+      - name: Verify GLIBC <= 2.35 baseline
+        run: |
+          set -euo pipefail
+          for bin in target/release/ziplyn target/release/ziplark target/release/ziplark-mcp; do
+            test -x "$bin" || { echo "Missing binary: $bin"; exit 1; }
+            max_glibc="$( { objdump -T "$bin" | grep -oE 'GLIBC_[0-9]+\.[0-9]+' || true; } | sed 's/GLIBC_//' | sort -uV | tail -n1 )"
+            echo "$bin max GLIBC: ${max_glibc:-none}"
+            if [ -n "$max_glibc" ]; then
+              printf '%s\n2.35\n' "$max_glibc" | sort -VC || {
+                echo "ERROR: $bin requires GLIBC_${max_glibc} (> 2.35 baseline)"
+                exit 1
+              }
+            fi
+          done
       - name: Package .deb, AppImage/tarball, and CLI+MCP
         run: |
           VER="${{ needs.meta.outputs.version }}"

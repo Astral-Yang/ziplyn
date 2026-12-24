@@ -36,9 +36,9 @@ Section: utils
 Priority: optional
 Architecture: ${ARCH}
 Installed-Size: ${INSTALLED_KB}
-Depends: curl, xdg-utils, shared-mime-info, hicolor-icon-theme, libc6, libfontconfig1, libdbus-1-3, libxkbcommon0
+Depends: curl, xdg-utils, shared-mime-info, hicolor-icon-theme, libc6 (>= 2.35), libfontconfig1, libdbus-1-3, libxkbcommon0
 Maintainer: Ziplyn Contributors <noreply@ziplyn.app>
-Homepage: https://github.com/zhitongblog/ziplark
+Homepage: https://github.com/Astral-Yang/ziplyn
 Description: Native desktop archive manager
  Ziplyn is a fast, lightweight native archive manager supporting 22 archive
  formats (ZIP, 7z, RAR/RAR5, TAR.*, ISO, DEB, RPM, CAB, CPIO, XAR/PKG) with
