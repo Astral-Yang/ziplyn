@@ -42,6 +42,7 @@ pub(crate) enum AssocNotice {
 pub(crate) struct Integration {
     pub status: Option<ShellStatus>,
     pub pending: Option<Receiver<WorkerResult>>,
+    pub pending_is_menu: bool,
     pub error: Option<String>,
     pub focused: bool,
     pub category: usize,
@@ -131,6 +132,14 @@ impl Integration {
             return;
         }
         self.refresh_pending = false;
+        #[cfg(windows)]
+        {
+            self.pending_is_menu = matches!(action, Action::ApplyMenu(_));
+        }
+        #[cfg(not(windows))]
+        {
+            self.pending_is_menu = false;
+        }
         let (tx, rx) = mpsc::channel();
         self.pending = Some(rx);
         self.error = None;
@@ -285,6 +294,7 @@ impl Integration {
             match rx.try_recv() {
                 Ok(result) => {
                     self.pending = None;
+                    self.pending_is_menu = false;
                     self.status = result.status;
                     self.error = result.error;
                     // An Apply already queried the platform. A focus event from a
@@ -393,6 +403,7 @@ impl Integration {
                 }
                 Err(mpsc::TryRecvError::Disconnected) => {
                     self.pending = None;
+                    self.pending_is_menu = false;
                     self.error = Some("Integration worker stopped".into());
                 }
                 Err(mpsc::TryRecvError::Empty) => {}

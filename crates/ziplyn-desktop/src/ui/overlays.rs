@@ -168,6 +168,25 @@ fn render_updates(app: &mut ZiplynApp, ui: &mut Ui<'_>) {
 }
 
 #[cfg(any(windows, test))]
+fn preview_command_icon(action: &str) -> IconName {
+    if action == "open-archive" {
+        IconName::FolderOpen
+    } else if action == "extract-folder" {
+        IconName::FolderPlus
+    } else if action == "extract-desktop" {
+        IconName::ExternalLink
+    } else if action.starts_with("extract-") {
+        IconName::Download
+    } else if action.starts_with("compress-separate") {
+        IconName::Folders
+    } else if action.ends_with("-to") {
+        IconName::FilePlus
+    } else {
+        IconName::Archive
+    }
+}
+
+#[cfg(any(windows, test))]
 fn render_menu_editor(
     state: &mut crate::integration::Integration,
     ui: &mut Ui<'_>,
@@ -176,97 +195,274 @@ fn render_menu_editor(
 ) -> bool {
     let text = |cn, en| if zh { cn } else { en };
     let menu = &mut state.menu;
+    let t = ui.theme();
     let mut changed = false;
+
     ui.separator();
-    if ui
-        .switch(
-            &mut menu.flat,
-            text("平铺（仅 EXE 经典菜单）", "Flat layout (classic EXE only)"),
-        )
-        .disabled(state.packaged || busy)
-        .changed()
-    {
-        changed = true;
-    }
-    ui.text(text(
-        "Windows 11 新版菜单会合并同一应用的命令。",
-        "Windows 11 groups commands from the same app.",
-    ))
-    .text_sm()
-    .muted();
-    ui.text(text(
-        "常用格式 · 按勾选顺序",
-        "Quick formats · in selection order",
-    ))
-    .font_medium()
-    .text_sm();
-    for row in crate::menu::FORMATS.chunks(3) {
-        ui.row().w_fill().gap(6).children(|ui| {
-            for &fmt in row {
-                let mut enabled = menu.formats.iter().any(|f| f == fmt);
-                ui.row().w(118).children(|ui| {
-                    if ui
-                        .checkbox(&mut enabled, fmt.to_ascii_uppercase())
-                        .changed()
-                    {
-                        if enabled {
-                            menu.formats.push(fmt.into())
-                        } else {
-                            menu.formats.retain(|f| f != fmt)
-                        }
-                        changed = true;
-                    }
+
+    // 1. Flat layout switch
+    ui.column()
+        .w_fill()
+        .p(10)
+        .gap(4)
+        .rounded(8)
+        .border(1, t.border)
+        .bg(t.surface)
+        .children(|ui| {
+            if ui
+                .switch(
+                    &mut menu.flat,
+                    text(
+                        "平铺命令（仅 EXE 经典菜单）",
+                        "Flat layout (classic EXE only)",
+                    ),
+                )
+                .disabled(state.packaged)
+                .changed()
+            {
+                changed = true;
+            }
+            ui.text(if state.packaged {
+                text(
+                    "Windows 11 新版菜单会自动合并同一应用的命令，MSIX 不支持平铺。",
+                    "Windows 11 groups same-app commands; flat layout is unavailable for MSIX.",
+                )
+            } else {
+                text(
+                    "关闭时收起为 Ziplyn ▸ 二级菜单；开启后直接平铺。",
+                    "Off: nested under Ziplyn ▸ submenu. On: top-level items.",
+                )
+            })
+            .text_sm()
+            .muted();
+        });
+
+    let toggle_cmd = |ui: &mut Ui<'_>,
+                      menu: &mut crate::menu::MenuPreferences,
+                      key: &str,
+                      title: &str,
+                      hint: &str,
+                      changed: &mut bool| {
+        let mut visible = !menu.hidden.iter().any(|k| k == key);
+        ui.column().w_fill().gap(2).children(|ui| {
+            if ui.checkbox(&mut visible, title).changed() {
+                if visible {
+                    menu.hidden.retain(|k| k != key);
+                } else {
+                    menu.hidden.push(key.into());
+                }
+                *changed = true;
+            }
+            if !hint.is_empty() {
+                ui.row().pl(22).children(|ui| {
+                    ui.text(hint).muted().text_sm();
                 });
             }
         });
-    }
-    for row in [
-        ("compress", "快速压缩", "Quick compress"),
-        ("compress-to", "压缩为…", "Compress to…"),
-        ("compress-separate", "分别压缩", "Compress separately"),
-        (
-            "compress-separate-to",
-            "分别压缩为…",
-            "Compress separately to…",
-        ),
-        ("open-archive", "使用 Ziplyn 打开", "Open with Ziplyn"),
-        ("extract-here", "智能解压", "Smart extract"),
-        ("extract-direct", "解压到此处", "Extract here"),
-        (
-            "extract-folder",
-            "解压到同名文件夹",
-            "Extract to named folder",
-        ),
-        ("extract-desktop", "解压到桌面", "Extract to Desktop"),
-        ("extract-to", "解压到…", "Extract to…"),
-    ]
-    .chunks(2)
-    {
-        ui.row().w_fill().gap(6).children(|ui| {
-            for &(key, cn, en) in row {
-                let mut visible = !menu.hidden.iter().any(|k| k == key);
-                ui.row().w(194).children(|ui| {
-                    if ui.checkbox(&mut visible, text(cn, en)).changed() {
-                        if visible {
-                            menu.hidden.retain(|k| k != key)
+    };
+
+    // 2. Compress menu group
+    let compress_on = !menu.hidden.iter().any(|k| k == "compress");
+    let compress_sep_on = !menu.hidden.iter().any(|k| k == "compress-separate");
+    let any_quick_format_on = compress_on || compress_sep_on;
+
+    ui.column()
+        .w_fill()
+        .p(10)
+        .gap(10)
+        .rounded(8)
+        .border(1, t.border)
+        .bg(t.surface)
+        .children(|ui| {
+            ui.row().w_fill().items_center().children(|ui| {
+                ui.text(text("压缩菜单", "Compress menu"))
+                    .font_medium()
+                    .text_sm();
+                ui.spacer();
+                ui.text(text(
+                    "选中任意文件或文件夹时显示",
+                    "Shown for any file or folder",
+                ))
+                .muted()
+                .text_sm();
+            });
+
+            ui.row().w_fill().gap(10).items_start().children(|ui| {
+                ui.column().w_fill().children(|ui| {
+                    toggle_cmd(
+                        ui,
+                        menu,
+                        "compress",
+                        text("压缩为常用格式", "Compress to quick formats"),
+                        text("单选压缩 / 多选合并压缩", "Single or merged folders"),
+                        &mut changed,
+                    );
+                });
+                ui.column().w_fill().children(|ui| {
+                    toggle_cmd(
+                        ui,
+                        menu,
+                        "compress-separate",
+                        text("分别压缩为常用格式", "Separate to quick formats"),
+                        text("仅多选 2+ 个文件夹时出现", "Only for 2+ folders"),
+                        &mut changed,
+                    );
+                });
+            });
+
+            // Shared quick formats nested directly beneath the two toggles that use them
+            ui.column()
+                .w_fill()
+                .p(8)
+                .gap(6)
+                .rounded(6)
+                .border(1, t.border)
+                .children(|ui| {
+                    ui.row().w_fill().items_center().children(|ui| {
+                        ui.text(text("常用格式（按勾选顺序）", "Quick formats (order)"))
+                            .font_medium()
+                            .text_sm();
+                        ui.spacer();
+                        ui.text(if any_quick_format_on {
+                            text("同时作用于上方两项", "Shared by both switches")
                         } else {
-                            menu.hidden.push(key.into())
-                        }
-                        changed = true;
+                            text("请先启用上方任一项", "Enable either switch above")
+                        })
+                        .muted()
+                        .text_sm();
+                    });
+                    for row in crate::menu::FORMATS.chunks(4) {
+                        ui.row().w_fill().gap(6).children(|ui| {
+                            for &fmt in row {
+                                let order_idx = menu.formats.iter().position(|f| f == fmt);
+                                let mut enabled = order_idx.is_some();
+                                ui.row().w(98).h(24).gap(4).items_center().children(|ui| {
+                                    if ui
+                                        .checkbox(&mut enabled, fmt.to_ascii_uppercase())
+                                        .disabled(!any_quick_format_on)
+                                        .changed()
+                                    {
+                                        if enabled {
+                                            menu.formats.push(fmt.into());
+                                        } else {
+                                            menu.formats.retain(|f| f != fmt);
+                                        }
+                                        changed = true;
+                                    }
+                                    if let Some(pos) = order_idx {
+                                        ui.badge(format!("{}", pos + 1));
+                                    }
+                                });
+                            }
+                        });
+                    }
+                });
+
+            ui.separator();
+
+            ui.row().w_fill().gap(10).items_start().children(|ui| {
+                ui.column().w_fill().children(|ui| {
+                    toggle_cmd(
+                        ui,
+                        menu,
+                        "compress-to",
+                        text("压缩为…", "Compress to…"),
+                        text("打开参数设置界面", "Opens archive settings"),
+                        &mut changed,
+                    );
+                });
+                ui.column().w_fill().children(|ui| {
+                    toggle_cmd(
+                        ui,
+                        menu,
+                        "compress-separate-to",
+                        text("分别压缩为…", "Compress separately to…"),
+                        text("仅多选 2+ 个文件夹时出现", "Only for 2+ folders"),
+                        &mut changed,
+                    );
+                });
+            });
+        });
+
+    // 3. Extract menu group
+    ui.column()
+        .w_fill()
+        .p(10)
+        .gap(8)
+        .rounded(8)
+        .border(1, t.border)
+        .bg(t.surface)
+        .children(|ui| {
+            ui.row().w_fill().items_center().children(|ui| {
+                ui.text(text("解压菜单", "Extract menu"))
+                    .font_medium()
+                    .text_sm();
+                ui.spacer();
+                ui.text(text("仅选中压缩包时显示", "Shown for archives only"))
+                    .muted()
+                    .text_sm();
+            });
+            for row in [
+                (
+                    "open-archive",
+                    text("使用 Ziplyn 打开", "Open with Ziplyn"),
+                    text("单选压缩包", "Single archive"),
+                ),
+                (
+                    "extract-here",
+                    text("智能解压", "Smart extract"),
+                    text("自动防散落", "Auto-folder if needed"),
+                ),
+                (
+                    "extract-direct",
+                    text("解压到此处", "Extract here"),
+                    text("直接释放到当前目录", "Directly in place"),
+                ),
+                (
+                    "extract-folder",
+                    text("解压到同名文件夹", "Extract to named folder"),
+                    text("多选时分别建夹", "Per archive when multi"),
+                ),
+                (
+                    "extract-desktop",
+                    text("解压到桌面", "Extract to Desktop"),
+                    "",
+                ),
+                (
+                    "extract-to",
+                    text("解压到…", "Extract to…"),
+                    text("自定义目标目录", "Pick destination"),
+                ),
+            ]
+            .chunks(2)
+            {
+                ui.row().w_fill().gap(10).items_start().children(|ui| {
+                    for &(key, label, hint) in row {
+                        ui.column().w_fill().children(|ui| {
+                            toggle_cmd(ui, menu, key, label, hint, &mut changed);
+                        });
                     }
                 });
             }
+            ui.separator();
+            ui.text(text(
+                "示例：Demo.zip 含 a.txt、b.txt 时，「智能解压」会新建 Demo 文件夹，「解压到此处」会直接放到当前目录。",
+                "Example: With a.txt and b.txt in Demo.zip, Smart extract creates Demo; Extract here places both in the current folder.",
+            ))
+            .muted()
+            .text_sm();
         });
-    }
-    ui.text(text("Demo.zip 含 a.txt、b.txt 时，智能解压会创建 Demo 文件夹，解压到此处会直接放在当前目录。","With a.txt and b.txt in Demo.zip, Smart extract creates Demo. Extract here puts both in the current folder.")).muted().text_sm();
-    ui.row().gap(8).items_center().children(|ui| {
+
+    // 4. Actions row
+    let is_default = *menu == Default::default();
+    ui.row().w_fill().gap(8).items_center().children(|ui| {
         if ui
             .button(text("恢复默认", "Restore defaults"))
             .outline()
             .small()
-            .disabled(busy || *menu == Default::default())
+            .disabled(is_default)
             .clicked()
-            && *menu != Default::default()
+            && !is_default
         {
             *menu = Default::default();
             changed = true;
@@ -278,47 +474,182 @@ fn render_menu_editor(
         })
         .muted()
         .text_sm();
-    });
-    ui.separator();
-    ui.text(text("菜单预览", "Menu preview"))
-        .font_medium()
+        ui.spacer();
+        ui.text(if is_default {
+            text("默认配置", "Defaults").to_string()
+        } else if zh {
+            format!("已自定义 · {} 个格式", menu.formats.len())
+        } else {
+            format!("Custom · {} format(s)", menu.formats.len())
+        })
+        .muted()
         .text_sm();
-    ui.select(
-        &mut state.preview,
-        &[
-            (0, text("一个压缩包", "One archive")),
-            (1, text("两个压缩包", "Two archives")),
-            (2, text("两个文件夹", "Two folders")),
-            (3, text("文件与压缩包混选", "Mixed files")),
-            (4, text("一个普通文件", "One file")),
-        ],
-    );
-    let paths = match state.preview {
-        0 => vec![("Demo.zip".into(), false)],
-        1 => vec![("Demo.zip".into(), false), ("Test.7z".into(), false)],
-        2 => vec![("A".into(), true), ("B".into(), true)],
-        3 => vec![("Demo.zip".into(), false), ("test.txt".into(), false)],
-        _ => vec![("test.txt".into(), false)],
-    };
-    let commands = menu.commands(&paths, zh);
-    if commands.is_empty() {
-        ui.text(text("无适用命令，菜单隐藏", "No commands. Menu hidden."))
-            .muted()
-            .text_sm();
-    } else {
-        if !menu.flat {
-            ui.text("Ziplyn ▸").font_medium().text_sm();
-        }
+    });
+
+    ui.separator();
+
+    // 5. Upgraded interactive live menu preview
+    let nested = state.packaged || !menu.flat;
+    let scenarios = [
+        (
+            0usize,
+            text("一个压缩包", "One archive"),
+            vec![("Demo.zip".to_string(), false)],
+        ),
+        (
+            1,
+            text("两个压缩包", "Two archives"),
+            vec![
+                ("Demo.zip".to_string(), false),
+                ("Test.7z".to_string(), false),
+            ],
+        ),
+        (
+            2,
+            text("两个文件夹", "Two folders"),
+            vec![("A".to_string(), true), ("B".to_string(), true)],
+        ),
+        (
+            3,
+            text("混选文件", "Mixed files"),
+            vec![
+                ("Demo.zip".to_string(), false),
+                ("test.txt".to_string(), false),
+            ],
+        ),
+        (
+            4,
+            text("一个文件", "One file"),
+            vec![("test.txt".to_string(), false)],
+        ),
+    ];
+    let current_idx = state.preview.min(scenarios.len() - 1);
+    let (_, _, ref paths) = scenarios[current_idx];
+    let commands = menu.commands(paths, zh);
+    let selected_summary = paths
+        .iter()
+        .map(|(p, _)| p.as_str())
+        .collect::<Vec<_>>()
+        .join(", ");
+
+    ui.column().w_fill().gap(8).children(|ui| {
+        ui.row().w_fill().gap(6).items_center().children(|ui| {
+            ui.text(text("菜单预览", "Menu preview"))
+                .font_medium()
+                .text_sm();
+            ui.spacer();
+            ui.badge(if zh {
+                format!("{} 项", commands.len())
+            } else {
+                format!("{} items", commands.len())
+            });
+            ui.badge(if nested {
+                text("子菜单", "Submenu")
+            } else {
+                text("平铺", "Flat")
+            });
+        });
+
+        ui.row().w_fill().gap(4).children(|ui| {
+            for (idx, label, _) in &scenarios {
+                let btn = ui.button(*label).small();
+                let btn = if *idx == current_idx {
+                    btn.primary()
+                } else {
+                    btn.ghost()
+                };
+                if btn.clicked() {
+                    state.preview = *idx;
+                }
+            }
+        });
+
+        // Simulated Explorer context menu card
         ui.column()
             .w_fill()
-            .pl(if menu.flat { 0 } else { 14 })
-            .gap(4)
+            .p(10)
+            .gap(6)
+            .rounded(8)
+            .border(1, t.border)
+            .bg(t.surface)
             .children(|ui| {
-                for cmd in commands {
-                    ui.text(cmd.title).text_sm();
+                ui.row().w_fill().items_center().children(|ui| {
+                    ui.text(selected_summary).mono().muted().text_sm();
+                    ui.spacer();
+                    ui.text(if nested {
+                        text("Windows 菜单预览（折叠）", "Explorer preview (nested)")
+                    } else {
+                        text("Windows 菜单预览（平铺）", "Explorer preview (flat)")
+                    })
+                    .muted()
+                    .text_sm();
+                });
+
+                if commands.is_empty() {
+                    ui.column().w_fill().py(12).items_center().children(|ui| {
+                        ui.text(text("无适用命令，菜单隐藏", "No commands. Menu hidden."))
+                            .muted()
+                            .text_sm();
+                    });
+                } else {
+                    let render_items = |ui: &mut Ui<'_>| {
+                        let mut prev_is_extract: Option<bool> = None;
+                        for cmd in &commands {
+                            let is_extract =
+                                cmd.action == "open-archive" || cmd.action.starts_with("extract-");
+                            if prev_is_extract == Some(true) && !is_extract {
+                                ui.separator();
+                            }
+                            prev_is_extract = Some(is_extract);
+                            ui.row()
+                                .w_fill()
+                                .px(6)
+                                .py(3)
+                                .gap(8)
+                                .items_center()
+                                .children(|ui| {
+                                    ui.icon(preview_command_icon(&cmd.action)).size(14);
+                                    ui.text(&cmd.title).text_sm();
+                                });
+                        }
+                    };
+
+                    if nested {
+                        ui.column()
+                            .w_fill()
+                            .p(6)
+                            .gap(2)
+                            .rounded(6)
+                            .border(1, t.border)
+                            .children(|ui| {
+                                ui.row()
+                                    .w_fill()
+                                    .px(6)
+                                    .py(3)
+                                    .gap(8)
+                                    .items_center()
+                                    .children(|ui| {
+                                        ui.icon(IconName::Archive).size(14);
+                                        ui.text("Ziplyn").font_medium().text_sm();
+                                        ui.spacer();
+                                        ui.icon(IconName::ChevronRight).size(14);
+                                    });
+                                ui.separator();
+                                ui.column().w_fill().pl(12).gap(1).children(render_items);
+                            });
+                    } else {
+                        ui.column()
+                            .w_fill()
+                            .p(6)
+                            .gap(1)
+                            .rounded(6)
+                            .border(1, t.border)
+                            .children(render_items);
+                    }
                 }
             });
-    }
+    });
+
     changed
 }
 fn render_settings_sheet(app: &mut ZiplynApp, ui: &mut Ui<'_>) {
@@ -337,6 +668,7 @@ fn render_settings_sheet(app: &mut ZiplynApp, ui: &mut Ui<'_>) {
     let mut want_system_defaults = false;
     let zh = app.lang == Lang::ZhCn;
     let busy = app.integration.pending.is_some();
+    let shell_busy = busy && !app.integration.pending_is_menu;
     let lbl_settings = app.t("dlg_settings");
     let lbl_appearance = app.t("lbl_appearance");
     let lbl_language = app.t("lbl_language");
@@ -391,7 +723,9 @@ fn render_settings_sheet(app: &mut ZiplynApp, ui: &mut Ui<'_>) {
                             let danger = ui.theme().danger;
                             ui.text(error).text_sm().text_color(danger);
                         }
-                        if busy {
+                        // Only show the top banner on File associations; Context menu shows
+                        // saving state in-place beside "Restore defaults" to prevent layout jumps.
+                        if app.integration.category == 4 && busy {
                             ui.text(text("正在更新…", "Updating…")).muted().text_sm();
                         }
                     }
@@ -484,7 +818,7 @@ fn render_settings_sheet(app: &mut ZiplynApp, ui: &mut Ui<'_>) {
                                             if let Some(status) = &app.integration.status {
                                                 let mut visible = status.installed;
                                                 let label = if zh { "显示 Ziplyn 右键菜单" } else { "Show Ziplyn in the context menu" };
-                                                if ui.switch(&mut visible, label).disabled(busy).changed() {
+                                                if ui.switch(&mut visible, label).disabled(shell_busy).changed() {
                                                     want_install_shell = visible;
                                                     want_uninstall_shell = !visible;
                                                 }
@@ -526,12 +860,12 @@ fn render_settings_sheet(app: &mut ZiplynApp, ui: &mut Ui<'_>) {
                                                     ui.badge(if *installed { lbl_enabled } else { lbl_off });
                                                 });
                                             }
-                                            if st.supported && !busy {
+                                            if st.supported {
                                                 ui.row().pt(2).gap(8).children(|ui| {
-                                                    if ui.button(lbl_install).primary().small().clicked() {
+                                                    if ui.button(lbl_install).primary().small().disabled(shell_busy).clicked() {
                                                         want_install_shell = true;
                                                     }
-                                                    if ui.button(lbl_uninstall).outline().small().clicked() {
+                                                    if ui.button(lbl_uninstall).outline().small().disabled(shell_busy).clicked() {
                                                         want_uninstall_shell = true;
                                                     }
                                                 });
@@ -793,16 +1127,13 @@ fn render_file_associations(
                             .text_sm();
                     }
                     ui.row().w_fill().items_center().gap(8).children(|ui| {
-                        let defaults_btn = ui
+                        if ui
                             .button(if zh { "系统默认应用…" } else { "Windows Defaults…" })
+                            .primary()
                             .small()
-                            .disabled(busy);
-                        let defaults_btn = if !pending.is_empty() && !app.integration.dirty() {
-                            defaults_btn.primary()
-                        } else {
-                            defaults_btn.outline()
-                        };
-                        if defaults_btn.clicked() {
+                            .disabled(busy)
+                            .clicked()
+                        {
                             *want_system_defaults = true;
                         }
                         ui.text(if !pending.is_empty() {
@@ -2255,6 +2586,19 @@ mod association_tests {
         h.click(Role::Button, "恢复默认");
         assert_eq!(h.app.state.menu, crate::menu::MenuPreferences::default());
         assert_eq!(h.app.applies, 5);
+
+        // Switching preview scenario shows both merged and separate compress commands.
+        h.click(Role::Button, "两个文件夹");
+        assert_eq!(h.app.state.preview, 2);
+        assert!(h.find(Role::Label, "合并压缩为 ZIP").is_some());
+        assert!(h.find(Role::Label, "分别压缩为 ZIP").is_some());
+        assert!(h.find(Role::Label, "分别压缩为…").is_some());
+
+        // Disabling both quick-format toggles disables format order checkboxes.
+        h.click(Role::CheckBox, "压缩为常用格式");
+        h.click(Role::CheckBox, "分别压缩为常用格式");
+        assert!(h.find(Role::Label, "请先启用上方任一项").is_some());
+        h.click(Role::Button, "恢复默认");
     }
 
     #[test]
