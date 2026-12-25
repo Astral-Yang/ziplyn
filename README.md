@@ -12,7 +12,7 @@
 
 [**简体中文**](README.md) | [English](README.en.md)
 
-基于纯 Rust 构建的快速、轻量、跨平台原生桌面压缩包管理器 —— 底层采用 [**Ziplark**](https://github.com/zhitongblog/ziplark) 多格式引擎（`ziplark-core`），界面使用 [**CPUI**](https://github.com/DEEIX-AI/cpui) 纯 CPU 原生渲染（零 WebView、零 JavaScript 运行时）。
+基于纯 Rust 构建的极简、极速、跨平台原生桌面压缩包管理器 —— 底层采用 [**Ziplark**](https://github.com/zhitongblog/ziplark) 多格式引擎（`ziplark-core`），界面使用 [**CPUI**](https://github.com/DEEIX-AI/cpui) 纯 CPU 原生渲染，打开即用、轻快克制。
 
 </div>
 
@@ -30,15 +30,15 @@
 
 ## 核心亮点
 
-- **极小体积，零 WebView**：不捆绑 Chromium、WebKitGTK、WebView2 或任何 JS 运行时。在 Linux Release 构建下，`ziplyn` 桌面端二进制体积仅 **~9.2 MiB**，仅链接 **8** 个系统库（`ldd`），静置内存约 **~16 MiB RSS**，后台 CPU 占用降至 **0.00%**。
-- **为超大压缩包而生**：分栏目录导航 + 高密度虚拟化文件列表，**10 万+ 条目**也能以亚毫秒级帧耗时丝滑滚动。
-- **原生多窗口桌面工作流**：
-  - 简洁的分段开关切换浏览 / 创建模式，支持可调整宽度的目录侧栏及侧滑预览 / 设置面板。
-  - 原生 **快速预览**（UTF-8 文本、无需 Base64 的 PNG/JPEG/WebP 位图直显、二进制十六进制视图）。
-  - 支持嵌套压缩包逐层下钻浏览，并在退出时通过 RAII 自动清理临时目录。
-  - 无需完整解压即可对条目执行全文 `grep` 搜索、跨格式 `diff`（含 unified patch）以及 SHA-256 / SHA-1 / CRC32 校验清单生成。
-  - 内存级 **会话密码库**（经 `zeroize` 擦除，永不以明文写入磁盘）。
-  - 单实例启动移交、多窗口同步、桌面通知、系统右键菜单集成以及后台暂存式 `DragOut` 拖拽导出。
+- **启动迅捷，极致轻量**：纯 Rust 原生单进程架构，无多余后台常驻进程与重型运行时。Linux Release 桌面端二进制体积仅 **~9.2 MiB**（`ldd` 仅链接 **8** 个系统库），启动后静置内存约 **~16 MiB RSS**（PSS ~12 MiB），空闲 CPU 占用 **0.00%**，打开即用、毫不拖沓。
+- **超大归档，依然丝滑**：分栏目录导航 + 高密度虚拟化文件列表，**10 万条目 ZIP** 实测解析建树仅 **~467 ms**，全量过滤 **~9.3 ms**，100,100 展开行滚动帧耗时 **P50 = 0.223 ms / P99 = 0.330 ms**；1 GiB 解压中途取消响应约 **~11 ms**。
+- **极简原生桌面工作流**：
+  - 界面克制专注，无广告、无多余弹窗与复杂层级；通过简洁的分段开关切换浏览 / 创建模式，搭配可调宽度目录侧栏与侧滑预览 / 设置面板。
+  - 原生 **快速预览**（UTF-8 文本、PNG/JPEG/WebP 位图直显、二进制十六进制视图）。
+  - 支持嵌套压缩包逐层下钻浏览，退出时通过 RAII 自动清理临时目录。
+  - 无需完整解压即可执行全文 `grep` 搜索、跨格式 `diff`（含 unified patch）以及 SHA-256 / SHA-1 / CRC32 校验清单生成。
+  - **加密密码本**：默认仅保存在内存会话中（经 `zeroize` 擦除），可选经系统级密钥保护（Windows DPAPI / macOS Keychain / Linux Secret Service）加密落盘，并在打开、预览、拖出与解压时自动尝试解锁，严禁明文存储。
+  - 单实例启动移交、多窗口同步、桌面通知、分组式系统右键菜单集成以及后台暂存式 `DragOut` 拖拽导出。
 - **强化版 `ziplark-core` 安全防线**：在全部 10 个后端上统一强制执行 Zip Slip 路径穿越防护、符号链接 / 硬链接 / Windows Reparse Point 拦截、Windows 保留设备名与 NTFS ADS 过滤、特殊 tar 设备节点拦截以及 Zip Bomb 限制（`ExtractLimits`）。
 
 ---
@@ -92,7 +92,7 @@ ziplark-mcp --allow-write
 ### 环境要求
 
 - **Rust**：`1.89` 或更高版本（已在 Rust `1.100.1` 上测试）。
-- **Linux**：`libfontconfig1-dev`、`libdbus-1-dev`、`libxkbcommon-dev`、`libx11-dev`、`libwayland-dev`、`build-essential`、`g++`。（无需 GTK3 或 WebKitGTK。）
+- **Linux**：`libfontconfig1-dev`、`libdbus-1-dev`、`libxkbcommon-dev`、`libx11-dev`、`libwayland-dev`、`build-essential`、`g++`。
 - **Windows / macOS**：标准 MSVC 或 Xcode 工具链。Windows 下 `.cargo/config.toml` 会静态链接 CRT（`+crt-static`），发布的二进制文件无需用户额外安装 VC++ 运行库。
 
 ### 构建与运行
@@ -123,7 +123,7 @@ cargo test --release -p ziplyn-desktop --test bench_release -- --ignored --nocap
 
 ### 打包
 
-原生安装包脚本（零 Tauri / WebView 依赖）位于 [`packaging/`](packaging)：
+原生安装包脚本位于 [`packaging/`](packaging)：
 
 - **Linux**：[`packaging/linux/package-deb.sh`](packaging/linux/package-deb.sh) 与 [`packaging/linux/package-appimage.sh`](packaging/linux/package-appimage.sh)
 - **macOS**：[`packaging/macos/package-macos.sh`](packaging/macos/package-macos.sh)（`.app` 应用包 + `.dmg`）
@@ -158,7 +158,7 @@ docs/                   架构设计、安全审计、UI 规范、基准测试�
 
 Ziplyn 站在 [**Ziplark**](https://github.com/zhitongblog/ziplark) 的肩膀上（MIT 协议，Copyright © 2026 [doaipm](https://doaipm.com)）。衷心感谢 Ziplark 项目打造了 `ziplark-core`、`ziplark`（CLI）以及 `ziplark-mcp`。
 
-Ziplyn 将 Ziplark 原有的 Tauri + WebView 桌面外壳替换为纯净的原生 **CPUI** 界面，并进一步强化核心解压安全性，同时完整保留共享引擎、CLI 与 MCP 服务端。
+Ziplyn 在保留 Ziplark 共享引擎、CLI 与 MCP 服务端的基础上，使用纯净的原生 **CPUI** 界面重构了桌面外壳，并进一步强化核心解压安全性与启动响应体验。
 
 ---
 

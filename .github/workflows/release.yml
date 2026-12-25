@@ -386,6 +386,10 @@ jobs:
       group: release-${{ github.ref }}
       cancel-in-progress: false
     steps:
+      - uses: actions/checkout@v5
+        with:
+          sparse-checkout: CHANGELOG.md
+          sparse-checkout-cone-mode: false
       - uses: actions/download-artifact@v8
         with:
           pattern: ziplyn-*
@@ -415,10 +419,38 @@ jobs:
             test -s "$file" || { echo "Missing package: $file"; exit 1; }
           done
           test -s "Ziplyn-$VERSION-x86_64.AppImage" || test -s "ziplyn-$VERSION-linux-x86_64.tar.gz"
-      - name: Publish release with generated notes
+      - name: Extract release notes from CHANGELOG.md
+        id: notes
+        env:
+          VERSION: ${{ needs.meta.outputs.version }}
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import os, re, pathlib
+          ver = os.environ["VERSION"]
+          text = pathlib.Path("CHANGELOG.md").read_text(encoding="utf-8")
+          m = re.search(rf"(?m)^## \[{re.escape(ver)}\][^\n]*\n(.*?)(?=^## \[|\Z)", text, re.S)
+          if m and m.group(1).strip():
+              body = m.group(1).strip() + "\n"
+              pathlib.Path("release-notes.md").write_text(body, encoding="utf-8")
+              with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as out:
+                  out.write("has_notes=true\n")
+              print(f"Extracted release notes for {ver} ({len(body)} chars).")
+          else:
+              with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as out:
+                  out.write("has_notes=false\n")
+              print(f"No CHANGELOG.md section found for {ver}; falling back to --generate-notes.")
+          PY
+      - name: Publish release
         env:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ needs.meta.outputs.tag }}
+          HAS_NOTES: ${{ steps.notes.outputs.has_notes }}
         run: |
-          gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --verify-tag \
-            --title "Ziplyn $TAG" --generate-notes dist/*
+          if [ "$HAS_NOTES" = "true" ]; then
+            gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --verify-tag \
+              --title "Ziplyn $TAG" --notes-file release-notes.md dist/*
+          else
+            gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --verify-tag \
+              --title "Ziplyn $TAG" --generate-notes dist/*
+          fi

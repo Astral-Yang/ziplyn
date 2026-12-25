@@ -12,7 +12,7 @@
 
 [**English**](README.en.md) | [简体中文](README.md)
 
-A fast, lightweight, cross-platform native desktop archive manager built in pure Rust — powered by [**Ziplark**](https://github.com/zhitongblog/ziplark)'s multi-format engine (`ziplark-core`) and [**CPUI**](https://github.com/DEEIX-AI/cpui) pure CPU native rendering (zero WebView, zero JavaScript runtime).
+A fast, minimal, cross-platform native desktop archive manager built in pure Rust — powered by [**Ziplark**](https://github.com/zhitongblog/ziplark)'s multi-format engine (`ziplark-core`) and [**CPUI**](https://github.com/DEEIX-AI/cpui) native CPU rendering, engineered for snappy startup and focused simplicity.
 
 </div>
 
@@ -30,15 +30,15 @@ A fast, lightweight, cross-platform native desktop archive manager built in pure
 
 ## Highlights
 
-- **Tiny footprint, zero WebView**: No bundled Chromium, WebKitGTK, WebView2, or JS runtime. On Linux Release builds, the `ziplyn` desktop binary is **~9.2 MiB**, links only **8** system libraries (`ldd`), idles at **~16 MiB RSS**, and drops background CPU usage to **0.00%**.
-- **Built for huge archives**: Split-pane directory navigation + high-density virtualized file list scrolls through **100,000+ entries** smoothly at sub-millisecond frame times.
-- **Native multi-window desktop workflow**:
-  - Browse & Create modes via compact segmented switcher, resizable folder sidebar, and slide-over preview/settings sheets.
-  - Native **Quick Preview** (UTF-8 text, direct PNG/JPEG/WebP image bitmap rendering without Base64, binary hex dump).
+- **Fast startup, remarkably lightweight**: Pure Rust single-process native architecture with no extra resident helper processes or heavy runtime overhead. On Linux Release builds, the `ziplyn` desktop binary is **~9.2 MiB** (linking only **8** system libraries via `ldd`), idles at **~16 MiB RSS** (~12 MiB PSS), and keeps idle CPU at **0.00%**.
+- **Smooth even on huge archives**: Split-pane directory navigation + high-density virtualized file list opens and indexes a **100,000-entry ZIP** in **~467 ms** (measured), filters in **~9.3 ms**, scrolls 100,100 expanded rows at **P50 = 0.223 ms / P99 = 0.330 ms**, and cancels a 1 GiB extraction in **~11 ms**.
+- **Minimal native desktop workflow**:
+  - Clean, distraction-free interface: Browse & Create modes via a compact segmented switcher, resizable folder sidebar, and slide-over preview/settings sheets.
+  - Native **Quick Preview** (UTF-8 text, direct PNG/JPEG/WebP bitmap rendering, binary hex dump).
   - Nested archive drill-down with automatic RAII temporary directory cleanup.
   - Full-text `grep` across entries, cross-format `diff` with unified patches, and SHA-256 / SHA-1 / CRC32 checksum manifests without full extraction.
-  - In-memory **Session Password Vault** (`zeroize`-scrubbed, never written to disk in plaintext).
-  - Single-instance launch hand-over, multi-window sync, desktop notifications, OS right-click context menu integration, and background-staged `DragOut` export.
+  - **Encrypted Password Vault**: session passwords stay in memory by default (`zeroize`-scrubbed), with optional OS-protected local encrypted storage (Windows DPAPI / macOS Keychain / Linux Secret Service) and automatic unlock during open, preview, drag-out, and extraction — never plaintext on disk.
+  - Single-instance launch hand-over, multi-window sync, desktop notifications, grouped OS right-click context menu integration, and background-staged `DragOut` export.
 - **Hardened `ziplark-core` security**: Unified Zip Slip path-traversal guard, symlink / hardlink / Windows Reparse Point rejection, Windows reserved device-name & NTFS ADS filtering, special tar device node blocking, and Zip Bomb limits (`ExtractLimits`) enforced across all 10 backends.
 
 ---
@@ -92,7 +92,7 @@ ziplark-mcp --allow-write
 ### Prerequisites
 
 - **Rust**: `1.89` or newer (tested on Rust `1.100.1`).
-- **Linux**: `libfontconfig1-dev`, `libdbus-1-dev`, `libxkbcommon-dev`, `libx11-dev`, `libwayland-dev`, `build-essential`, `g++`. (No GTK3 or WebKitGTK required.)
+- **Linux**: `libfontconfig1-dev`, `libdbus-1-dev`, `libxkbcommon-dev`, `libx11-dev`, `libwayland-dev`, `build-essential`, `g++`.
 - **Windows / macOS**: Standard MSVC or Xcode toolchain. On Windows, `.cargo/config.toml` links the CRT statically (`+crt-static`) so release binaries run cleanly without requiring VC++ Redistributables.
 
 ### Build & Run
@@ -123,7 +123,7 @@ cargo test --release -p ziplyn-desktop --test bench_release -- --ignored --nocap
 
 ### Packaging
 
-Native installer scripts (zero Tauri/WebView dependencies) live under [`packaging/`](packaging):
+Native installer scripts live under [`packaging/`](packaging):
 
 - **Linux**: [`packaging/linux/package-deb.sh`](packaging/linux/package-deb.sh) & [`packaging/linux/package-appimage.sh`](packaging/linux/package-appimage.sh)
 - **macOS**: [`packaging/macos/package-macos.sh`](packaging/macos/package-macos.sh) (`.app` bundle + `.dmg`)
@@ -158,7 +158,7 @@ See [`docs/SECURITY.md`](docs/SECURITY.md) for the full security baseline.
 
 Ziplyn stands on the shoulders of [**Ziplark**](https://github.com/zhitongblog/ziplark) (MIT License, Copyright © 2026 [doaipm](https://doaipm.com)). We deeply thank the Ziplark project for creating `ziplark-core`, `ziplark` (CLI), and `ziplark-mcp`.
 
-Ziplyn replaces Ziplark's Tauri + WebView desktop shell with a clean, native **CPUI** interface and deepens core extraction security while keeping the shared engine, CLI, and MCP server intact.
+Ziplyn rebuilds the desktop shell with a clean, native **CPUI** interface focused on fast startup and simplicity, deepening core extraction security while keeping the shared engine, CLI, and MCP server intact.
 
 ---
 
