@@ -1693,7 +1693,7 @@ fn render_vault_dialog(app: &mut ZiplynApp, ui: &mut Ui<'_>) {
     let dismissed = ui.dialog_dismissed(DLG_VAULT);
 
     ui.dialog(DLG_VAULT).title(lbl_title).children(|ui| {
-        ui.column().w(500).gap(12).children(|ui| {
+        ui.column().w_fill().gap(12).children(|ui| {
             ui.text(lbl_desc).muted().text_sm();
 
             ui.row().w_fill().gap(8).items_center().children(|ui| {
@@ -1726,6 +1726,7 @@ fn render_vault_dialog(app: &mut ZiplynApp, ui: &mut Ui<'_>) {
                     .text_input(&mut app.vault_input)
                     .password()
                     .placeholder(ph_vault_add)
+                    .w_fill()
                     .submitted()
                 {
                     if can_persist {
@@ -1770,7 +1771,14 @@ fn render_vault_dialog(app: &mut ZiplynApp, ui: &mut Ui<'_>) {
                         .iter()
                         .map(|e| {
                             let display = if app.vault_show_plain {
-                                e.secret.as_str().to_string()
+                                const MAX_PLAIN_CHARS: usize = 24;
+                                let s = e.secret.as_str();
+                                if s.chars().count() > MAX_PLAIN_CHARS {
+                                    let prefix: String = s.chars().take(MAX_PLAIN_CHARS).collect();
+                                    format!("{prefix}…")
+                                } else {
+                                    s.to_string()
+                                }
                             } else {
                                 "•".repeat(e.secret.chars().count().clamp(6, 16))
                             };
@@ -1859,7 +1867,7 @@ fn render_vault_dialog(app: &mut ZiplynApp, ui: &mut Ui<'_>) {
                     } else {
                         for (idx, display) in session_items.into_iter().enumerate() {
                             ui.row().w_fill().gap(6).items_center().children(|ui| {
-                                ui.text(display).mono().text_sm();
+                                ui.text(display).mono().text_sm().truncate();
                                 ui.spacer();
                                 if can_persist
                                     && ui
@@ -1983,6 +1991,7 @@ fn render_password_dialog(app: &mut ZiplynApp, ui: &mut Ui<'_>) {
     let lbl_cancel = app.t("btn_cancel");
     let lbl_unlock = app.t("btn_unlock");
     let lbl_try_saved = app.t("btn_try_saved");
+    let lbl_pick_saved = app.t("pw_pick_saved");
     let ph_pw = app.t("ph_pw_enter");
     let ph_label = app.t("ph_pw_label");
 
@@ -1995,9 +2004,29 @@ fn render_password_dialog(app: &mut ZiplynApp, ui: &mut Ui<'_>) {
     let saved_available = app.vault.enabled_saved_len() + app.vault.session_len();
     let show_try_saved = (!app.preferences.auto_try_saved_passwords || app.password_skipped_auto)
         && saved_available > 0;
+    let mut pick_saved_options: Vec<(Option<u64>, String)> = Vec::new();
+    if app.vault.saved_len() > 0 {
+        pick_saved_options.push((None, lbl_pick_saved.to_string()));
+        for e in app.vault.saved_entries() {
+            let dots = "•".repeat(e.secret.chars().count().clamp(6, 10));
+            let disabled_tag = if e.enabled {
+                ""
+            } else if zh {
+                " (已停用)"
+            } else {
+                " (disabled)"
+            };
+            let text = match e.label.as_deref() {
+                Some(lbl) if !lbl.is_empty() => format!("{lbl} ({dots}){disabled_tag}"),
+                _ => format!("#{} · {dots}{disabled_tag}", e.id),
+            };
+            pick_saved_options.push((Some(e.id), text));
+        }
+    }
 
     let mut submit_pw = false;
     let mut try_saved_clicked = false;
+    let mut picked_saved_id: Option<u64> = None;
     let mut cancel_pw = ui.dialog_dismissed(DLG_PASSWORD);
     let prompt_msg = app.password_prompt_msg.clone();
 
@@ -2008,9 +2037,22 @@ fn render_password_dialog(app: &mut ZiplynApp, ui: &mut Ui<'_>) {
                 .text_input(&mut app.password_input)
                 .password()
                 .placeholder(ph_pw)
+                .w_fill()
                 .submitted()
             {
                 submit_pw = true;
+            }
+            if !pick_saved_options.is_empty() {
+                let mut selected: Option<u64> = None;
+                let opts_ref: Vec<(Option<u64>, &str)> = pick_saved_options
+                    .iter()
+                    .map(|(k, v)| (*k, v.as_str()))
+                    .collect();
+                if ui.select(&mut selected, &opts_ref).w_fill().changed() {
+                    if let Some(id) = selected {
+                        picked_saved_id = Some(id);
+                    }
+                }
             }
             ui.select(&mut app.password_save_mode, &mode_opts);
             if app.password_save_mode == PasswordSaveMode::Permanent {
@@ -2054,7 +2096,15 @@ fn render_password_dialog(app: &mut ZiplynApp, ui: &mut Ui<'_>) {
         });
     });
 
-    if try_saved_clicked {
+    if let Some(saved_id) = picked_saved_id {
+        ui.close_dialog(DLG_PASSWORD);
+        crate::vault::zeroize_clear(&mut app.password_input);
+        app.password_label_input.clear();
+        app.password_skipped_auto = false;
+        if let Some(retry) = app.password_retry.take() {
+            app.dispatch_password_retry_saved(retry, saved_id);
+        }
+    } else if try_saved_clicked {
         ui.close_dialog(DLG_PASSWORD);
         crate::vault::zeroize_clear(&mut app.password_input);
         app.password_label_input.clear();

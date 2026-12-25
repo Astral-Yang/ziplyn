@@ -419,6 +419,10 @@ pub enum TaskEvent {
         id: u64,
         report: Box<DiffReport>,
     },
+    DiffLeftUnlocked {
+        id: u64,
+        left_password: Option<String>,
+    },
     Hashed {
         id: u64,
         report: HashReport,
@@ -430,6 +434,7 @@ pub enum TaskEvent {
         id: u64,
         staged: StagedDragDir,
         signature: Vec<String>,
+        archive_folder: bool,
     },
     QuickDone {
         output: PathBuf,
@@ -1231,35 +1236,128 @@ impl TaskRunner {
         right: PathBuf,
         left_password: Option<String>,
         right_password: Option<String>,
+        try_right: bool,
+        auto_try_right: bool,
     ) -> ActiveTask {
         let (task, cancel, tx, waker) =
             self.alloc_task(TaskKind::Diff, TaskKind::Diff.default_label());
         let id = task.id;
+        let skip_auto = Arc::clone(&task.skip_auto_password);
+        let plan = self.take_password_plan(if try_right {
+            right_password.clone()
+        } else {
+            left_password.clone()
+        });
 
         thread::spawn(move || {
-            let opts = DiffOptions {
-                left_password: clean_opt(left_password),
-                right_password: clean_opt(right_password),
-                content: true,
-                ..DiffOptions::default()
+            let run_core_diff = |lp: Option<String>, rp: Option<String>| {
+                let opts = DiffOptions {
+                    left_password: clean_opt(lp),
+                    right_password: clean_opt(rp),
+                    content: true,
+                    ..DiffOptions::default()
+                };
+                let mut last_sent: Option<Instant> = None;
+                let mut on_progress = |p: Progress| -> bool {
+                    if cancel.load(Ordering::Relaxed) {
+                        return false;
+                    }
+                    if last_sent.is_none_or(|t| t.elapsed() >= PROGRESS_INTERVAL) {
+                        last_sent = Some(Instant::now());
+                        send_and_wake(&tx, &waker, TaskEvent::Progress { id, progress: p });
+                    }
+                    true
+                };
+                core_diff(&left, &right, &opts, Some(&mut on_progress))
             };
-            let mut last_sent: Option<Instant> = None;
-            let mut on_progress = |p: Progress| -> bool {
-                if cancel.load(Ordering::Relaxed) {
-                    return false;
+
+            let event = if try_right {
+                match run_with_candidates(id, plan, &cancel, &skip_auto, &tx, &waker, |pw| {
+                    run_core_diff(left_password.clone(), pw)
+                }) {
+                    CandidateRunOutcome::Ok(report, matched) => {
+                        send_matched(&tx, &waker, id, matched);
+                        TaskEvent::Diffed {
+                            id,
+                            report: Box::new(report),
+                        }
+                    }
+                    CandidateRunOutcome::PasswordExhausted {
+                        bad_password,
+                        tried_count,
+                    } => TaskEvent::PasswordExhausted {
+                        id,
+                        kind: TaskKind::Diff,
+                        bad_password,
+                        tried_count,
+                    },
+                    CandidateRunOutcome::Err(err) => map_task_error(id, TaskKind::Diff, err),
                 }
-                if last_sent.is_none_or(|t| t.elapsed() >= PROGRESS_INTERVAL) {
-                    last_sent = Some(Instant::now());
-                    send_and_wake(&tx, &waker, TaskEvent::Progress { id, progress: p });
+            } else {
+                let right_candidates = if auto_try_right {
+                    plan.candidates.clone()
+                } else {
+                    Vec::new()
+                };
+                match run_with_candidates(id, plan, &cancel, &skip_auto, &tx, &waker, |pw| {
+                    probe_archive_password(&left, &pw, &None, &cancel, &skip_auto)?;
+                    Ok(pw)
+                }) {
+                    CandidateRunOutcome::Ok(resolved_lp, matched) => {
+                        send_matched(&tx, &waker, id, matched);
+                        send_and_wake(
+                            &tx,
+                            &waker,
+                            TaskEvent::DiffLeftUnlocked {
+                                id,
+                                left_password: resolved_lp.clone(),
+                            },
+                        );
+                        let right_plan = PasswordPlan {
+                            try_none_first: true,
+                            candidates: right_candidates,
+                        };
+                        match run_with_candidates(
+                            id,
+                            right_plan,
+                            &cancel,
+                            &skip_auto,
+                            &tx,
+                            &waker,
+                            |rp| run_core_diff(resolved_lp.clone(), rp),
+                        ) {
+                            CandidateRunOutcome::Ok(report, right_matched) => {
+                                send_matched(&tx, &waker, id, right_matched);
+                                TaskEvent::Diffed {
+                                    id,
+                                    report: Box::new(report),
+                                }
+                            }
+                            CandidateRunOutcome::PasswordExhausted {
+                                bad_password,
+                                tried_count,
+                            } => TaskEvent::PasswordExhausted {
+                                id,
+                                kind: TaskKind::Diff,
+                                bad_password,
+                                tried_count,
+                            },
+                            CandidateRunOutcome::Err(err) => {
+                                map_task_error(id, TaskKind::Diff, err)
+                            }
+                        }
+                    }
+                    CandidateRunOutcome::PasswordExhausted {
+                        bad_password,
+                        tried_count,
+                    } => TaskEvent::PasswordExhausted {
+                        id,
+                        kind: TaskKind::Diff,
+                        bad_password,
+                        tried_count,
+                    },
+                    CandidateRunOutcome::Err(err) => map_task_error(id, TaskKind::Diff, err),
                 }
-                true
-            };
-            let event = match core_diff(&left, &right, &opts, Some(&mut on_progress)) {
-                Ok(report) => TaskEvent::Diffed {
-                    id,
-                    report: Box::new(report),
-                },
-                Err(err) => map_task_error(id, TaskKind::Diff, err),
             };
             send_and_wake(&tx, &waker, event);
         });
@@ -1417,6 +1515,7 @@ impl TaskRunner {
         &mut self,
         archive: PathBuf,
         entries: Vec<String>,
+        archive_folder: bool,
         password: Option<String>,
         encoding: Option<String>,
     ) -> ActiveTask {
@@ -1443,13 +1542,22 @@ impl TaskRunner {
                     }
                     true
                 };
-                StagedDragDir::extract_entries(
-                    &archive,
-                    &entries,
-                    pw,
-                    clean_enc.clone(),
-                    Some(&mut on_progress),
-                )
+                if archive_folder {
+                    StagedDragDir::extract_archive_folder(
+                        &archive,
+                        pw,
+                        clean_enc.clone(),
+                        Some(&mut on_progress),
+                    )
+                } else {
+                    StagedDragDir::extract_entries(
+                        &archive,
+                        &entries,
+                        pw,
+                        clean_enc.clone(),
+                        Some(&mut on_progress),
+                    )
+                }
             });
             let event = match outcome {
                 CandidateRunOutcome::Ok(staged, matched) => {
@@ -1458,6 +1566,7 @@ impl TaskRunner {
                         id,
                         staged,
                         signature,
+                        archive_folder,
                     }
                 }
                 CandidateRunOutcome::PasswordExhausted {
@@ -1772,14 +1881,21 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
         let archive = dir.join("ntfs_cancel.zip");
-        // Write two 64 MiB deflated entries (~64 KiB compressed) so parallel extraction
-        // stays mid-flight long enough even with optimized codecs to reliably cancel.
+        let entry_names = [
+            "dir/item_0000.txt",
+            "dir/item_0001.txt",
+            "dir/item_0002.txt",
+            "dir/item_0003.txt",
+        ];
+        // Write four 64 MiB deflated entries (~64 KiB compressed each) so parallel
+        // extraction stays mid-flight long enough on fast Windows CI runners (default
+        // ~15.6 ms timer tick) to reliably cancel while a locked file is open.
         {
             let mut w = zip::ZipWriter::new(fs::File::create(&archive).unwrap());
             let opts = zip::write::SimpleFileOptions::default()
                 .compression_method(zip::CompressionMethod::Deflated);
             let data = vec![b'Z'; 64 * 1024 * 1024];
-            for name in ["dir/item_0000.txt", "dir/item_0001.txt"] {
+            for name in entry_names {
                 w.start_file(name, opts).unwrap();
                 w.write_all(&data).unwrap();
             }
@@ -1797,24 +1913,26 @@ mod tests {
                 archive.clone()
             };
             let dest = sub.join("out");
-            let locked_path = if is_here {
-                sub.join("dir/item_0000.txt")
+            let base_dir = if is_here { &sub } else { &dest };
+            let locked_paths: Vec<_> = entry_names.iter().map(|n| base_dir.join(n)).collect();
+            let pre_locks: Vec<fs::File> = if !is_here {
+                // Lock every entry up front so cancelling ANY parallel worker hits
+                // ERROR_SHARING_VIOLATION (32) rather than racing an unlocked peer file.
+                locked_paths
+                    .iter()
+                    .map(|p| {
+                        fs::create_dir_all(p.parent().unwrap()).unwrap();
+                        fs::OpenOptions::new()
+                            .create(true)
+                            .read(true)
+                            .write(true)
+                            .share_mode(0x1 | 0x2) // FILE_SHARE_READ | FILE_SHARE_WRITE (no FILE_SHARE_DELETE)
+                            .open(p)
+                            .unwrap()
+                    })
+                    .collect()
             } else {
-                dest.join("dir/item_0000.txt")
-            };
-            let pre_lock = if !is_here {
-                fs::create_dir_all(locked_path.parent().unwrap()).unwrap();
-                Some(
-                    fs::OpenOptions::new()
-                        .create(true)
-                        .read(true)
-                        .write(true)
-                        .share_mode(0x1 | 0x2) // FILE_SHARE_READ | FILE_SHARE_WRITE (no FILE_SHARE_DELETE)
-                        .open(&locked_path)
-                        .unwrap(),
-                )
-            } else {
-                None
+                Vec::new()
             };
 
             let mut runner = TaskRunner::new();
@@ -1834,44 +1952,49 @@ mod tests {
                 })
             };
 
-            let mut late_lock: Option<fs::File> = None;
+            let mut late_locks: Vec<(std::path::PathBuf, fs::File)> = Vec::new();
             let mut terminal = None;
             let mut cancelled = false;
-            for _ in 0..2000 {
-                // The smart job writes into its private staging directory.
-                let staged = fs::read_dir(&sub)
-                    .unwrap()
-                    .flatten()
-                    .find(|e| e.file_name().to_string_lossy().starts_with(".ziplyn-"))
-                    .map(|e| e.path().join("contents/dir/item_0000.txt"));
-                let locked_path = staged.as_ref().unwrap_or(&locked_path);
-                if is_here && late_lock.is_none() && locked_path.exists() {
-                    if let Ok(h) = fs::OpenOptions::new()
-                        .read(true)
-                        .share_mode(0x1 | 0x2) // FILE_SHARE_READ | FILE_SHARE_WRITE (no FILE_SHARE_DELETE)
-                        .open(locked_path)
+            let start = Instant::now();
+            while start.elapsed() < Duration::from_secs(20) {
+                if is_here {
+                    // The smart job writes into its private staging directory.
+                    if let Some(staged_root) = fs::read_dir(&sub)
+                        .unwrap()
+                        .flatten()
+                        .find(|e| e.file_name().to_string_lossy().starts_with(".ziplyn-"))
+                        .map(|e| e.path().join("contents"))
                     {
-                        late_lock = Some(h);
-                        active.request_cancel();
-                        cancelled = true;
+                        for name in entry_names {
+                            let p = staged_root.join(name);
+                            if !late_locks.iter().any(|(lp, _)| lp == &p) && p.exists() {
+                                if let Ok(h) = fs::OpenOptions::new()
+                                    .read(true)
+                                    .share_mode(0x1 | 0x2) // FILE_SHARE_READ | FILE_SHARE_WRITE (no FILE_SHARE_DELETE)
+                                    .open(&p)
+                                {
+                                    late_locks.push((p, h));
+                                    if !cancelled {
+                                        active.request_cancel();
+                                        cancelled = true;
+                                    }
+                                }
+                            }
+                        }
                     }
-                } else if !is_here
-                    && !cancelled
-                    && fs::metadata(locked_path).is_ok_and(|m| m.len() > 0)
+                } else if !cancelled
+                    && locked_paths
+                        .iter()
+                        .any(|p| fs::metadata(p).is_ok_and(|m| m.len() > 0))
                 {
-                    // Wait until extraction has actually started writing `item_0000.txt`
-                    // before cancelling, so parallel worker 1 cannot trigger cancel
-                    // before `item_0000.txt` is opened and tracked for cleanup.
+                    // Cancel immediately once preallocation/writing starts on any locked entry.
                     active.request_cancel();
                     cancelled = true;
                 }
                 for ev in runner.drain_events() {
                     match ev {
                         TaskEvent::Progress { progress, .. } => {
-                            if !is_here
-                                && !cancelled
-                                && progress.current_path.contains("item_0000.txt")
-                            {
+                            if !is_here && !cancelled && progress.current_path.contains("item_") {
                                 active.request_cancel();
                                 cancelled = true;
                             }
@@ -1882,15 +2005,19 @@ mod tests {
                 if terminal.is_some() {
                     break;
                 }
-                thread::sleep(Duration::from_millis(1));
+                // Avoid ~15.6 ms default Windows sleep ticks while waiting to trigger cancel.
+                if cancelled {
+                    thread::sleep(Duration::from_millis(1));
+                } else {
+                    thread::yield_now();
+                }
             }
             assert!(
-                pre_lock.is_some() || late_lock.is_some(),
-                "{label}: failed to acquire NTFS lock on {}",
-                locked_path.display()
+                !pre_locks.is_empty() || !late_locks.is_empty(),
+                "{label}: failed to acquire NTFS lock on any extracted entry"
             );
-            drop(late_lock);
-            drop(pre_lock);
+            drop(late_locks);
+            drop(pre_locks);
             let expected_kind = if is_here {
                 TaskKind::ExtractHere
             } else {
@@ -1904,7 +2031,10 @@ mod tests {
                 }) => {
                     assert_eq!(kind, expected_kind);
                     assert!(
-                        msg.contains("item_0000.txt") && msg.contains("32"),
+                        entry_names.iter().any(|n| {
+                            let file = n.rsplit('/').next().unwrap();
+                            msg.contains(file)
+                        }) && msg.contains("32"),
                         "{label}: missing locked path or os error 32 in cleanup_warning: {msg}"
                     );
                 }

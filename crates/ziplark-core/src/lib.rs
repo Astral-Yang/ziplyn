@@ -2091,13 +2091,15 @@ pub fn diff(
                 let mut right_bytes_cache: Option<Vec<u8>> = None;
 
                 if !is_mod {
-                    if let (Some(lc), Some(rc)) = (l.crc32, r.crc32) {
-                        if lc != 0 || rc != 0 || l.size == 0 {
-                            is_mod = lc != rc;
-                        }
+                    let has_crc = matches!(
+                        (l.crc32, r.crc32),
+                        (Some(lc), Some(rc)) if lc != 0 || rc != 0 || l.size == 0
+                    );
+                    if has_crc {
+                        is_mod = l.crc32 != r.crc32;
                     } else if l.size > 0 && l.size <= 16 * 1024 * 1024 {
-                        // Formats like tar (and RAR5 BLAKE2sp entries) don't store
-                        // per-entry CRC32 in headers; compare bytes directly when sizes match.
+                        // Formats without header CRC32 (tar, RAR5 BLAKE2sp, and AE-2 AES ZIP
+                        // entries which store CRC32 = 0) compare bytes directly when sizes match.
                         let lb =
                             read_diff_entry(left, &l.path, &opts.left_password, 16 * 1024 * 1024)?;
                         let rb = read_diff_entry(
