@@ -136,6 +136,7 @@ class FileIcons(unittest.TestCase):
             self.assertEqual(len(items), 32)
             self.assertEqual({item.findtext(".//{*}FileType")[1:] for item in items}, set(MIME))
             for item in items:
+                self.assertEqual(item.attrib["Parameters"], '--association "%1"')
                 ext = item.findtext(".//{*}FileType")[1:]
                 logo = item.findtext("{*}Logo").replace("\\", "/")
                 self.assertEqual((stage / logo).read_bytes(), frames(ext)[256])

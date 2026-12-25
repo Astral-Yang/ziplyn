@@ -268,13 +268,13 @@ def msix(stage):
         (folder / f"{ext}.png").write_bytes(frames(ext)[256])
         # Keep the old association identity for ZIP when upgrading.
         name = "ziplynarchives" if ext == "zip" else f"ziplyn{ext}"
-        entries.append(f"""<uap:Extension Category="windows.fileTypeAssociation">
-          <uap:FileTypeAssociation Name="{name}">
+        entries.append(f"""<uap3:Extension Category="windows.fileTypeAssociation">
+          <uap3:FileTypeAssociation Name="{name}" Parameters="--association &quot;%1&quot;">
             <uap:DisplayName>Ziplyn {ext.upper()} Archive</uap:DisplayName>
             <uap:Logo>Assets\\Files\\{ext}.png</uap:Logo>
             <uap:SupportedFileTypes><uap:FileType>.{ext}</uap:FileType></uap:SupportedFileTypes>
-          </uap:FileTypeAssociation>
-        </uap:Extension>""")
+          </uap3:FileTypeAssociation>
+        </uap3:Extension>""")
     manifest.write_text(template.replace(marker, "\n        ".join(entries)), encoding="utf-8")
 
 

@@ -35,6 +35,8 @@ try {
         $value = [Microsoft.Win32.Registry]::GetValue("HKEY_CLASSES_ROOT\$key\DefaultIcon",'','')
         if ($value -and $value.StartsWith("$stage\Assets\Files\",[StringComparison]::OrdinalIgnoreCase)) {
             if (!(Test-Path -LiteralPath $value)) { throw "Missing $value" }
+            $argsTemplate = [Microsoft.Win32.Registry]::GetValue("HKEY_CLASSES_ROOT\$key\shell\open",'Parameters','')
+            if ($argsTemplate -ne '--association "%1"') { throw "Missing association action on $key" }
             $value
         }
     }

@@ -6,7 +6,7 @@
 !define MUI_UNICON "..\icons\icon.ico"
 
 !ifndef VERSION
-  !define VERSION "1.0.5"
+  !define VERSION "1.1.0"
 !endif
 !ifndef BIN_PATH
   !define BIN_PATH "..\..\target\x86_64-pc-windows-msvc\release\ziplyn.exe"
@@ -35,6 +35,11 @@ Section "Ziplyn"
   SetOutPath "$INSTDIR"
   File "${BIN_PATH}"
 !ifdef DLL_PATH
+  IfFileExists "$INSTDIR\ziplyn_shell_ext.dll" 0 dll_ready
+    Delete "$INSTDIR\ziplyn_shell_ext.dll.old"
+    Rename "$INSTDIR\ziplyn_shell_ext.dll" "$INSTDIR\ziplyn_shell_ext.dll.old"
+    Delete /REBOOTOK "$INSTDIR\ziplyn_shell_ext.dll.old"
+  dll_ready:
   File "/oname=ziplyn_shell_ext.dll" "${DLL_PATH}"
 !endif
 !ifdef SPARSE_MSIX_PATH
@@ -77,13 +82,14 @@ Section "Uninstall"
     Abort "Cannot remove Ziplyn integration."
   cleaned:
   Delete "$INSTDIR\ziplyn.exe"
-  Delete "$INSTDIR\ziplyn_shell_ext.dll"
+  Delete /REBOOTOK "$INSTDIR\ziplyn_shell_ext.dll"
+  Delete /REBOOTOK "$INSTDIR\ziplyn_shell_ext.dll.old"
   Delete "$INSTDIR\ZiplynShell.msix"
   Delete "$INSTDIR\LICENSE"
   Delete "$INSTDIR\NOTICE"
   Delete "$INSTDIR\THIRD_PARTY_LICENSES.md"
   Delete "$INSTDIR\Uninstall.exe"
-  RMDir "$INSTDIR"
+  RMDir /REBOOTOK "$INSTDIR"
 
   Delete "$SMPROGRAMS\Ziplyn\Ziplyn.lnk"
   Delete "$SMPROGRAMS\Ziplyn\Uninstall Ziplyn.lnk"

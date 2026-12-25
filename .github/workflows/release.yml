@@ -35,6 +35,17 @@ jobs:
           [[ "$ver" =~ ^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]] || { echo "Expected major.minor.patch"; exit 1; }
           echo "tag=$tag" >> "$GITHUB_OUTPUT"
           echo "version=$ver" >> "$GITHUB_OUTPUT"
+      - uses: actions/checkout@v5
+      - name: Verify Cargo.toml version matches release tag
+        shell: bash
+        env:
+          VERSION: ${{ steps.v.outputs.version }}
+        run: |
+          cargo_ver="$(sed -n '/^\[workspace\.package\]/,/^\[/{s/^version = "\([^"]*\)"/\1/p}' Cargo.toml | head -n1)"
+          if [ "$cargo_ver" != "$VERSION" ]; then
+            echo "ERROR: Cargo.toml workspace version ($cargo_ver) does not match release version ($VERSION)"
+            exit 1
+          fi
 
   linux:
     needs: meta
@@ -276,11 +287,22 @@ jobs:
           $stage = "dist\ziplyn-$ver-windows-x64"
           New-Item -ItemType Directory -Force -Path $stage | Out-Null
           Copy-Item target\x86_64-pc-windows-msvc\release\ziplyn.exe,
+                    target\x86_64-pc-windows-msvc\release\ziplyn_shell_ext.dll,
                     target\x86_64-pc-windows-msvc\release\ziplark.exe,
                     target\x86_64-pc-windows-msvc\release\ziplark-mcp.exe,
                     LICENSE, NOTICE, THIRD_PARTY_LICENSES.md, README.md $stage
-          Compress-Archive -Path $stage -DestinationPath "dist\Ziplyn-$ver-windows-x64-portable.zip" -Force
+          $portableZip = "dist\Ziplyn-$ver-windows-x64-portable.zip"
+          Compress-Archive -Path $stage -DestinationPath $portableZip -Force
           Remove-Item -Recurse -Force $stage
+          Add-Type -AssemblyName System.IO.Compression.FileSystem
+          $z = [IO.Compression.ZipFile]::OpenRead((Resolve-Path $portableZip).Path)
+          try {
+            if (-not ($z.Entries | Where-Object { $_.Name -eq 'ziplyn_shell_ext.dll' })) {
+              throw "Portable ZIP is missing ziplyn_shell_ext.dll"
+            }
+          } finally {
+            $z.Dispose()
+          }
 
           dotnet tool install --global wix --version 5.*
           $wixArgs = @(
