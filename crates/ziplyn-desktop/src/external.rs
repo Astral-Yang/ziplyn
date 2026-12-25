@@ -225,7 +225,7 @@ mod tests {
     fn settle(h: &mut Harness<ZiplynApp>) {
         for _ in 0..300 {
             h.frame();
-            if !h.app.is_busy() {
+            if !h.app.is_busy() && !h.app.is_inline_preview_loading() {
                 return;
             }
             std::thread::sleep(Duration::from_millis(10));
@@ -385,16 +385,16 @@ mod tests {
         assert_eq!(fs::read(&opened).unwrap(), b"hello-win");
 
         // Image preview & step next on backslash ZIP.
-        h.app.start_preview("dir/01.png".to_owned());
+        h.app.select_and_preview_entry("dir/01.png".to_owned());
         settle(&mut h);
         assert_eq!(
-            h.app.preview_data().map(|p| p.path.as_str()),
+            h.app.inline_preview_data().map(|p| p.path.as_str()),
             Some(r"dir\01.png")
         );
-        h.app.step_image(true);
+        h.app.step_inline_image(true);
         settle(&mut h);
         assert_eq!(
-            h.app.preview_data().map(|p| p.path.as_str()),
+            h.app.inline_preview_data().map(|p| p.path.as_str()),
             Some(r"dir\02.png")
         );
 

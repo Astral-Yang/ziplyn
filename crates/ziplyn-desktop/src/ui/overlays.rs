@@ -1,15 +1,14 @@
-//! Slide-over Sheets (Quick Preview, Settings) and focused Dialogs (Grep, Diff,
+//! Slide-over Settings Sheet and focused Dialogs (Grep, Diff,
 //! Checksums, Session Vault, Password, Rename, Confirmations).
 
 use crate::app::{ToastKind, ZiplynApp};
 use crate::format::fmt_bytes;
 use crate::i18n::Lang;
-use crate::preview::PreviewKind;
 use crate::ui::{
     DLG_ADD_DROPPED, DLG_DIFF, DLG_GREP, DLG_HASH, DLG_OVERWRITE, DLG_PASSWORD, DLG_REMOVE,
-    DLG_RENAME, DLG_SALVAGE, DLG_VAULT, FILE_DLG_EXTRACT_PREVIEW, SHEET_PREVIEW, SHEET_SETTINGS,
+    DLG_RENAME, DLG_SALVAGE, DLG_VAULT, SHEET_SETTINGS,
 };
-use cpui::{Align, Appearance, FileDialog, IconName, Ui};
+use cpui::{Align, Appearance, IconName, Ui};
 use ziplark_core::{DiffStatus, HashAlgorithm};
 
 const HASH_ALGO_OPTIONS: [(HashAlgorithm, &str); 3] = [
@@ -20,7 +19,6 @@ const HASH_ALGO_OPTIONS: [(HashAlgorithm, &str); 3] = [
 
 pub fn render_overlays(app: &mut ZiplynApp, ui: &mut Ui<'_>) {
     open_pending_overlays(app, ui);
-    render_preview_sheet(app, ui);
     render_settings_sheet(app, ui);
     render_grep_dialog(app, ui);
     render_diff_dialog(app, ui);
@@ -33,10 +31,6 @@ pub fn render_overlays(app: &mut ZiplynApp, ui: &mut Ui<'_>) {
 }
 
 fn open_pending_overlays(app: &mut ZiplynApp, ui: &mut Ui<'_>) {
-    if app.need_open_preview_sheet {
-        app.need_open_preview_sheet = false;
-        ui.open_dialog(SHEET_PREVIEW);
-    }
     if app.need_open_settings_sheet {
         app.need_open_settings_sheet = false;
         ui.open_dialog(SHEET_SETTINGS);
@@ -80,173 +74,6 @@ fn open_pending_overlays(app: &mut ZiplynApp, ui: &mut Ui<'_>) {
     if app.need_open_add_dropped_dialog {
         app.need_open_add_dropped_dialog = false;
         ui.open_dialog(DLG_ADD_DROPPED);
-    }
-}
-
-fn render_preview_sheet(app: &mut ZiplynApp, ui: &mut Ui<'_>) {
-    let mut step = None;
-    let (win_w, win_h) = ui.window_size();
-    let panel_w = (win_w * 0.85).clamp(320., 1080.);
-    let image = matches!(
-        app.preview.as_ref().map(|p| &p.kind),
-        Some(PreviewKind::Image { .. })
-    );
-    let mut zoom = app.preview_zoom;
-    let lbl_title = app.t("dlg_preview");
-    let lbl_copy = app.t("btn_copy");
-    let lbl_extract_file = app.t("btn_extract_file");
-    let lbl_close = app.t("btn_close");
-
-    let mut copy_text: Option<String> = None;
-    let mut want_extract = false;
-    let mut want_close = false;
-
-    let zh = app.lang == Lang::ZhCn;
-    let (subtitle, header_name) = match &app.preview {
-        Some(p) => {
-            let mut meta = fmt_bytes(p.size);
-            if p.truncated {
-                meta.push_str(&if zh {
-                    format!(" · 仅预览前 {}", fmt_bytes(p.returned_bytes as u64))
-                } else {
-                    format!(" · showing first {}", fmt_bytes(p.returned_bytes as u64))
-                });
-            }
-            if let PreviewKind::Image { width, height, .. } = &p.kind {
-                meta.push_str(&format!(" · {width}×{height}"));
-            }
-            (meta, p.path.clone())
-        }
-        None => (String::new(), lbl_title.to_string()),
-    };
-
-    ui.sheet(SHEET_PREVIEW)
-        .title(&header_name)
-        .description(&subtitle)
-        .size(if image { panel_w } else { 520. })
-        .children(|ui| {
-            let Some(p) = &app.preview else {
-                return;
-            };
-            let mut scale = 1.;
-            if let PreviewKind::Image { width, height, .. } = &p.kind {
-                let fit = ((panel_w - 64.) / *width as f32)
-                    .min((win_h - 240.).max(1.) / *height as f32)
-                    .min(1.);
-                scale = zoom.unwrap_or(fit);
-                ui.row().w_fill().gap(4).children(|ui| {
-                    if ui
-                        .button(if zh { "上一张" } else { "Previous" })
-                        .small()
-                        .clicked()
-                    {
-                        step = Some(false);
-                    }
-                    if ui
-                        .button(if zh { "下一张" } else { "Next" })
-                        .small()
-                        .clicked()
-                    {
-                        step = Some(true);
-                    }
-                    if ui
-                        .button(if zh { "适应窗口" } else { "Fit" })
-                        .small()
-                        .clicked()
-                    {
-                        zoom = None;
-                    }
-                    if ui.button("1:1").small().clicked() {
-                        zoom = Some(1.);
-                    }
-                    if ui.button("−").small().clicked() {
-                        zoom = Some((scale / 1.25).max(fit.min(0.05)));
-                    }
-                    if ui.button("+").small().clicked() {
-                        zoom = Some((scale * 1.25).min(8.));
-                    }
-                    ui.text(format!("{:.0}%", scale * 100.)).text_sm();
-                });
-            }
-            let scroll = ui.scroll().fill();
-            let scroll = if image { scroll.both_axes() } else { scroll };
-            scroll.children(|ui| match &p.kind {
-                PreviewKind::Text(text) => {
-                    ui.text(text).mono().text_sm();
-                }
-                PreviewKind::Image {
-                    bitmap,
-                    width,
-                    height,
-                } => {
-                    let w = (*width as f32 * scale).max(1.);
-                    let h = ((*height as f32) * scale).max(1.0);
-                    ui.image(bitmap).alt(&p.path).size(w, h);
-                }
-                PreviewKind::Binary { hex_dump } => {
-                    ui.text(hex_dump).mono().text_sm();
-                }
-            });
-
-            ui.separator();
-            ui.row().w_fill().gap(8).children(|ui| {
-                if let PreviewKind::Text(text) = &p.kind {
-                    if ui
-                        .button(lbl_copy)
-                        .icon(IconName::Copy)
-                        .outline()
-                        .small()
-                        .clicked()
-                    {
-                        copy_text = Some(text.clone());
-                    }
-                }
-                if ui
-                    .button(lbl_extract_file)
-                    .icon(IconName::Download)
-                    .outline()
-                    .small()
-                    .clicked()
-                {
-                    want_extract = true;
-                }
-                ui.spacer();
-                if ui.button(lbl_close).primary().small().clicked() {
-                    want_close = true;
-                }
-            });
-        });
-
-    app.preview_zoom = zoom;
-    if let Some(forward) = step {
-        app.step_image(forward);
-    }
-    if let Some(txt) = copy_text {
-        ui.copy_text(txt);
-        let msg = app.t("toast_copied").to_string();
-        app.push_toast(ToastKind::Success, msg, None);
-    }
-    if want_extract {
-        app.preview_extract_path = app.preview.as_ref().map(|p| p.path.clone());
-        ui.close_dialog(SHEET_PREVIEW);
-        ui.show_file_dialog(
-            FILE_DLG_EXTRACT_PREVIEW,
-            FileDialog::open_folder().title(app.t("fdlg_extract_file")),
-        );
-    }
-    if want_close {
-        ui.close_dialog(SHEET_PREVIEW);
-    }
-    if (want_close || want_extract || !ui.is_dialog_open(SHEET_PREVIEW)) && app.preview.is_some() {
-        if app
-            .active_task
-            .as_ref()
-            .is_some_and(|t| t.kind == crate::task::TaskKind::Preview)
-        {
-            app.cancel_active_task();
-        }
-        app.preview = None;
-        app.preview_cursor = None;
     }
 }
 
@@ -333,12 +160,18 @@ fn render_menu_editor(
 ) -> bool {
     let text = |cn, en| if zh { cn } else { en };
     let menu = &mut state.menu;
+    let mut changed = false;
     ui.separator();
-    ui.switch(
-        &mut menu.flat,
-        text("平铺（仅 EXE 经典菜单）", "Flat layout (classic EXE only)"),
-    )
-    .disabled(state.packaged || busy);
+    if ui
+        .switch(
+            &mut menu.flat,
+            text("平铺（仅 EXE 经典菜单）", "Flat layout (classic EXE only)"),
+        )
+        .disabled(state.packaged || busy)
+        .changed()
+    {
+        changed = true;
+    }
     ui.text(text(
         "Windows 11 新版菜单会合并同一应用的命令。",
         "Windows 11 groups commands from the same app.",
@@ -358,7 +191,6 @@ fn render_menu_editor(
                 ui.row().w(118).children(|ui| {
                     if ui
                         .checkbox(&mut enabled, fmt.to_ascii_uppercase())
-                        .disabled(busy)
                         .changed()
                     {
                         if enabled {
@@ -366,6 +198,7 @@ fn render_menu_editor(
                         } else {
                             menu.formats.retain(|f| f != fmt)
                         }
+                        changed = true;
                     }
                 });
             }
@@ -397,44 +230,38 @@ fn render_menu_editor(
             for &(key, cn, en) in row {
                 let mut visible = !menu.hidden.iter().any(|k| k == key);
                 ui.row().w(194).children(|ui| {
-                    if ui
-                        .checkbox(&mut visible, text(cn, en))
-                        .disabled(busy)
-                        .changed()
-                    {
+                    if ui.checkbox(&mut visible, text(cn, en)).changed() {
                         if visible {
                             menu.hidden.retain(|k| k != key)
                         } else {
                             menu.hidden.push(key.into())
                         }
+                        changed = true;
                     }
                 });
             }
         });
     }
     ui.text(text("Demo.zip 含 a.txt、b.txt 时，智能解压会创建 Demo 文件夹，解压到此处会直接放在当前目录。","With a.txt and b.txt in Demo.zip, Smart extract creates Demo. Extract here puts both in the current folder.")).muted().text_sm();
-    let mut apply = false;
-    ui.row().gap(8).children(|ui| {
+    ui.row().gap(8).items_center().children(|ui| {
         if ui
             .button(text("恢复默认", "Restore defaults"))
             .outline()
             .small()
-            .disabled(busy)
+            .disabled(busy || *menu == Default::default())
             .clicked()
+            && *menu != Default::default()
         {
             *menu = Default::default();
+            changed = true;
         }
-        apply = ui
-            .button(text("应用菜单", "Apply menu"))
-            .primary()
-            .small()
-            .disabled(busy)
-            .clicked();
-        if *menu != state.saved_menu {
-            ui.text(text("尚未应用", "Unsaved changes"))
-                .muted()
-                .text_sm();
-        }
+        ui.text(if busy {
+            text("正在保存…", "Saving…")
+        } else {
+            text("修改即时生效", "Applies immediately")
+        })
+        .muted()
+        .text_sm();
     });
     ui.separator();
     ui.text(text("菜单预览", "Menu preview"))
@@ -476,7 +303,7 @@ fn render_menu_editor(
                 }
             });
     }
-    apply
+    changed
 }
 fn render_settings_sheet(app: &mut ZiplynApp, ui: &mut Ui<'_>) {
     use crate::integration::Action;
@@ -515,7 +342,7 @@ fn render_settings_sheet(app: &mut ZiplynApp, ui: &mut Ui<'_>) {
 
     ui.sheet(SHEET_SETTINGS)
         .title(lbl_settings)
-        .size(460)
+        .size(500)
         .children(|ui| {
             let text = |cn, en| if zh { cn } else { en };
             let tabs = [
@@ -525,23 +352,20 @@ fn render_settings_sheet(app: &mut ZiplynApp, ui: &mut Ui<'_>) {
                 text("右键菜单", "Context menu"),
                 text("文件关联", "File associations"),
             ];
-            ui.column().w_fill().gap(4).children(|ui| {
-                for (r, row) in tabs.chunks(3).enumerate() {
-                    ui.row().gap(6).children(|ui| {
-                        for (c, &label) in row.iter().enumerate() {
-                            let index = r * 3 + c;
-                            let button = ui.button(label).small();
-                            let button = if app.integration.category == index {
-                                button.primary()
-                            } else {
-                                button.ghost()
-                            };
-                            if button.clicked() {
-                                app.integration.category = index;
-                            }
+            ui.scroll().both_axes().w_fill().h(38).children(|ui| {
+                ui.row().gap(6).items_center().pr(8).children(|ui| {
+                    for (index, &label) in tabs.iter().enumerate() {
+                        let button = ui.button(label).small();
+                        let button = if app.integration.category == index {
+                            button.primary()
+                        } else {
+                            button.ghost()
+                        };
+                        if button.clicked() {
+                            app.integration.category = index;
                         }
-                    });
-                }
+                    }
+                });
             });
             ui.separator();
             ui.scroll().fill().children(|ui| {
@@ -784,7 +608,6 @@ fn render_file_associations(
 
     let controls_disabled = busy || unavailable || app.integration.defaults.is_empty();
 
-    ui.separator();
     ui.column().w_fill().gap(10).children(|ui| {
         ui.row().w_fill().items_center().children(|ui| {
             ui.text(if zh { "文件关联" } else { "File associations" })
@@ -1118,7 +941,7 @@ fn render_grep_dialog(app: &mut ZiplynApp, ui: &mut Ui<'_>) {
         app.start_grep(pattern);
     } else if let Some(entry) = preview_entry {
         ui.close_dialog(DLG_GREP);
-        app.start_preview(entry);
+        app.select_and_preview_entry(entry);
     } else if want_close {
         ui.close_dialog(DLG_GREP);
     }
@@ -1781,26 +1604,30 @@ mod association_tests {
         #[derive(Default)]
         struct Editor {
             state: crate::integration::Integration,
-            apply: bool,
+            applies: usize,
         }
         impl cpui::App for Editor {
             fn ui(&mut self, ui: &mut Ui<'_>) {
                 ui.column().w_fill().children(|ui| {
-                    self.apply |= render_menu_editor(&mut self.state, ui, true, false);
+                    if render_menu_editor(&mut self.state, ui, true, false) {
+                        self.applies += 1;
+                    }
                 });
             }
         }
         let mut h = Harness::new(Editor::default());
+        assert!(h.find(Role::Button, "应用菜单").is_none());
         h.click(Role::CheckBox, "7Z");
         h.click(Role::CheckBox, "ZIP");
         h.click(Role::CheckBox, "ZIP");
         assert_eq!(h.app.state.menu.formats, ["7z", "zip"]);
+        assert_eq!(h.app.applies, 3);
         h.click(Role::CheckBox, "解压到桌面");
         assert_eq!(h.app.state.menu.hidden, ["extract-desktop"]);
-        h.click(Role::Button, "应用菜单");
-        assert!(h.app.apply);
+        assert_eq!(h.app.applies, 4);
         h.click(Role::Button, "恢复默认");
         assert_eq!(h.app.state.menu, crate::menu::MenuPreferences::default());
+        assert_eq!(h.app.applies, 5);
     }
 
     #[test]

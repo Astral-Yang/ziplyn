@@ -8,17 +8,427 @@ use crate::tree::{SortColumn, SortOrder};
 use crate::ui::{FILE_DLG_EXTRACT_SEL, FILE_DLG_SALVAGE};
 use cpui::{Align, CursorIcon, DragEnd, DragOut, FileDialog, IconName, Ui};
 
+/// Soft-wrap long uninterrupted ASCII/numeric tokens purely for display so
+/// monospace text previews wrap inside narrow panes without altering copied text.
+pub(crate) fn wrap_long_tokens(text: &str, max_chars: usize) -> String {
+    let limit = max_chars.max(8);
+    let mut out = String::with_capacity(text.len() + text.len() / limit);
+    for (line_idx, line) in text.split('\n').enumerate() {
+        if line_idx > 0 {
+            out.push('\n');
+        }
+        let mut run = 0usize;
+        for ch in line.chars() {
+            if ch.is_whitespace() {
+                run = 0;
+                out.push(ch);
+            } else if ch.is_ascii() {
+                if run >= limit {
+                    out.push('\n');
+                    run = 0;
+                }
+                run += 1;
+                out.push(ch);
+            } else {
+                // Non-ASCII (e.g. CJK) wraps naturally in CPUI.
+                run = 0;
+                out.push(ch);
+            }
+        }
+    }
+    out
+}
+
 pub fn render_browse_workspace(app: &mut ZiplynApp, ui: &mut Ui<'_>) {
+    let has_preview = app.inline_preview.is_some();
+    let mut preview_w = app.preview_width;
+    let render_center_and_right = |app: &mut ZiplynApp, ui: &mut Ui<'_>, pw: &mut f32| {
+        if has_preview {
+            let mut w = *pw;
+            ui.resizable(&mut w)
+                .min(240)
+                .max(520)
+                .min_rest(320)
+                .size_second()
+                .first(|ui| render_file_pane(app, ui))
+                .second(|ui| render_inline_preview(app, ui));
+            *pw = w;
+        } else {
+            render_file_pane(app, ui);
+        }
+    };
+
     if app.sidebar_open {
         let mut width = app.sidebar_width;
         ui.resizable(&mut width)
             .min(176)
-            .max(360)
+            .max(320)
             .first(|ui| render_sidebar(app, ui))
-            .second(|ui| render_file_pane(app, ui));
+            .second(|ui| render_center_and_right(app, ui, &mut preview_w));
         app.sidebar_width = width;
     } else {
-        render_file_pane(app, ui);
+        render_center_and_right(app, ui, &mut preview_w);
+    }
+    app.preview_width = preview_w;
+}
+
+const IMAGE_WHEEL_ZOOM: f32 = 200.0;
+const IMAGE_MAX_ZOOM: f32 = 8.0;
+
+fn clamp_image_pan(pan: (f32, f32), img_w: f32, img_h: f32, vp_w: f32, vp_h: f32) -> (f32, f32) {
+    let max_x = ((img_w - vp_w) * 0.5).max(0.0);
+    let max_y = ((img_h - vp_h) * 0.5).max(0.0);
+    (pan.0.clamp(-max_x, max_x), pan.1.clamp(-max_y, max_y))
+}
+
+fn zoom_around_anchor(
+    scale: f32,
+    next_scale: f32,
+    pan: (f32, f32),
+    anchor: (f32, f32),
+) -> (f32, f32) {
+    if scale <= 0.0 || (next_scale - scale).abs() <= f32::EPSILON {
+        return pan;
+    }
+    let ratio = next_scale / scale;
+    (
+        anchor.0 - (anchor.0 - pan.0) * ratio,
+        anchor.1 - (anchor.1 - pan.1) * ratio,
+    )
+}
+
+fn render_inline_preview(app: &mut ZiplynApp, ui: &mut Ui<'_>) {
+    let t = ui.theme();
+    let zh = app.lang == crate::i18n::Lang::ZhCn;
+    let lbl_copy = app.t("btn_copy");
+    let lbl_extract_file = app.t("btn_extract_file");
+    let lbl_close = app.t("btn_close");
+    let modal_open = crate::ui::any_modal_open(ui);
+
+    let mut zoom = app.inline_preview_zoom;
+    let mut pan = app.inline_preview_pan;
+    let mut drag = app.inline_preview_drag;
+    let mut vp_state = app.inline_preview_vp;
+    let mut step = None;
+    let mut copy_text: Option<String> = None;
+    let mut want_extract: Option<String> = None;
+    let mut want_close = false;
+
+    let max_chars = ((app.preview_width - 36.0) / 7.8)
+        .floor()
+        .clamp(16.0, 120.0) as usize;
+    let wrap_seq = app.inline_preview_seq;
+    let needs_wrap = app.inline_preview.as_ref().is_some_and(|d| {
+        matches!(d.kind, crate::preview::PreviewKind::Text(_))
+            && !app
+                .inline_preview_wrap_cache
+                .as_ref()
+                .is_some_and(|(s, c, _)| *s == wrap_seq && *c == max_chars)
+    });
+    if needs_wrap {
+        if let Some(crate::preview::PreviewKind::Text(text)) =
+            app.inline_preview.as_ref().map(|d| &d.kind)
+        {
+            let wrapped = wrap_long_tokens(text, max_chars);
+            app.inline_preview_wrap_cache = Some((wrap_seq, max_chars, wrapped));
+        }
+    }
+    let wrap_cache = app.inline_preview_wrap_cache.as_ref();
+
+    let pointer = ui.input().pointer;
+    let pressed = ui.input().pressed;
+    let down = ui.input().down;
+    let released = ui.input().released;
+    let cancelled = ui.input().cancel;
+    let wheel_scroll = ui.input().scroll;
+
+    ui.column()
+        .fill()
+        .bg(t.surface)
+        .border(1, t.border)
+        .children(|ui| {
+            let Some(data) = app.inline_preview.as_ref() else {
+                return;
+            };
+            let title = data.path.rsplit(['/', '\\']).next().unwrap_or(&data.path);
+            let mut meta = fmt_bytes(data.size);
+            if let crate::preview::PreviewKind::Image { width, height, .. } = &data.kind {
+                meta.push_str(&format!(" · {width}×{height}"));
+            } else if data.truncated {
+                meta.push_str(&if zh {
+                    format!(" · 仅前 {}", fmt_bytes(data.returned_bytes as u64))
+                } else {
+                    format!(" · first {}", fmt_bytes(data.returned_bytes as u64))
+                });
+            }
+
+            // Header: filename, metadata, close (no pop-out modal)
+            ui.row()
+                .w_fill()
+                .px(10)
+                .py(7)
+                .gap(4)
+                .items_center()
+                .children(|ui| {
+                    ui.column().gap(1).children(|ui| {
+                        ui.text(title).text_sm().font_medium().truncate();
+                        ui.text(&meta).muted().text_sm().tabular_nums(true);
+                    });
+                    ui.spacer();
+                    if ui
+                        .button(lbl_close)
+                        .icon(IconName::Close)
+                        .ghost()
+                        .small()
+                        .icon_only()
+                        .tooltip(lbl_close)
+                        .clicked()
+                    {
+                        want_close = true;
+                    }
+                });
+            ui.separator();
+
+            // Preview body (top centered zoom toolbar for images, then viewport)
+            let is_image = matches!(data.kind, crate::preview::PreviewKind::Image { .. });
+            if let crate::preview::PreviewKind::Image { width, height, .. } = &data.kind {
+                let img_nat_w = (*width as f32).max(1.0);
+                let img_nat_h = (*height as f32).max(1.0);
+                let fallback_w = (app.preview_width - 2.0).max(80.0);
+                let fallback_h =
+                    (ui.window_size().1 / app.preferences.density.zoom() - 200.0).max(80.0);
+                let vp_rect = match vp_state {
+                    Some((r, _)) if r.w > 1.0 && r.h > 1.0 => r,
+                    _ => cpui::Rect::new(0.0, 0.0, fallback_w, fallback_h),
+                };
+                let avail_w = (vp_rect.w.max(1.0) - 20.0).max(40.0);
+                let avail_h = (vp_rect.h.max(1.0) - 20.0).max(40.0);
+                let fit = (avail_w / img_nat_w).min(avail_h / img_nat_h).min(1.0);
+                let min_scale = fit.min(0.05);
+                let cur_scale = zoom.unwrap_or(fit).clamp(min_scale, IMAGE_MAX_ZOOM);
+
+                ui.row()
+                    .w_fill()
+                    .px(8)
+                    .py(6)
+                    .gap(4)
+                    .items_center()
+                    .justify_center()
+                    .children(|ui| {
+                        if ui
+                            .button(if zh { "适应窗口" } else { "Fit" })
+                            .ghost()
+                            .small()
+                            .clicked()
+                        {
+                            zoom = None;
+                            pan = (0.0, 0.0);
+                        }
+                        if ui.button("1:1").ghost().small().clicked() {
+                            pan = zoom_around_anchor(cur_scale, 1.0, pan, (0.0, 0.0));
+                            zoom = Some(1.0);
+                        }
+                        if ui.button("−").outline().small().clicked() {
+                            let next = (cur_scale / 1.25).max(min_scale);
+                            pan = zoom_around_anchor(cur_scale, next, pan, (0.0, 0.0));
+                            zoom = Some(next);
+                        }
+                        if ui.button("+").outline().small().clicked() {
+                            let next = (cur_scale * 1.25).min(IMAGE_MAX_ZOOM);
+                            pan = zoom_around_anchor(cur_scale, next, pan, (0.0, 0.0));
+                            zoom = Some(next);
+                        }
+                        ui.text(format!("{:.0}%", cur_scale * 100.0))
+                            .muted()
+                            .text_sm()
+                            .tabular_nums(true);
+                    });
+                ui.separator();
+            }
+
+            match &data.kind {
+                crate::preview::PreviewKind::Image {
+                    bitmap,
+                    width,
+                    height,
+                } => {
+                    let img_nat_w = (*width as f32).max(1.0);
+                    let img_nat_h = (*height as f32).max(1.0);
+                    let fallback_w = (app.preview_width - 2.0).max(80.0);
+                    let fallback_h =
+                        (ui.window_size().1 / app.preferences.density.zoom() - 200.0).max(80.0);
+                    let (vp_rect, vp_hovered_prev) = match vp_state {
+                        Some((r, hov)) if r.w > 1.0 && r.h > 1.0 => (r, hov),
+                        _ => (cpui::Rect::new(0.0, 0.0, fallback_w, fallback_h), false),
+                    };
+                    let vp_w = vp_rect.w.max(1.0);
+                    let vp_h = vp_rect.h.max(1.0);
+                    let avail_w = (vp_w - 20.0).max(40.0);
+                    let avail_h = (vp_h - 20.0).max(40.0);
+                    let fit = (avail_w / img_nat_w).min(avail_h / img_nat_h).min(1.0);
+                    let min_scale = fit.min(0.05);
+                    let mut scale = zoom.unwrap_or(fit).clamp(min_scale, IMAGE_MAX_ZOOM);
+
+                    let inside_vp = vp_state.is_some()
+                        && pointer.is_some_and(|(px, py)| vp_rect.contains(px, py));
+                    let can_interact = !modal_open && (vp_hovered_prev || inside_vp);
+
+                    // Left-button drag to pan when image overflows the viewport.
+                    if pressed && can_interact {
+                        drag = pointer;
+                    }
+                    if !down || released || cancelled {
+                        drag = None;
+                    }
+                    if let (Some(prev), Some(curr)) = (drag, pointer) {
+                        if !pressed {
+                            pan.0 += curr.0 - prev.0;
+                            pan.1 += curr.1 - prev.1;
+                        }
+                        drag = Some(curr);
+                    }
+
+                    // Plain vertical mouse wheel zoom (anchored under pointer).
+                    if can_interact && wheel_scroll != 0.0 {
+                        let factor = (-wheel_scroll / IMAGE_WHEEL_ZOOM).exp();
+                        let next = (scale * factor).clamp(min_scale, IMAGE_MAX_ZOOM);
+                        let anchor = pointer.map_or((0.0, 0.0), |(px, py)| {
+                            (px - (vp_rect.x + vp_w * 0.5), py - (vp_rect.y + vp_h * 0.5))
+                        });
+                        pan = zoom_around_anchor(scale, next, pan, anchor);
+                        scale = next;
+                        zoom = Some(next);
+                    }
+
+                    let w = (img_nat_w * scale).max(1.0);
+                    let h = (img_nat_h * scale).max(1.0);
+                    pan = clamp_image_pan(pan, w, h, vp_w, vp_h);
+                    let img_x = (vp_w - w) * 0.5 + pan.0;
+                    let img_y = (vp_h - h) * 0.5 + pan.1;
+
+                    let (_, vp_resp) =
+                        ui.stack()
+                            .fill()
+                            .overflow_hidden()
+                            .children_with_response(|ui| {
+                                ui.image(bitmap)
+                                    .alt(&data.path)
+                                    .size(w, h)
+                                    .absolute()
+                                    .left(0)
+                                    .top(0)
+                                    .offset(img_x, img_y);
+                            });
+
+                    // Trackpad pinch / Ctrl+wheel zoom handled natively by CPUI.
+                    if let Some(pinch) = ui.pinch_on(&vp_resp) {
+                        let next = (scale * pinch.factor).clamp(min_scale, IMAGE_MAX_ZOOM);
+                        let anchor = (pinch.center.0 - vp_w * 0.5, pinch.center.1 - vp_h * 0.5);
+                        pan = zoom_around_anchor(scale, next, pan, anchor);
+                        scale = next;
+                        zoom = Some(next);
+                        let nw = (img_nat_w * scale).max(1.0);
+                        let nh = (img_nat_h * scale).max(1.0);
+                        pan = clamp_image_pan(pan, nw, nh, vp_w, vp_h);
+                    }
+
+                    let pannable = ((img_nat_w * scale - vp_w) * 0.5) > 0.5
+                        || ((img_nat_h * scale - vp_h) * 0.5) > 0.5;
+                    if drag.is_some() && pannable {
+                        ui.set_cursor(CursorIcon::Grabbing);
+                    } else if vp_resp.hovered() && pannable {
+                        ui.set_cursor(CursorIcon::Grab);
+                    }
+
+                    vp_state = Some((vp_resp.rect(), vp_resp.hovered()));
+                }
+                crate::preview::PreviewKind::Text(text) => {
+                    vp_state = None;
+                    ui.scroll().fill().p(10).children(|ui| {
+                        let display = wrap_cache
+                            .filter(|(s, c, _)| *s == wrap_seq && *c == max_chars)
+                            .map_or(text.as_str(), |(_, _, s)| s.as_str());
+                        ui.text(display).w_fill().mono().text_sm();
+                    });
+                }
+                crate::preview::PreviewKind::Binary { .. } => {
+                    vp_state = None;
+                }
+            }
+
+            // Footer actions: centered [Extract] [Previous] [Next] for images; [Copy] [Extract] for text
+            ui.separator();
+            let footer = ui.row().w_fill().px(8).py(7).gap(6).items_center();
+            let footer = if is_image {
+                footer.justify_center()
+            } else {
+                footer
+            };
+            footer.children(|ui| {
+                if let crate::preview::PreviewKind::Text(text) = &data.kind {
+                    if ui
+                        .button(lbl_copy)
+                        .icon(IconName::Copy)
+                        .outline()
+                        .small()
+                        .clicked()
+                    {
+                        copy_text = Some(text.clone());
+                    }
+                }
+                if ui
+                    .button(lbl_extract_file)
+                    .icon(IconName::Download)
+                    .outline()
+                    .small()
+                    .clicked()
+                {
+                    want_extract = Some(data.path.clone());
+                }
+                if is_image {
+                    if ui
+                        .button(if zh { "上一张" } else { "Previous" })
+                        .outline()
+                        .small()
+                        .clicked()
+                    {
+                        step = Some(false);
+                    }
+                    if ui
+                        .button(if zh { "下一张" } else { "Next" })
+                        .outline()
+                        .small()
+                        .clicked()
+                    {
+                        step = Some(true);
+                    }
+                } else {
+                    ui.spacer();
+                }
+            });
+        });
+
+    app.inline_preview_zoom = zoom;
+    app.inline_preview_pan = pan;
+    app.inline_preview_drag = drag;
+    app.inline_preview_vp = vp_state;
+    if let Some(forward) = step {
+        app.step_inline_image(forward);
+    }
+    if let Some(txt) = copy_text {
+        ui.copy_text(txt);
+        let msg = app.t("toast_copied").to_string();
+        app.push_toast(ToastKind::Success, msg, None);
+    }
+    if let Some(path) = want_extract {
+        app.preview_extract_path = Some(path);
+        ui.show_file_dialog(
+            crate::ui::FILE_DLG_EXTRACT_PREVIEW,
+            FileDialog::open_folder().title(app.t("fdlg_extract_file")),
+        );
+    }
+    if want_close {
+        app.clear_inline_preview();
     }
 }
 
@@ -257,15 +667,17 @@ fn render_file_pane(app: &mut ZiplynApp, ui: &mut Ui<'_>) {
     let mut want_extract_sel = false;
     let mut drag_dropped_notice = false;
     let mut direct_drag_result: Option<(
-        Vec<String>,
+        crate::app::DragStageKey,
         ziplark_core::Result<crate::preview::StagedDragDir>,
     )> = None;
+    let mut drag_too_large = false;
     let mut want_rename = false;
     let mut want_remove = false;
     let mut want_clear_sel = false;
     let mut toggle_sort: Option<SortColumn> = None;
     let mut toggle_expand_idx: Option<u32> = None;
     let mut toggle_select_idx: Option<u32> = None;
+    let mut select_only_idx: Option<u32> = None;
     let mut set_select_all: Option<bool> = None;
     let mut activate_file: Option<String> = None;
 
@@ -284,17 +696,20 @@ fn render_file_pane(app: &mut ZiplynApp, ui: &mut Ui<'_>) {
         .tree
         .scope_dir()
         .map(|idx| arc.tree.node(idx).path.clone());
+    let archive_total_size = arc.info.total_size;
+    let archive_entry_count = arc.info.entries.len();
     let missing_volume = arc.info.missing_volume.clone();
     let comment = arc.info.comment.clone();
     let selected_count = arc.tree.selected_count();
 
-    ui.column().fill().children(|ui| {
+    let has_inline_preview = app.inline_preview.is_some();
+    ui.column().fill().overflow_hidden().children(|ui| {
         // 1. Sub-toolbar: sidebar toggle, breadcrumb, inline filter + grep trigger, encoding
         ui.row()
             .w_fill()
-            .px(12)
+            .px(10)
             .py(7)
-            .gap(8)
+            .gap(6)
             .items_center()
             .children(|ui| {
                 if ui
@@ -309,14 +724,47 @@ fn render_file_pane(app: &mut ZiplynApp, ui: &mut Ui<'_>) {
                     want_toggle_sidebar = true;
                 }
 
+                let short_name = crate::format::short_path(
+                    &display_name,
+                    if has_inline_preview { 18 } else { 36 },
+                );
                 let archive_btn = ui
-                    .button(&display_name)
+                    .button(&short_name)
                     .ghost()
                     .small()
                     .tooltip(tip_drag_arc)
                     .response();
-                if ui.drag_out(&archive_btn, || DragOut::files([archive_path.clone()]))
-                    == Some(DragEnd::Dropped)
+                if !busy
+                    && ui.drag_out(&archive_btn, || {
+                        let sig = crate::app::DragStageKey::ArchiveFolder;
+                        if let Some((cached_sig, files)) = &cached_drag_stage {
+                            if *cached_sig == sig {
+                                return DragOut::files(files.clone());
+                            }
+                        }
+                        if archive_total_size > crate::preview::MAX_SYNC_DRAG_ARCHIVE_BYTES
+                            || archive_entry_count > crate::preview::MAX_SYNC_DRAG_ARCHIVE_ENTRIES
+                        {
+                            drag_too_large = true;
+                            return DragOut::default();
+                        }
+                        match crate::preview::StagedDragDir::extract_archive_folder(
+                            &archive_path,
+                            archive_password.clone(),
+                            archive_encoding.clone(),
+                            None,
+                        ) {
+                            Ok(staged) => {
+                                let files = staged.files().to_vec();
+                                direct_drag_result = Some((sig, Ok(staged)));
+                                DragOut::files(files)
+                            }
+                            Err(err) => {
+                                direct_drag_result = Some((sig, Err(err)));
+                                DragOut::default()
+                            }
+                        }
+                    }) == Some(DragEnd::Dropped)
                 {
                     drag_dropped_notice = true;
                 }
@@ -325,7 +773,7 @@ fn render_file_pane(app: &mut ZiplynApp, ui: &mut Ui<'_>) {
                         want_clear_scope = true;
                     }
                     if let Some(sp) = &scope_path {
-                        ui.text(format!("/ {sp}")).muted().text_sm();
+                        ui.text(format!("/ {sp}")).muted().text_sm().truncate();
                     }
                 }
 
@@ -337,7 +785,7 @@ fn render_file_pane(app: &mut ZiplynApp, ui: &mut Ui<'_>) {
                     .placeholder(filter_ph)
                     .clearable()
                     .small()
-                    .w(240)
+                    .w(if has_inline_preview { 136 } else { 180 })
                     .changed()
                 {
                     arc.tree.set_query(&app.search_query);
@@ -356,7 +804,12 @@ fn render_file_pane(app: &mut ZiplynApp, ui: &mut Ui<'_>) {
                     want_grep_now = true;
                 }
 
-                if ui.select(&mut encoding, &enc_options).small().changed() {
+                if ui
+                    .select(&mut encoding, &enc_options)
+                    .small()
+                    .w(if has_inline_preview { 104 } else { 140 })
+                    .changed()
+                {
                     want_reopen_encoding = Some(encoding);
                 }
             });
@@ -407,9 +860,9 @@ fn render_file_pane(app: &mut ZiplynApp, ui: &mut Ui<'_>) {
         if selected_count > 0 {
             ui.row()
                 .w_fill()
-                .px(12)
+                .px(10)
                 .py(6)
-                .gap(8)
+                .gap(6)
                 .items_center()
                 .bg(t.background.mix(t.accent, 0.10))
                 .children(|ui| {
@@ -418,45 +871,66 @@ fn render_file_pane(app: &mut ZiplynApp, ui: &mut Ui<'_>) {
                         .font_medium()
                         .tabular_nums(true);
                     ui.spacer();
-                    if ui
-                        .button(lbl_extract_sel)
+                    let extract_btn = ui
+                        .button(if has_inline_preview {
+                            if zh {
+                                "解压"
+                            } else {
+                                "Extract"
+                            }
+                        } else {
+                            lbl_extract_sel
+                        })
                         .icon(IconName::Download)
                         .primary()
                         .small()
                         .disabled(busy)
-                        .clicked()
-                    {
+                        .tooltip(lbl_extract_sel);
+                    if extract_btn.clicked() {
                         want_extract_sel = true;
                     }
-                    ui.text(if zh {
-                        "直接拖出选中项即可导出"
-                    } else {
-                        "Drag selected rows to export"
-                    })
-                    .muted()
-                    .text_sm();
-                    if can_modify
-                        && selected_count == 1
-                        && ui
+                    if !has_inline_preview {
+                        ui.text(if zh {
+                            "直接拖出选中项即可导出"
+                        } else {
+                            "Drag selected rows to export"
+                        })
+                        .muted()
+                        .text_sm();
+                    }
+                    if can_modify && selected_count == 1 {
+                        let btn = ui
                             .button(lbl_rename)
                             .icon(IconName::Edit)
                             .outline()
                             .small()
                             .disabled(busy)
-                            .clicked()
-                    {
-                        want_rename = true;
+                            .tooltip(lbl_rename);
+                        let btn = if has_inline_preview {
+                            btn.icon_only()
+                        } else {
+                            btn
+                        };
+                        if btn.clicked() {
+                            want_rename = true;
+                        }
                     }
-                    if can_modify
-                        && ui
+                    if can_modify {
+                        let btn = ui
                             .button(lbl_remove)
                             .icon(IconName::Trash)
                             .outline()
                             .small()
                             .disabled(busy)
-                            .clicked()
-                    {
-                        want_remove = true;
+                            .tooltip(lbl_remove);
+                        let btn = if has_inline_preview {
+                            btn.icon_only()
+                        } else {
+                            btn
+                        };
+                        if btn.clicked() {
+                            want_remove = true;
+                        }
                     }
                     if ui.button(lbl_clear).ghost().small().clicked() {
                         want_clear_sel = true;
@@ -651,8 +1125,9 @@ fn render_file_pane(app: &mut ZiplynApp, ui: &mut Ui<'_>) {
                             } else {
                                 vec![node.raw_path.clone()]
                             };
-                            if let Some((sig, files)) = &cached_drag_stage {
-                                if *sig == entries {
+                            let sig = crate::app::DragStageKey::Entries(entries.clone());
+                            if let Some((cached_sig, files)) = &cached_drag_stage {
+                                if *cached_sig == sig {
                                     return DragOut::files(files.clone());
                                 }
                             }
@@ -665,11 +1140,11 @@ fn render_file_pane(app: &mut ZiplynApp, ui: &mut Ui<'_>) {
                             ) {
                                 Ok(staged) => {
                                     let files = staged.files().to_vec();
-                                    direct_drag_result = Some((entries, Ok(staged)));
+                                    direct_drag_result = Some((sig, Ok(staged)));
                                     DragOut::files(files)
                                 }
                                 Err(err) => {
-                                    direct_drag_result = Some((entries, Err(err)));
+                                    direct_drag_result = Some((sig, Err(err)));
                                     DragOut::default()
                                 }
                             }
@@ -679,6 +1154,12 @@ fn render_file_pane(app: &mut ZiplynApp, ui: &mut Ui<'_>) {
                         }
                     }
 
+                    if row_resp.clicked()
+                        && toggle_select_idx != Some(node_idx)
+                        && toggle_expand_idx != Some(node_idx)
+                    {
+                        select_only_idx = Some(node_idx);
+                    }
                     if row_resp.double_clicked() && !busy {
                         if node.is_dir {
                             toggle_expand_idx = Some(node_idx);
@@ -701,6 +1182,10 @@ fn render_file_pane(app: &mut ZiplynApp, ui: &mut Ui<'_>) {
         arc.tree.toggle_expand(idx);
     }
     let mut selection_changed = false;
+    if let Some(idx) = select_only_idx {
+        arc.tree.select_only(idx);
+        selection_changed = true;
+    }
     if let Some(idx) = toggle_select_idx {
         arc.tree.toggle_select(idx);
         selection_changed = true;
@@ -713,11 +1198,32 @@ fn render_file_pane(app: &mut ZiplynApp, ui: &mut Ui<'_>) {
         arc.tree.clear_selection();
         selection_changed = true;
     }
-    if selection_changed {
+    let inline_preview_target = if selection_changed {
         app.drag_stage = None;
+        arc.tree.single_selected().and_then(|idx| {
+            let node = arc.tree.node(idx);
+            (!node.is_dir).then(|| node.raw_path.clone())
+        })
+    } else {
+        None
+    };
+    if selection_changed {
+        if let Some(raw_path) = inline_preview_target {
+            app.request_inline_preview(raw_path);
+        } else {
+            app.clear_inline_preview();
+        }
     }
-    if let Some((entries, res)) = direct_drag_result {
-        app.finish_direct_drag_out(entries, res);
+    if let Some((sig, res)) = direct_drag_result {
+        app.finish_direct_drag_out(sig, res);
+    }
+    if drag_too_large {
+        let title = if zh {
+            "压缩包过大，请使用“解压到…”导出"
+        } else {
+            "Archive too large for instant drag-out; use \"Extract to…\""
+        };
+        app.push_toast(ToastKind::Info, title, None);
     }
     if drag_dropped_notice && !app.take_ignored_self_drop() {
         let msg = app.t("toast_drag_exported").to_string();
@@ -774,5 +1280,34 @@ fn render_file_pane(app: &mut ZiplynApp, ui: &mut Ui<'_>) {
                 app.need_open_remove_dialog = true;
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{clamp_image_pan, wrap_long_tokens, zoom_around_anchor};
+
+    #[test]
+    fn wraps_long_ascii_and_numeric_runs_without_touching_short_text() {
+        let long_num = "0123456789".repeat(3);
+        let wrapped = wrap_long_tokens(&long_num, 10);
+        assert_eq!(wrapped, "0123456789\n0123456789\n0123456789");
+        assert_eq!(wrap_long_tokens("hello world", 10), "hello world");
+        assert_eq!(wrap_long_tokens("中文内容ABCDEFGH", 8), "中文内容ABCDEFGH");
+        assert_eq!(wrap_long_tokens("中文ABCDEFGHIJ", 8), "中文ABCDEFGH\nIJ");
+    }
+
+    #[test]
+    fn image_pan_clamps_to_viewport_overflow_and_zoom_keeps_anchor() {
+        assert_eq!(
+            clamp_image_pan((40.0, -30.0), 200.0, 150.0, 300.0, 300.0),
+            (0.0, 0.0)
+        );
+        assert_eq!(
+            clamp_image_pan((200.0, -200.0), 500.0, 400.0, 300.0, 200.0),
+            (100.0, -100.0)
+        );
+        let p = zoom_around_anchor(1.0, 2.0, (0.0, 0.0), (50.0, -25.0));
+        assert_eq!(p, (-50.0, 25.0));
     }
 }

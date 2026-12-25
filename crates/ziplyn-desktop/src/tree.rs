@@ -324,6 +324,21 @@ impl ArchiveTree {
         }
     }
 
+    /// Select only `idx`, replacing any previous selection.
+    pub fn select_only(&mut self, idx: u32) {
+        self.selected.clear();
+        self.selected.insert(idx);
+    }
+
+    /// Return the single selected node index if exactly one row is selected.
+    pub fn single_selected(&self) -> Option<u32> {
+        if self.selected.len() == 1 {
+            self.selected.iter().next().copied()
+        } else {
+            None
+        }
+    }
+
     /// Select or deselect all currently visible rows.
     pub fn set_all_visible_selected(&mut self, select_all: bool) {
         if select_all {
@@ -354,6 +369,34 @@ impl ArchiveTree {
             }
         }
         candidate.to_string()
+    }
+
+    /// Reveal (expand ancestors, clear scope/filter if hidden) and select a single entry.
+    pub fn reveal_and_select(&mut self, candidate: &str) -> Option<String> {
+        let mut path = Vec::new();
+        if !find_node_path(&self.nodes, 0, candidate, &mut path) {
+            return None;
+        }
+        let target_idx = *path.last()?;
+        for &ancestor in &path[..path.len() - 1] {
+            if ancestor != 0 {
+                self.expanded.insert(ancestor);
+            }
+        }
+        if let Some(scope) = self.scope_dir {
+            if !path.contains(&scope) {
+                self.scope_dir = None;
+            }
+        }
+        if !self.query.trim().is_empty() {
+            self.rebuild_visible();
+            if !self.visible_rows.contains(&target_idx) {
+                self.query.clear();
+            }
+        }
+        self.rebuild_visible();
+        self.select_only(target_idx);
+        Some(self.nodes[target_idx as usize].raw_path.clone())
     }
 
     /// Update search query (substring or glob `*`/`?`) and recompute visible rows.
@@ -474,6 +517,24 @@ fn cmp_ascii_ci(a: &str, b: &str) -> Ordering {
         }
     }
     a.len().cmp(&b.len())
+}
+
+/// Find the index path from `idx` down to the node matching `candidate`.
+fn find_node_path(nodes: &[TreeNode], idx: u32, candidate: &str, path: &mut Vec<u32>) -> bool {
+    path.push(idx);
+    if idx != 0 {
+        let node = &nodes[idx as usize];
+        if node.raw_path == candidate || node.path == candidate {
+            return true;
+        }
+    }
+    for &child in &nodes[idx as usize].children {
+        if find_node_path(nodes, child, candidate, path) {
+            return true;
+        }
+    }
+    path.pop();
+    false
 }
 
 /// Depth-first filter returning whether `idx` or any descendant matched.

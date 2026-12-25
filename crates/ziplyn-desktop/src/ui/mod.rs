@@ -37,7 +37,6 @@ pub const FILE_DLG_CREATE_FOLDER: &str = "ziplyn-create-folder";
 pub const FILE_DLG_CREATE_SAVE: &str = "ziplyn-create-save";
 pub const FILE_DLG_CREATE_DEST: &str = "ziplyn-create-dest";
 
-pub const SHEET_PREVIEW: &str = "ziplyn-sheet-preview";
 pub const SHEET_SETTINGS: &str = "ziplyn-sheet-settings";
 pub const DLG_EXTERNAL: &str = "ziplyn-external";
 pub const DLG_PASSWORD: &str = "ziplyn-dlg-password";
@@ -53,7 +52,6 @@ pub const DLG_ADD_DROPPED: &str = "ziplyn-dlg-add-dropped";
 
 pub fn any_modal_open(ui: &Ui<'_>) -> bool {
     [
-        SHEET_PREVIEW,
         SHEET_SETTINGS,
         DLG_PASSWORD,
         DLG_EXTERNAL,

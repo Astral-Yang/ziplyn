@@ -236,11 +236,33 @@ pub struct DesktopNotice {
     pub reveal_path: Option<PathBuf>,
 }
 
+/// Cache key distinguishing a staged whole-archive folder from selected entries.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DragStageKey {
+    ArchiveFolder,
+    Entries(Vec<String>),
+}
+
 /// Extracted entries staged in an RAII temp directory, ready for native `Ui::drag_out`.
 #[derive(Debug)]
 pub struct StagedDragOut {
     pub dir: StagedDragDir,
-    pub signature: Vec<String>,
+    pub signature: DragStageKey,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum InlinePreviewOrigin {
+    Select,
+    Open,
+    Step { forward: bool, steps_left: usize },
+}
+
+enum InlinePreviewOutcome {
+    Loaded(Box<PreviewData>),
+    Binary,
+    PasswordRequired,
+    BadPassword,
+    Error(String),
 }
 
 /// Operation waiting for a password (either auto-tried from SessionVault or entered by user).
@@ -271,7 +293,7 @@ pub enum PasswordRetry {
         entry: String,
         encoding: Option<String>,
     },
-    Preview {
+    InlinePreview {
         path: PathBuf,
         entry: String,
         encoding: Option<String>,
@@ -448,12 +470,23 @@ pub struct ZiplynApp {
     // Feature panel states (Sheets & Dialogs)
     pub(crate) need_open_external: bool,
     pub(crate) external_request: Option<(PathBuf, String)>,
-    pub(crate) preview: Option<PreviewData>,
     pub(crate) preview_extract_path: Option<String>,
-    pub(crate) preview_zoom: Option<f32>,
-    pub(crate) preview_cursor: Option<String>,
-    pending_preview: Option<String>,
-    pub(crate) need_open_preview_sheet: bool,
+    // Right-side inline preview pane (single in-flight worker, silent on single-click).
+    pub(crate) inline_preview: Option<PreviewData>,
+    pub(crate) inline_preview_entry: Option<String>,
+    pub(crate) inline_preview_zoom: Option<f32>,
+    pub(crate) inline_preview_pan: (f32, f32),
+    pub(crate) inline_preview_drag: Option<(f32, f32)>,
+    pub(crate) inline_preview_vp: Option<(cpui::Rect, bool)>,
+    pub(crate) inline_preview_cancel: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
+    pub(crate) inline_preview_seq: u64,
+    pub(crate) inline_preview_wrap_cache: Option<(u64, usize, String)>,
+    inline_preview_in_flight: bool,
+    inline_preview_origin: InlinePreviewOrigin,
+    pending_inline_preview: Option<(String, InlinePreviewOrigin)>,
+    inline_preview_tx: std::sync::mpsc::Sender<(u64, InlinePreviewOutcome)>,
+    inline_preview_rx: std::sync::mpsc::Receiver<(u64, InlinePreviewOutcome)>,
+    pub(crate) preview_width: f32,
     pub(crate) need_open_settings_sheet: bool,
     pub(crate) integration: Integration,
     pub(crate) updates: crate::updates::Updates,
@@ -507,6 +540,7 @@ impl Default for ZiplynApp {
 
 impl ZiplynApp {
     pub fn new(initial_archive: Option<PathBuf>) -> Self {
+        let (inline_preview_tx, inline_preview_rx) = std::sync::mpsc::channel();
         Self {
             runner: TaskRunner::new(),
             wait_for_preferences: false,
@@ -521,7 +555,7 @@ impl ZiplynApp {
             appearance: Appearance::System,
             lang: Lang::detect_system(),
             sidebar_open: true,
-            sidebar_width: 216.0,
+            sidebar_width: 196.0,
             search_query: String::new(),
             toasts: VecDeque::new(),
             last_output_path: None,
@@ -539,12 +573,22 @@ impl ZiplynApp {
             pending_save_password: None,
             need_open_external: false,
             external_request: None,
-            preview: None,
             preview_extract_path: None,
-            preview_zoom: None,
-            preview_cursor: None,
-            pending_preview: None,
-            need_open_preview_sheet: false,
+            inline_preview: None,
+            inline_preview_entry: None,
+            inline_preview_zoom: None,
+            inline_preview_pan: (0.0, 0.0),
+            inline_preview_drag: None,
+            inline_preview_vp: None,
+            inline_preview_cancel: None,
+            inline_preview_seq: 0,
+            inline_preview_wrap_cache: None,
+            inline_preview_in_flight: false,
+            inline_preview_origin: InlinePreviewOrigin::Select,
+            pending_inline_preview: None,
+            inline_preview_tx,
+            inline_preview_rx,
+            preview_width: 310.0,
             need_open_settings_sheet: false,
             integration: Integration::default(),
             updates: Default::default(),
@@ -666,10 +710,10 @@ impl ZiplynApp {
             self.open_archive_path(path);
         }
         self.process_task_events();
+        self.poll_inline_preview();
     }
 
     pub fn cancel_active_task(&mut self) {
-        self.pending_preview = None;
         if let Some(task) = &mut self.active_task {
             task.request_cancel();
         }
@@ -702,10 +746,11 @@ impl ZiplynApp {
         let arc = self.archive.as_ref()?;
         let staged = self.drag_stage.as_ref()?;
         let current = arc.tree.selected_paths();
-        if !current.is_empty() && current == staged.signature {
-            Some(staged.dir.files())
-        } else {
-            None
+        match &staged.signature {
+            DragStageKey::Entries(entries) if !current.is_empty() && current == *entries => {
+                Some(staged.dir.files())
+            }
+            _ => None,
         }
     }
 
@@ -715,7 +760,7 @@ impl ZiplynApp {
         }
     }
 
-    pub(crate) fn drag_stage_snapshot(&self) -> Option<(Vec<String>, Vec<PathBuf>)> {
+    pub(crate) fn drag_stage_snapshot(&self) -> Option<(DragStageKey, Vec<PathBuf>)> {
         self.drag_stage
             .as_ref()
             .map(|s| (s.signature.clone(), s.dir.files().to_vec()))
@@ -723,19 +768,23 @@ impl ZiplynApp {
 
     pub(crate) fn finish_direct_drag_out(
         &mut self,
-        entries: Vec<String>,
+        signature: DragStageKey,
         result: ziplark_core::Result<StagedDragDir>,
     ) {
         match result {
             Ok(staged) => {
                 self.drag_stage = Some(StagedDragOut {
                     dir: staged,
-                    signature: entries,
+                    signature,
                 });
             }
             Err(err) => {
                 if matches!(err, ziplark_core::Error::PasswordRequired) {
                     if let Some(arc) = &self.archive {
+                        let entries = match signature {
+                            DragStageKey::Entries(entries) => entries,
+                            DragStageKey::ArchiveFolder => Vec::new(),
+                        };
                         let retry = PasswordRetry::StageDragOut {
                             archive: arc.info.path.clone(),
                             entries,
@@ -789,8 +838,296 @@ impl ZiplynApp {
         self.archive_stack.len()
     }
 
-    pub fn preview_data(&self) -> Option<&PreviewData> {
-        self.preview.as_ref()
+    pub fn inline_preview_data(&self) -> Option<&PreviewData> {
+        self.inline_preview.as_ref()
+    }
+
+    pub fn is_inline_preview_loading(&self) -> bool {
+        self.inline_preview_cancel.is_some() || self.pending_inline_preview.is_some()
+    }
+
+    pub fn inline_preview_target(&self) -> Option<&str> {
+        self.inline_preview_entry.as_deref()
+    }
+
+    pub fn clear_inline_preview(&mut self) {
+        if let Some(cancel) = self.inline_preview_cancel.take() {
+            cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+        self.pending_inline_preview = None;
+        self.inline_preview_seq = self.inline_preview_seq.wrapping_add(1);
+        self.inline_preview_entry = None;
+        self.inline_preview_zoom = None;
+        self.inline_preview_pan = (0.0, 0.0);
+        self.inline_preview_drag = None;
+        self.inline_preview_vp = None;
+        self.inline_preview_wrap_cache = None;
+        self.inline_preview = None;
+    }
+
+    pub fn step_inline_image(&mut self, forward: bool) {
+        let Some(arc) = &self.archive else {
+            return;
+        };
+        let image_count = arc
+            .tree
+            .visible_rows()
+            .iter()
+            .filter(|&&idx| {
+                let node = arc.tree.node(idx);
+                !node.is_dir
+                    && crate::preview::is_image_entry(&node.path)
+                    && !crate::platform::requires_consent(&node.path)
+            })
+            .count();
+        if image_count <= 1 {
+            return;
+        }
+        self.step_inline_image_with_budget(forward, image_count.saturating_sub(2));
+    }
+
+    fn step_inline_image_with_budget(&mut self, forward: bool, steps_left: usize) {
+        let target = {
+            let Some(arc) = &mut self.archive else {
+                return;
+            };
+            let current = self
+                .inline_preview_entry
+                .as_deref()
+                .or_else(|| self.inline_preview.as_ref().map(|p| p.path.as_str()));
+            let rows = arc.tree.visible_rows();
+            let Some(pos) = rows.iter().position(|&idx| {
+                let node = arc.tree.node(idx);
+                Some(node.raw_path.as_str()) == current || Some(node.path.as_str()) == current
+            }) else {
+                return;
+            };
+            let mut found = None;
+            for offset in 1..rows.len() {
+                let i = if forward {
+                    pos + offset
+                } else {
+                    pos + rows.len() - offset
+                };
+                let idx = rows[i % rows.len()];
+                let node = arc.tree.node(idx);
+                if !node.is_dir
+                    && crate::preview::is_image_entry(&node.path)
+                    && !crate::platform::requires_consent(&node.path)
+                {
+                    found = Some((idx, node.raw_path.clone()));
+                    break;
+                }
+            }
+            if let Some((idx, raw)) = found {
+                arc.tree.select_only(idx);
+                Some(raw)
+            } else {
+                None
+            }
+        };
+        if let Some(raw_path) = target {
+            self.drag_stage = None;
+            self.request_inline_preview_with_origin(
+                raw_path,
+                InlinePreviewOrigin::Step {
+                    forward,
+                    steps_left,
+                },
+            );
+        }
+    }
+
+    pub fn request_inline_preview(&mut self, entry: String) {
+        self.request_inline_preview_with_origin(entry, InlinePreviewOrigin::Select);
+    }
+
+    pub fn request_inline_preview_open(&mut self, entry: String) {
+        self.request_inline_preview_with_origin(entry, InlinePreviewOrigin::Open);
+    }
+
+    pub fn select_and_preview_entry(&mut self, entry: String) {
+        let target = self
+            .archive
+            .as_mut()
+            .and_then(|arc| arc.tree.reveal_and_select(&entry));
+        let raw_path = target.unwrap_or(entry);
+        self.drag_stage = None;
+        self.request_inline_preview_open(raw_path);
+    }
+
+    fn request_inline_preview_with_origin(&mut self, entry: String, origin: InlinePreviewOrigin) {
+        let Some(arc) = &self.archive else {
+            self.clear_inline_preview();
+            return;
+        };
+        let raw_entry = arc.tree.raw_path_for(&entry);
+        if origin == InlinePreviewOrigin::Select
+            && self.inline_preview_entry.as_deref() == Some(raw_entry.as_str())
+        {
+            return;
+        }
+        if origin == InlinePreviewOrigin::Open
+            && self
+                .inline_preview
+                .as_ref()
+                .is_some_and(|p| p.path == raw_entry)
+        {
+            return;
+        }
+        if let Some(cancel) = self.inline_preview_cancel.take() {
+            cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+        self.inline_preview_seq = self.inline_preview_seq.wrapping_add(1);
+        self.inline_preview_entry = Some(raw_entry.clone());
+        self.inline_preview_origin = origin;
+        if !matches!(origin, InlinePreviewOrigin::Step { .. }) {
+            self.inline_preview_zoom = None;
+            self.inline_preview_pan = (0.0, 0.0);
+            self.inline_preview_drag = None;
+            self.inline_preview_vp = None;
+        }
+
+        // Silently skip nested archives in inline preview.
+        if crate::preview::is_nested_archive_path(&raw_entry) {
+            self.pending_inline_preview = None;
+            self.inline_preview_wrap_cache = None;
+            self.inline_preview = None;
+            return;
+        }
+        if self.inline_preview_in_flight {
+            self.pending_inline_preview = Some((raw_entry, origin));
+            return;
+        }
+        self.pending_inline_preview = None;
+        self.spawn_inline_preview_worker(raw_entry);
+    }
+
+    fn spawn_inline_preview_worker(&mut self, raw_entry: String) {
+        let Some(arc) = &self.archive else {
+            self.clear_inline_preview();
+            return;
+        };
+        let seq = self.inline_preview_seq;
+        let archive = arc.info.path.clone();
+        let password = arc.password.clone();
+        let encoding = arc.encoding.as_core_param();
+        let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        self.inline_preview_cancel = Some(std::sync::Arc::clone(&cancel));
+        self.inline_preview_in_flight = true;
+        let tx = self.inline_preview_tx.clone();
+        let waker = self.runner.waker.clone();
+        std::thread::spawn(move || {
+            let result = crate::preview::load_preview_cancellable(
+                &archive, &raw_entry, password, encoding, &cancel, true,
+            );
+            let outcome = match result {
+                Ok(data) => match data.kind {
+                    crate::preview::PreviewKind::Binary { .. } => InlinePreviewOutcome::Binary,
+                    _ => InlinePreviewOutcome::Loaded(Box::new(data)),
+                },
+                Err(ziplark_core::Error::PasswordRequired) => {
+                    InlinePreviewOutcome::PasswordRequired
+                }
+                Err(ziplark_core::Error::BadPassword) => InlinePreviewOutcome::BadPassword,
+                Err(err) => InlinePreviewOutcome::Error(err.to_string()),
+            };
+            let _ = tx.send((seq, outcome));
+            if let Some(w) = waker {
+                w.wake();
+            }
+        });
+    }
+
+    pub(crate) fn poll_inline_preview(&mut self) {
+        while let Ok((seq, outcome)) = self.inline_preview_rx.try_recv() {
+            self.inline_preview_in_flight = false;
+            self.inline_preview_cancel = None;
+            if let Some((next_entry, next_origin)) = self.pending_inline_preview.take() {
+                self.inline_preview_entry = Some(next_entry.clone());
+                self.inline_preview_origin = next_origin;
+                self.spawn_inline_preview_worker(next_entry);
+                continue;
+            }
+            if seq != self.inline_preview_seq {
+                continue;
+            }
+            let origin = self.inline_preview_origin;
+            match outcome {
+                InlinePreviewOutcome::Loaded(data) => {
+                    if let Some(pw) = self.pending_save_password.take() {
+                        self.vault.add(&pw);
+                    }
+                    self.vault_tried_current.clear();
+                    self.inline_preview_zoom = None;
+                    self.inline_preview_pan = (0.0, 0.0);
+                    self.inline_preview_drag = None;
+                    self.inline_preview_vp = None;
+                    self.inline_preview_wrap_cache = None;
+                    self.inline_preview = Some(*data);
+                }
+                InlinePreviewOutcome::Binary => {
+                    if !matches!(origin, InlinePreviewOrigin::Step { .. }) {
+                        self.inline_preview_wrap_cache = None;
+                        self.inline_preview = None;
+                    }
+                }
+                InlinePreviewOutcome::PasswordRequired | InlinePreviewOutcome::BadPassword => {
+                    self.pending_save_password = None;
+                    if matches!(origin, InlinePreviewOrigin::Select) {
+                        self.inline_preview_wrap_cache = None;
+                        self.inline_preview = None;
+                    } else if let (Some(arc), Some(entry)) =
+                        (&self.archive, self.inline_preview_entry.clone())
+                    {
+                        self.last_retry_context = Some(PasswordRetry::InlinePreview {
+                            path: arc.info.path.clone(),
+                            entry,
+                            encoding: arc.encoding.as_core_param(),
+                        });
+                        let err = if matches!(outcome, InlinePreviewOutcome::BadPassword) {
+                            TaskError::BadPassword
+                        } else {
+                            TaskError::PasswordRequired
+                        };
+                        self.handle_task_failure(TaskKind::OpenFile, err);
+                    }
+                }
+                InlinePreviewOutcome::Error(msg) => {
+                    self.pending_save_password = None;
+                    match origin {
+                        InlinePreviewOrigin::Select => {
+                            self.inline_preview_wrap_cache = None;
+                            self.inline_preview = None;
+                        }
+                        InlinePreviewOrigin::Open => {
+                            let title = if self.lang == Lang::ZhCn {
+                                "无法预览文件"
+                            } else {
+                                "Cannot preview file"
+                            };
+                            self.push_toast(ToastKind::Error, title, Some(msg));
+                        }
+                        InlinePreviewOrigin::Step {
+                            forward,
+                            steps_left,
+                        } => {
+                            if steps_left > 0 {
+                                self.step_inline_image_with_budget(forward, steps_left - 1);
+                            } else {
+                                let title = if self.lang == Lang::ZhCn {
+                                    "无法预览剩余图片"
+                                } else {
+                                    "No other previewable images"
+                                };
+                                self.push_toast(ToastKind::Error, title, Some(msg));
+                                self.clear_inline_preview();
+                            }
+                        }
+                    }
+                }
+            }
+        }
     }
 
     pub fn grep_report(&self) -> Option<&GrepReport> {
@@ -917,7 +1254,7 @@ impl ZiplynApp {
             // Dropping the old `self.archive` automatically drops its `NestedTempDir`!
             self.archive = Some(parent);
             self.search_query.clear();
-            self.preview = None;
+            self.clear_inline_preview();
             self.drag_stage = None;
         }
     }
@@ -926,8 +1263,7 @@ impl ZiplynApp {
         self.archive = None;
         self.archive_stack.clear();
         self.search_query.clear();
-        self.preview = None;
-        self.preview_cursor = None;
+        self.clear_inline_preview();
         self.drag_stage = None;
         self.external_request = None;
         self.grep_report = None;
@@ -994,7 +1330,7 @@ impl ZiplynApp {
         if crate::preview::is_image_entry(&raw_entry)
             && !crate::platform::requires_consent(&raw_entry)
         {
-            self.start_preview(raw_entry);
+            self.request_inline_preview_open(raw_entry);
         } else if let Some(arc) = &self.archive {
             self.need_open_external = true;
             self.external_request = Some((arc.info.path.clone(), raw_entry));
@@ -1038,65 +1374,6 @@ impl ZiplynApp {
         self.active_task = Some(
             self.runner
                 .spawn_open_file(path, entry, size, password, encoding),
-        );
-    }
-
-    pub(crate) fn step_image(&mut self, forward: bool) {
-        let Some(arc) = &self.archive else { return };
-        let current = self
-            .pending_preview
-            .as_deref()
-            .or(self.preview_cursor.as_deref())
-            .or_else(|| self.preview.as_ref().map(|p| p.path.as_str()));
-        let rows = arc.tree.visible_rows();
-        let Some(pos) = rows.iter().position(|&idx| {
-            let node = arc.tree.node(idx);
-            Some(node.raw_path.as_str()) == current || Some(node.path.as_str()) == current
-        }) else {
-            return;
-        };
-        for offset in 1..rows.len() {
-            let i = if forward {
-                pos + offset
-            } else {
-                pos + rows.len() - offset
-            };
-            let node = arc.tree.node(rows[i % rows.len()]);
-            if !node.is_dir
-                && crate::preview::is_image_entry(&node.path)
-                && !crate::platform::requires_consent(&node.path)
-            {
-                self.start_preview(node.raw_path.clone());
-                break;
-            }
-        }
-    }
-
-    pub fn start_preview(&mut self, entry: String) {
-        if let Some(task) = &mut self.active_task {
-            if task.kind == TaskKind::Preview {
-                task.request_cancel();
-                self.pending_preview = Some(entry.clone());
-                self.preview_cursor = Some(entry);
-            }
-            return;
-        }
-        let Some(arc) = &self.archive else {
-            return;
-        };
-        let raw_entry = arc.tree.raw_path_for(&entry);
-        let path = arc.info.path.clone();
-        let password = arc.password.clone();
-        let encoding = arc.encoding.as_core_param();
-        self.preview_cursor = Some(raw_entry.clone());
-        self.last_retry_context = Some(PasswordRetry::Preview {
-            path: path.clone(),
-            entry: raw_entry.clone(),
-            encoding: encoding.clone(),
-        });
-        self.active_task = Some(
-            self.runner
-                .spawn_preview(path, raw_entry, password, encoding),
         );
     }
 
@@ -1295,6 +1572,14 @@ impl ZiplynApp {
 
     pub(crate) fn process_task_events(&mut self) {
         self.integration.update();
+        #[cfg(windows)]
+        if self.integration.pending.is_none() {
+            if let Some(queued) = self.integration.pending_menu.take() {
+                if queued != self.integration.saved_menu {
+                    self.integration_action(crate::integration::Action::ApplyMenu(queued));
+                }
+            }
+        }
         if self.integration.refresh_pending && self.integration.pending.is_none() {
             self.integration_action(crate::integration::Action::Query);
         }
@@ -1318,30 +1603,6 @@ impl ZiplynApp {
     }
 
     pub(crate) fn handle_task_event(&mut self, ev: TaskEvent) {
-        // Keep one decoder in flight. Even a successful result may have raced a switch.
-        if let TaskEvent::Previewed { id, .. }
-        | TaskEvent::Failed {
-            id,
-            kind: TaskKind::Preview,
-            ..
-        }
-        | TaskEvent::Cancelled {
-            id,
-            kind: TaskKind::Preview,
-            ..
-        } = &ev
-        {
-            let Some(active) = self.active_task.as_ref().filter(|t| t.id == *id) else {
-                return;
-            };
-            if active.cancelling {
-                self.active_task = None;
-                if let Some(entry) = self.pending_preview.take() {
-                    self.start_preview(entry);
-                }
-                return;
-            }
-        }
         match ev {
             TaskEvent::Progress { id, progress } => {
                 if let Some(task) = &mut self.active_task {
@@ -1366,8 +1627,7 @@ impl ZiplynApp {
                     self.vault.add(&pw);
                 }
                 self.vault_tried_current.clear();
-                self.preview = None;
-                self.preview_cursor = None;
+                self.clear_inline_preview();
                 self.drag_stage = None;
                 self.external_request = None;
                 self.grep_report = None;
@@ -1727,14 +1987,6 @@ impl ZiplynApp {
                 }
                 self.vault_tried_current.clear();
             }
-            TaskEvent::Previewed { id, data } => {
-                if self.active_task.as_ref().is_some_and(|t| t.id == id) {
-                    self.active_task = None;
-                }
-                self.preview_zoom = None;
-                self.preview = Some(*data);
-                self.need_open_preview_sheet = true;
-            }
             TaskEvent::DragStaged {
                 id,
                 staged,
@@ -1750,7 +2002,7 @@ impl ZiplynApp {
                 let count = staged.files().len();
                 self.drag_stage = Some(StagedDragOut {
                     dir: staged,
-                    signature,
+                    signature: DragStageKey::Entries(signature),
                 });
                 let zh = self.lang == Lang::ZhCn;
                 self.push_toast(
@@ -1894,6 +2146,7 @@ impl ZiplynApp {
                 }
             ) {
                 arc.password = Some(pw.clone());
+                self.inline_preview_entry = None;
             }
         }
         match retry {
@@ -1961,17 +2214,8 @@ impl ZiplynApp {
                             .spawn_open_file(path, entry, size, Some(pw), encoding),
                     );
             }
-            PasswordRetry::Preview {
-                path,
-                entry,
-                encoding,
-            } => {
-                self.last_retry_context = Some(PasswordRetry::Preview {
-                    path: path.clone(),
-                    entry: entry.clone(),
-                    encoding: encoding.clone(),
-                });
-                self.active_task = Some(self.runner.spawn_preview(path, entry, Some(pw), encoding));
+            PasswordRetry::InlinePreview { entry, .. } => {
+                self.request_inline_preview_open(entry);
             }
             PasswordRetry::Grep {
                 path,
@@ -2303,6 +2547,7 @@ impl App for ZiplynApp {
             Lang::ZhCn => cpui::Locale::zh_cn(),
         });
         self.process_task_events();
+        self.poll_inline_preview();
 
         let modal_open = ui::any_modal_open(ui);
         let dropped: Vec<PathBuf> = ui.dropped_files().to_vec();
@@ -2413,7 +2658,7 @@ mod tests {
     }
 
     #[test]
-    fn step_image_advances_past_corrupt_image_to_next_valid() {
+    fn step_inline_image_skips_corrupt_image_without_closing_preview() {
         use std::io::Write;
         let dir = tempfile::tempdir().unwrap();
         let zip_path = dir.path().join("gallery.zip");
@@ -2438,9 +2683,9 @@ mod tests {
         let mut app = ZiplynApp::default();
         app.open_archive_path(zip_path);
         let settle = |app: &mut ZiplynApp| {
-            for _ in 0..300 {
+            for _ in 0..400 {
                 app.step_background();
-                if !app.is_busy() {
+                if !app.is_busy() && !app.is_inline_preview_loading() {
                     return;
                 }
                 std::thread::sleep(std::time::Duration::from_millis(5));
@@ -2448,25 +2693,154 @@ mod tests {
             panic!("task timeout");
         };
         settle(&mut app);
-        app.start_preview("01_ok.png".to_string());
+        app.request_inline_preview_open("01_ok.png".to_string());
         settle(&mut app);
         assert_eq!(
-            app.preview_data().map(|p| p.path.as_str()),
+            app.inline_preview_data().map(|p| p.path.as_str()),
             Some("01_ok.png")
         );
-        // Step onto corrupt 02_bad.png -> fails, cursor moves to 02_bad.png.
-        app.step_image(true);
-        settle(&mut app);
-        assert_eq!(
-            app.preview_data().map(|p| p.path.as_str()),
-            Some("01_ok.png")
+
+        // Single Next step automatically skips 02_bad.png and lands on 03_ok.png
+        // without closing the preview pane.
+        app.step_inline_image(true);
+        assert!(
+            app.inline_preview_data().is_some(),
+            "preview pane must stay open while skipping corrupt images"
         );
-        // Stepping again must move past 02_bad.png to 03_ok.png.
-        app.step_image(true);
         settle(&mut app);
         assert_eq!(
-            app.preview_data().map(|p| p.path.as_str()),
+            app.inline_preview_data().map(|p| p.path.as_str()),
             Some("03_ok.png")
+        );
+    }
+
+    #[test]
+    fn step_inline_image_stops_without_looping_when_all_others_bad() {
+        use std::io::Write;
+        let dir = tempfile::tempdir().unwrap();
+        let zip_path = dir.path().join("all_bad.zip");
+        let mut png = std::io::Cursor::new(Vec::new());
+        image::RgbImage::new(4, 4)
+            .write_to(&mut png, image::ImageFormat::Png)
+            .unwrap();
+        let png_bytes = png.into_inner();
+
+        let mut w = zip::ZipWriter::new(std::fs::File::create(&zip_path).unwrap());
+        for (name, bytes) in [
+            ("01_ok.png", png_bytes.as_slice()),
+            ("02_bad.png", b"bad2".as_slice()),
+            ("03_bad.png", b"bad3".as_slice()),
+        ] {
+            w.start_file(name, zip::write::SimpleFileOptions::default())
+                .unwrap();
+            w.write_all(bytes).unwrap();
+        }
+        w.finish().unwrap();
+
+        let mut app = ZiplynApp::default();
+        app.set_lang(Lang::En);
+        app.open_archive_path(zip_path);
+        let settle = |app: &mut ZiplynApp| {
+            for _ in 0..400 {
+                app.step_background();
+                if !app.is_busy() && !app.is_inline_preview_loading() {
+                    return;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            panic!("task timeout");
+        };
+        settle(&mut app);
+        app.request_inline_preview_open("01_ok.png".to_string());
+        settle(&mut app);
+        assert_eq!(
+            app.inline_preview_data().map(|p| p.path.as_str()),
+            Some("01_ok.png")
+        );
+
+        app.step_inline_image(true);
+        settle(&mut app);
+        assert!(app.inline_preview_data().is_none());
+        let toast = app.toasts.back().expect("expected error toast");
+        assert_eq!(toast.kind, ToastKind::Error);
+    }
+
+    #[test]
+    fn inline_preview_double_click_unlocks_data_encrypted_zip() {
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("secret.png");
+        let mut png = std::io::Cursor::new(Vec::new());
+        image::RgbImage::new(8, 6)
+            .write_to(&mut png, image::ImageFormat::Png)
+            .unwrap();
+        std::fs::write(&src, png.into_inner()).unwrap();
+
+        let enc_zip = dir.path().join("data_enc.zip");
+        ziplark_core::create(
+            &enc_zip,
+            &[src],
+            &ziplark_core::CreateOptions {
+                format: Format::Zip,
+                level: Level::Store,
+                password: Some("ziplyn2026".to_string()),
+                split_size: None,
+            },
+            None,
+        )
+        .unwrap();
+
+        let settle = |app: &mut ZiplynApp| {
+            for _ in 0..400 {
+                app.step_background();
+                if !app.is_busy() && !app.is_inline_preview_loading() {
+                    return;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            panic!("task timeout");
+        };
+
+        // 1) Password dialog flow: single-click is silent, double-click prompts, unlock succeeds.
+        let mut app = ZiplynApp::default();
+        app.set_lang(Lang::En);
+        app.open_archive_path(enc_zip.clone());
+        settle(&mut app);
+
+        app.request_inline_preview("secret.png".to_string());
+        settle(&mut app);
+        assert!(app.inline_preview_data().is_none());
+        assert!(!app.need_open_password_dialog);
+
+        app.start_open_file("secret.png".to_string());
+        settle(&mut app);
+        assert!(app.need_open_password_dialog);
+        let retry = app.password_retry.take().expect("expected inline retry");
+        app.need_open_password_dialog = false;
+        app.dispatch_password_retry(retry, "ziplyn2026".to_string());
+        settle(&mut app);
+        assert!(matches!(
+            app.inline_preview_data().map(|p| &p.kind),
+            Some(crate::preview::PreviewKind::Image {
+                width: 8,
+                height: 6,
+                ..
+            })
+        ));
+
+        // 2) SessionVault flow: double-click auto-unlocks with cached session password.
+        let mut app2 = ZiplynApp::default();
+        app2.set_lang(Lang::En);
+        app2.add_session_password("wrong-first");
+        app2.add_session_password("ziplyn2026");
+        app2.open_archive_path(enc_zip);
+        settle(&mut app2);
+
+        app2.start_open_file("secret.png".to_string());
+        settle(&mut app2);
+        assert!(!app2.need_open_password_dialog);
+        assert_eq!(
+            app2.inline_preview_data().map(|p| p.path.as_str()),
+            Some("secret.png")
         );
     }
 }

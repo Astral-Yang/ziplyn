@@ -14,8 +14,10 @@ use ziplark_core::{
 pub const PREVIEW_IMAGE_MAX_BYTES: u64 = 4 * 1024 * 1024;
 /// Maximum bytes read for text / binary previews (256 KiB).
 pub const PREVIEW_TEXT_MAX_BYTES: u64 = 256 * 1024;
-/// Maximum bytes formatted into a hex dump preview.
-pub const PREVIEW_HEX_LIMIT: usize = 2048;
+/// Maximum total uncompressed bytes allowed for synchronous breadcrumb drag-out.
+pub const MAX_SYNC_DRAG_ARCHIVE_BYTES: u64 = 128 * 1024 * 1024;
+/// Maximum entry count allowed for synchronous breadcrumb drag-out.
+pub const MAX_SYNC_DRAG_ARCHIVE_ENTRIES: usize = 512;
 
 /// Decoded entry preview ready for immediate native rendering (no Base64).
 #[derive(Debug)]
@@ -119,6 +121,9 @@ pub fn is_nested_archive_path(entry_path: &str) -> bool {
     EXTS.iter().any(|ext| l.ends_with(ext))
 }
 
+/// Maximum bytes formatted into a hex dump preview.
+pub const PREVIEW_HEX_LIMIT: usize = 2048;
+
 /// Read and classify an archive entry off the UI thread.
 pub fn load_preview(
     archive: &Path,
@@ -126,7 +131,14 @@ pub fn load_preview(
     password: Option<String>,
     encoding: Option<String>,
 ) -> Result<PreviewData> {
-    load_preview_cancellable(archive, entry, password, encoding, &AtomicBool::new(false))
+    load_preview_cancellable(
+        archive,
+        entry,
+        password,
+        encoding,
+        &AtomicBool::new(false),
+        false,
+    )
 }
 
 pub(crate) fn load_preview_cancellable(
@@ -135,6 +147,7 @@ pub(crate) fn load_preview_cancellable(
     password: Option<String>,
     encoding: Option<String>,
     cancel: &AtomicBool,
+    skip_binary_hex: bool,
 ) -> Result<PreviewData> {
     check_cancel(cancel)?;
     let img_fmt = detect_native_image_format(entry);
@@ -165,7 +178,11 @@ pub(crate) fn load_preview_cancellable(
         PreviewKind::Text(String::from_utf8_lossy(&content.bytes).into_owned())
     } else {
         PreviewKind::Binary {
-            hex_dump: format_hex_dump(&content.bytes, PREVIEW_HEX_LIMIT),
+            hex_dump: if skip_binary_hex {
+                String::new()
+            } else {
+                format_hex_dump(&content.bytes, PREVIEW_HEX_LIMIT)
+            },
         }
     };
 
@@ -328,11 +345,85 @@ impl NestedTempDir {
 /// native OS `DragOut` export. Automatically deleted when replaced or dropped.
 #[derive(Debug)]
 pub struct StagedDragDir {
-    dir: PathBuf,
+    dir: tempfile::TempDir,
     files: Vec<PathBuf>,
 }
 
+fn make_drag_tempdir() -> Result<tempfile::TempDir> {
+    let mut builder = tempfile::Builder::new();
+    builder.prefix("ziplyn-drag-");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        builder.permissions(std::fs::Permissions::from_mode(0o700));
+    }
+    Ok(builder.tempdir()?)
+}
+
 impl StagedDragDir {
+    /// Extract the whole archive into `<temp>/<archive_stem>/` so dragging that
+    /// folder into a file manager produces `<drop_dir>/<archive_stem>/<contents>`.
+    /// If the archive has a single top-level directory matching `archive_stem`,
+    /// hoist its contents to avoid `<stem>/<stem>/` double nesting.
+    pub fn extract_archive_folder(
+        archive: &Path,
+        password: Option<String>,
+        encoding: Option<String>,
+        progress: Option<ProgressFn<'_>>,
+    ) -> Result<Self> {
+        let dir = make_drag_tempdir()?;
+        let stem = ziplark_core::smart_stem(archive);
+        let folder = dir.path().join(&stem);
+        std::fs::create_dir_all(&folder)?;
+
+        let opts = ExtractOptions {
+            password: password.filter(|p| !p.is_empty()),
+            dest: folder.clone(),
+            overwrite: true,
+            include: Vec::new(),
+            match_mode: MatchMode::Auto,
+            keep_broken: false,
+            smart: false,
+            encoding: encoding.filter(|e| !e.is_empty() && !e.eq_ignore_ascii_case("auto")),
+            limits: ExtractLimits::default(),
+        };
+        core_extract(archive, &opts, progress)?;
+
+        // If the archive contained only a single directory with the same name as `stem`
+        // (ignoring OS clutter), hoist it so dropping yields `<drop>/<stem>/<contents>`.
+        let entries: Vec<_> = std::fs::read_dir(&folder)?.collect::<std::io::Result<_>>()?;
+        let roots: Vec<_> = entries
+            .iter()
+            .filter(|entry| !ziplark_core::is_clutter(&entry.file_name().to_string_lossy()))
+            .collect();
+        if roots.len() == 1
+            && roots[0].file_type().is_ok_and(|ft| ft.is_dir())
+            && roots[0]
+                .file_name()
+                .to_string_lossy()
+                .eq_ignore_ascii_case(&stem)
+        {
+            let inner = roots[0].path();
+            let hoisted_name = if stem == ".ziplyn-hoist" {
+                ".ziplyn-hoist-alt"
+            } else {
+                ".ziplyn-hoist"
+            };
+            let hoisted = dir.path().join(hoisted_name);
+            std::fs::rename(&inner, &hoisted)?;
+            if let Err(e) = std::fs::remove_dir_all(&folder) {
+                let _ = std::fs::rename(&hoisted, &inner);
+                return Err(e.into());
+            }
+            std::fs::rename(&hoisted, &folder)?;
+        }
+
+        Ok(Self {
+            dir,
+            files: vec![folder],
+        })
+    }
+
     pub fn extract_entries(
         archive: &Path,
         entries: &[String],
@@ -340,16 +431,11 @@ impl StagedDragDir {
         encoding: Option<String>,
         progress: Option<ProgressFn<'_>>,
     ) -> Result<Self> {
-        let nanos = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_nanos())
-            .unwrap_or(0);
-        let dir = std::env::temp_dir().join(format!("ziplyn-drag-{}-{nanos}", std::process::id()));
-        std::fs::create_dir_all(&dir)?;
+        let dir = make_drag_tempdir()?;
 
         let opts = ExtractOptions {
             password: password.filter(|p| !p.is_empty()),
-            dest: dir.clone(),
+            dest: dir.path().to_path_buf(),
             overwrite: true,
             include: entries.to_vec(),
             match_mode: MatchMode::Exact,
@@ -358,10 +444,7 @@ impl StagedDragDir {
             encoding: encoding.filter(|e| !e.is_empty() && !e.eq_ignore_ascii_case("auto")),
             limits: ExtractLimits::default(),
         };
-        if let Err(e) = core_extract(archive, &opts, progress) {
-            let _ = std::fs::remove_dir_all(&dir);
-            return Err(e);
-        }
+        core_extract(archive, &opts, progress)?;
 
         let mut files = Vec::new();
         for entry in entries {
@@ -371,20 +454,19 @@ impl StagedDragDir {
             if rel.is_empty() {
                 continue;
             }
-            let p = dir.join(rel);
+            let p = dir.path().join(rel);
             if p.exists() && !files.contains(&p) {
                 files.push(p);
             }
         }
         if files.is_empty() {
-            if let Ok(rd) = std::fs::read_dir(&dir) {
+            if let Ok(rd) = std::fs::read_dir(dir.path()) {
                 for item in rd.flatten() {
                     files.push(item.path());
                 }
             }
         }
         if files.is_empty() {
-            let _ = std::fs::remove_dir_all(&dir);
             return Err(Error::other("no files were extracted for drag-out"));
         }
 
@@ -396,13 +478,7 @@ impl StagedDragDir {
     }
 
     pub fn temp_dir(&self) -> &Path {
-        &self.dir
-    }
-}
-
-impl Drop for StagedDragDir {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.dir);
+        self.dir.path()
     }
 }
 
@@ -455,7 +531,8 @@ mod tests {
                 "x.jpg",
                 None,
                 None,
-                &AtomicBool::new(true)
+                &AtomicBool::new(true),
+                true,
             ),
             Err(Error::Cancelled)
         ));
@@ -533,5 +610,79 @@ mod tests {
             "NestedTempDir must delete its temp directory on Drop"
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn drag_archive_folder_extracts_under_stem_without_double_nesting() {
+        let dir = tempfile::tempdir().unwrap();
+        // Multi-file zip -> <temp>/Demo/{a.txt,b.txt}
+        let multi = dir.path().join("Demo.zip");
+        {
+            let mut w = zip::ZipWriter::new(std::fs::File::create(&multi).unwrap());
+            for name in ["a.txt", "b.txt"] {
+                w.start_file(name, zip::write::SimpleFileOptions::default())
+                    .unwrap();
+                w.write_all(name.as_bytes()).unwrap();
+            }
+            w.finish().unwrap();
+        }
+        let staged = StagedDragDir::extract_archive_folder(&multi, None, None, None).unwrap();
+        assert_eq!(staged.files().len(), 1);
+        let folder = &staged.files()[0];
+        assert_eq!(folder.file_name().and_then(|s| s.to_str()), Some("Demo"));
+        assert!(folder.join("a.txt").is_file());
+        assert!(folder.join("b.txt").is_file());
+        drop(staged);
+
+        // Single matching root dir -> hoisted to <temp>/Demo/inner.txt (not Demo/Demo/inner.txt)
+        let nested = dir.path().join("Demo.zip");
+        {
+            let mut w = zip::ZipWriter::new(std::fs::File::create(&nested).unwrap());
+            w.start_file("Demo/inner.txt", zip::write::SimpleFileOptions::default())
+                .unwrap();
+            w.write_all(b"hi").unwrap();
+            w.finish().unwrap();
+        }
+        let staged = StagedDragDir::extract_archive_folder(&nested, None, None, None).unwrap();
+        let folder = &staged.files()[0];
+        assert_eq!(folder.file_name().and_then(|s| s.to_str()), Some("Demo"));
+        assert!(folder.join("inner.txt").is_file());
+        assert!(!folder.join("Demo").exists());
+    }
+
+    #[test]
+    fn drag_archive_folder_hoists_cleanly_with_conflicting_clutter() {
+        let dir = tempfile::tempdir().unwrap();
+        let archive = dir.path().join("Demo.zip");
+        {
+            let mut w = zip::ZipWriter::new(std::fs::File::create(&archive).unwrap());
+            for (name, body) in [
+                (".DS_Store", b"root-ds" as &[u8]),
+                ("__MACOSX/x", b"mac-meta"),
+                ("Demo/.DS_Store", b"inner-ds"),
+                ("Demo/real.txt", b"real content"),
+            ] {
+                w.start_file(name, zip::write::SimpleFileOptions::default())
+                    .unwrap();
+                w.write_all(body).unwrap();
+            }
+            w.finish().unwrap();
+        }
+        let staged = StagedDragDir::extract_archive_folder(&archive, None, None, None).unwrap();
+        assert_eq!(staged.files().len(), 1);
+        let folder = &staged.files()[0];
+        assert_eq!(folder.file_name().and_then(|s| s.to_str()), Some("Demo"));
+        assert_eq!(
+            std::fs::read_to_string(folder.join("real.txt")).unwrap(),
+            "real content"
+        );
+        assert!(!folder.join("Demo").exists());
+        for entry in std::fs::read_dir(staged.temp_dir()).unwrap() {
+            let name = entry.unwrap().file_name().to_string_lossy().into_owned();
+            assert!(
+                !name.starts_with(".ziplyn-hoist"),
+                "leftover hoist directory: {name}"
+            );
+        }
     }
 }

@@ -186,23 +186,24 @@ fn preview_grep_hash_and_diff_workflows() {
     harness.app.open_archive_path(left_zip);
     pump_until(&mut harness, |a| a.has_archive() && !a.is_busy());
 
-    // 1) Text Quick Preview
-    harness.app.start_preview("hello.txt".to_string());
-    pump_until(&mut harness, |a| !a.is_busy() && a.preview_data().is_some());
-    match &harness.app.preview_data().unwrap().kind {
+    // 1) Text Inline Preview (unified path)
+    harness
+        .app
+        .select_and_preview_entry("hello.txt".to_string());
+    pump_until(&mut harness, |a| {
+        !a.is_inline_preview_loading() && a.inline_preview_data().is_some()
+    });
+    match &harness.app.inline_preview_data().unwrap().kind {
         PreviewKind::Text(text) => assert!(text.contains("Ziplyn needle here")),
         other => panic!("expected text preview, got {other:?}"),
     }
 
-    // 2) Binary hex Quick Preview
-    harness.app.start_preview("raw.bin".to_string());
+    // 2) Binary stays silent in unified inline preview (no wasted hex dump)
+    harness.app.select_and_preview_entry("raw.bin".to_string());
     pump_until(&mut harness, |a| {
-        !a.is_busy() && a.preview_data().is_some_and(|p| p.path == "raw.bin")
+        a.inline_preview_target() == Some("raw.bin") && !a.is_inline_preview_loading()
     });
-    match &harness.app.preview_data().unwrap().kind {
-        PreviewKind::Binary { hex_dump } => assert!(hex_dump.contains("00 01 02 ff")),
-        other => panic!("expected binary preview, got {other:?}"),
-    }
+    assert!(harness.app.inline_preview_data().is_none());
 
     // 3) Grep inside archive
     harness.app.start_grep("needle".to_string());
@@ -247,9 +248,13 @@ fn rename_and_remove_modify_writable_zip() {
         .start_rename_entry("old.txt".to_string(), "renamed.txt".to_string());
     pump_until(&mut harness, |a| !a.is_busy() && a.has_archive());
 
-    // Verify renamed.txt is readable via preview
-    harness.app.start_preview("renamed.txt".to_string());
-    pump_until(&mut harness, |a| !a.is_busy() && a.preview_data().is_some());
+    // Verify renamed.txt is readable via unified inline preview
+    harness
+        .app
+        .select_and_preview_entry("renamed.txt".to_string());
+    pump_until(&mut harness, |a| {
+        !a.is_inline_preview_loading() && a.inline_preview_data().is_some()
+    });
 
     // Remove trash.txt (automatically reloads archive -> 1 entry left)
     harness
@@ -328,9 +333,13 @@ fn session_vault_auto_unlocks_encrypted_zip_in_memory_only() {
     pump_until(&mut harness, |a| a.has_archive() && !a.is_busy());
 
     // Previewing the encrypted entry triggers PasswordRequired -> auto-tries vault -> succeeds!
-    harness.app.start_preview("classified.txt".to_string());
-    pump_until(&mut harness, |a| !a.is_busy() && a.preview_data().is_some());
-    match &harness.app.preview_data().unwrap().kind {
+    harness
+        .app
+        .select_and_preview_entry("classified.txt".to_string());
+    pump_until(&mut harness, |a| {
+        !a.is_inline_preview_loading() && a.inline_preview_data().is_some()
+    });
+    match &harness.app.inline_preview_data().unwrap().kind {
         PreviewKind::Text(text) => assert!(text.contains("top secret content")),
         other => panic!("expected decrypted text preview, got {other:?}"),
     }
@@ -783,27 +792,216 @@ fn image_preview_switches_and_discards_superseded_results() {
             ("d.png", png),
         ],
     );
-    let mut h = new_english_harness();
+    let mut app = ZiplynApp::new(None);
+    app.set_lang(Lang::En);
+    let mut h = Harness::with(cpui_test::Setup::new().size(960, 600), app);
     h.app.open_archive_path(archive);
     pump_until(&mut h, |a| a.has_archive() && !a.is_busy());
     h.app.start_open_file("a.png".into());
-    pump_until(&mut h, |a| !a.is_busy());
-    assert_eq!(h.app.preview_data().unwrap().path, "a.png");
+    pump_until(&mut h, |a| a.inline_preview_data().is_some());
+    assert_eq!(h.app.inline_preview_data().unwrap().path, "a.png");
+    let pane_left = 960.0 - 310.0;
+    let pane_cx = pane_left + 155.0;
+    let img_b0 = h.get(Role::Image, "a.png").node.bounds().unwrap();
+    let img_cx0 = (img_b0.x0 + img_b0.x1) * 0.5;
+    let ext_b = h.get(Role::Button, "Extract file…").node.bounds().unwrap();
+    let prev_b = h.get(Role::Button, "Previous").node.bounds().unwrap();
+    let next_b = h.get(Role::Button, "Next").node.bounds().unwrap();
+    let fit_b = h.get(Role::Button, "Fit").node.bounds().unwrap();
+    assert!(
+        (img_cx0 - pane_cx).abs() < 6.0,
+        "image should be horizontally centered in preview pane (img_cx={img_cx0}, pane_cx={pane_cx})"
+    );
+    assert!(
+        fit_b.y1 < img_b0.y0,
+        "zoom controls should sit above the image (fit_y1={}, img_y0={})",
+        fit_b.y1,
+        img_b0.y0
+    );
+    assert!(
+        ext_b.y0 > img_b0.y1 && prev_b.y0 > img_b0.y1 && next_b.y0 > img_b0.y1,
+        "extract/prev/next buttons should sit below the image"
+    );
+    assert!(
+        (ext_b.y0 - prev_b.y0).abs() < 2.0 && (prev_b.y0 - next_b.y0).abs() < 2.0,
+        "extract/prev/next buttons should stay on one row"
+    );
+    assert!(
+        ext_b.x1 < prev_b.x0 && prev_b.x1 < next_b.x0,
+        "bottom buttons should be ordered Extract, Previous, Next"
+    );
+    let footer_cx = (ext_b.x0 + next_b.x1) * 0.5;
+    assert!(
+        (footer_cx - pane_cx).abs() < 6.0,
+        "bottom buttons should be centered in preview pane (footer_cx={footer_cx}, pane_cx={pane_cx})"
+    );
+    assert!(
+        next_b.x1 <= 960.0,
+        "Next button must stay inside 960px window (x1={})",
+        next_b.x1
+    );
+    // Mouse wheel up zooms in; left-button drag pans the zoomed image.
+    let img_center = ((img_b0.x0 + img_b0.x1) * 0.5) as f32;
+    let img_cy = ((img_b0.y0 + img_b0.y1) * 0.5) as f32;
+    h.scroll_at((img_center, img_cy), 0.0, -240.0);
+    h.frame();
+    let img_b1 = h.get(Role::Image, "a.png").node.bounds().unwrap();
+    assert!(
+        img_b1.width() > img_b0.width() + 50.0,
+        "mouse wheel up should zoom image in (before={}, after={})",
+        img_b0.width(),
+        img_b1.width()
+    );
+    h.drag_at((img_center, img_cy), (img_center + 40.0, img_cy + 30.0));
+    h.frame();
+    let img_b2 = h.get(Role::Image, "a.png").node.bounds().unwrap();
+    assert!(
+        img_b2.x0 > img_b1.x0 + 20.0 && img_b2.y0 > img_b1.y0 + 10.0,
+        "left-button drag should pan zoomed image (before=({}, {}), after=({}, {}))",
+        img_b1.x0,
+        img_b1.y0,
+        img_b2.x0,
+        img_b2.y0
+    );
+    h.click(Role::Button, "Fit");
+    h.frame();
+    let img_bfit = h.get(Role::Image, "a.png").node.bounds().unwrap();
+    assert!(
+        (((img_bfit.x0 + img_bfit.x1) * 0.5) - pane_cx).abs() < 6.0,
+        "Fit should re-center image"
+    );
+    if let Ok(out_dir) = std::env::var("ZIPLYN_DUMP_SHOTS") {
+        dump_snapshot_bmp(
+            h.snapshot(),
+            &PathBuf::from(&out_dir).join("image-preview.bmp"),
+        );
+    }
     for label in ["1:1", "+", "−", "Fit", "Next"] {
         h.click(Role::Button, label);
         h.frame();
     }
-    pump_until(&mut h, |a| !a.is_busy());
-    assert_eq!(h.app.preview_data().unwrap().path, "c.PNG");
+    pump_until(&mut h, |a| {
+        a.inline_preview_data().is_some_and(|p| p.path == "c.PNG")
+    });
+    assert_eq!(h.app.inline_preview_data().unwrap().path, "c.PNG");
     h.click(Role::Button, "Previous");
-    pump_until(&mut h, |a| !a.is_busy());
-    assert_eq!(h.app.preview_data().unwrap().path, "a.png");
-    h.app.start_preview("missing.png".into());
-    h.app.start_preview("c.PNG".into());
-    h.app.start_preview("d.png".into());
-    pump_until(&mut h, |a| !a.is_busy());
-    assert_eq!(h.app.preview_data().unwrap().path, "d.png");
+    pump_until(&mut h, |a| {
+        a.inline_preview_data().is_some_and(|p| p.path == "a.png")
+    });
+    assert_eq!(h.app.inline_preview_data().unwrap().path, "a.png");
+    h.app.request_inline_preview("missing.png".into());
+    h.app.request_inline_preview("c.PNG".into());
+    h.app.request_inline_preview("d.png".into());
+    pump_until(&mut h, |a| {
+        a.inline_preview_target() == Some("d.png") && !a.is_inline_preview_loading()
+    });
+    assert_eq!(h.app.inline_preview_data().unwrap().path, "d.png");
     h.click(Role::Button, "Close");
     h.frame();
-    assert!(h.app.preview_data().is_none());
+    assert!(h.app.inline_preview_data().is_none());
+}
+
+#[test]
+fn single_click_selects_and_inline_previews_silently_without_binary_hex() {
+    use cpui::{Appearance, Theme};
+    use cpui_test::Setup;
+
+    let dir = make_temp_dir("inline_preview");
+    let archive = dir.join("mixed.zip");
+    let mut png_buf = std::io::Cursor::new(Vec::new());
+    image::RgbImage::new(32, 24)
+        .write_to(&mut png_buf, image::ImageFormat::Png)
+        .unwrap();
+    make_zip(
+        &archive,
+        &[
+            ("notes.txt", b"hello inline preview"),
+            ("pic.png", png_buf.get_ref()),
+            ("blob.bin", &[0x00, 0x01, 0x02, 0xFF, 0xFE, 0xAA]),
+        ],
+    );
+
+    let mut app = ZiplynApp::new(None);
+    app.set_lang(Lang::ZhCn);
+    app.set_appearance(Appearance::Dark);
+    let mut h = Harness::with(Setup::new().size(1200, 740).theme(Theme::dark()), app);
+    h.app.open_archive_path(archive);
+    pump_until(&mut h, |a| a.has_archive() && !a.is_busy());
+    h.frame();
+    // Before selecting anything, right preview pane must stay hidden (full-width file list).
+    assert!(h.app.inline_preview_data().is_none());
+    assert!(h.find(Role::Button, "关闭").is_none());
+
+    // 1. Click text file row -> checked/selected & right-side text preview appears.
+    let txt_label = h.find(Role::Label, "notes.txt").expect("notes.txt row");
+    let b = txt_label.node.bounds().unwrap();
+    h.click_at((((b.x0 + b.x1) * 0.5) as f32, ((b.y0 + b.y1) * 0.5) as f32));
+    pump_until(&mut h, |a| a.inline_preview_data().is_some());
+    assert_eq!(h.app.inline_preview_data().unwrap().path, "notes.txt");
+    assert!(matches!(
+        &h.app.inline_preview_data().unwrap().kind,
+        PreviewKind::Text(s) if s.contains("hello inline preview")
+    ));
+    assert!(h.find(Role::Label, "1 已选中").is_some());
+
+    // 2. Click binary file row -> checked/selected & right-side preview stays silent (no hex dump).
+    let bin_label = h.find(Role::Label, "blob.bin").expect("blob.bin row");
+    let b = bin_label.node.bounds().unwrap();
+    h.click_at((((b.x0 + b.x1) * 0.5) as f32, ((b.y0 + b.y1) * 0.5) as f32));
+    pump_until(&mut h, |a| {
+        a.inline_preview_target() == Some("blob.bin") && !a.is_inline_preview_loading()
+    });
+    assert!(
+        h.app.inline_preview_data().is_none(),
+        "binary must stay silent"
+    );
+    assert!(
+        h.find(Role::Label, "00000000").is_none(),
+        "no hex dump allowed"
+    );
+
+    // 3. Click image file row -> right-side image preview renders.
+    let img_label = h.find(Role::Label, "pic.png").expect("pic.png row");
+    let b = img_label.node.bounds().unwrap();
+    h.click_at((((b.x0 + b.x1) * 0.5) as f32, ((b.y0 + b.y1) * 0.5) as f32));
+    pump_until(&mut h, |a| {
+        a.inline_preview_data().is_some_and(|p| p.path == "pic.png")
+    });
+    assert!(matches!(
+        h.app.inline_preview_data().unwrap().kind,
+        PreviewKind::Image {
+            width: 32,
+            height: 24,
+            ..
+        }
+    ));
+    // Unified inline image preview has prev/next/zoom controls and no pop-out modal button.
+    assert!(h.find(Role::Button, "上一张").is_some());
+    assert!(h.find(Role::Button, "下一张").is_some());
+    assert!(h.find(Role::Button, "适应窗口").is_some());
+    assert!(h.find(Role::Button, "1:1").is_some());
+    assert!(h.find(Role::Button, "放大预览").is_none());
+
+    // 4. Settings top tabs stay on one single horizontal row.
+    h.click(Role::Button, "设置");
+    h.frame();
+    let ys: Vec<f64> = ["常规与外观", "解压", "任务进度", "右键菜单", "文件关联"]
+        .into_iter()
+        .map(|name| {
+            h.find(Role::Button, name)
+                .unwrap_or_else(|| panic!("missing tab {name}"))
+                .node
+                .bounds()
+                .unwrap()
+                .y0
+        })
+        .collect();
+    for y in &ys {
+        assert!(
+            (y - ys[0]).abs() < 2.0,
+            "settings tabs wrapped across rows: {ys:?}"
+        );
+    }
+
+    let _ = fs::remove_dir_all(&dir);
 }

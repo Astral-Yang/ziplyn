@@ -3,7 +3,7 @@
 //! All `ziplark_core` operations execute on worker threads. Progress updates are
 //! throttled to avoid flooding the UI loop and delivered via `mpsc` + `cpui::Waker`.
 
-use crate::preview::{load_preview_cancellable, NestedTempDir, PreviewData, StagedDragDir};
+use crate::preview::{NestedTempDir, StagedDragDir};
 use crate::tree::ArchiveTree;
 use cpui::Waker;
 use std::path::PathBuf;
@@ -41,7 +41,6 @@ pub enum TaskKind {
     Diff,
     Hash,
     OpenFile,
-    Preview,
     StageDragOut,
 }
 
@@ -67,7 +66,6 @@ impl TaskKind {
             (TaskKind::Hash, crate::i18n::Lang::En) => "Computing checksums…",
             (TaskKind::OpenFile, crate::i18n::Lang::En) => "Opening file…",
             (TaskKind::OpenFile, crate::i18n::Lang::ZhCn) => "正在打开文件…",
-            (TaskKind::Preview, crate::i18n::Lang::En) => "Loading preview…",
             (TaskKind::StageDragOut, crate::i18n::Lang::En) => "Preparing files for drag-out…",
             (TaskKind::Open, crate::i18n::Lang::ZhCn) => "正在打开压缩包…",
             (TaskKind::OpenNested, crate::i18n::Lang::ZhCn) => "正在打开嵌套压缩包…",
@@ -82,7 +80,6 @@ impl TaskKind {
             (TaskKind::Grep, crate::i18n::Lang::ZhCn) => "正在全文搜索…",
             (TaskKind::Diff, crate::i18n::Lang::ZhCn) => "正在对比压缩包…",
             (TaskKind::Hash, crate::i18n::Lang::ZhCn) => "正在计算校验和…",
-            (TaskKind::Preview, crate::i18n::Lang::ZhCn) => "正在加载预览…",
             (TaskKind::StageDragOut, crate::i18n::Lang::ZhCn) => "正在准备拖出文件…",
         }
     }
@@ -225,10 +222,6 @@ pub enum TaskEvent {
     },
     FileOpened {
         id: u64,
-    },
-    Previewed {
-        id: u64,
-        data: Box<PreviewData>,
     },
     DragStaged {
         id: u64,
@@ -900,37 +893,6 @@ impl TaskRunner {
             let event = match core_hash(&archive, &opts, Some(&mut on_progress)) {
                 Ok(report) => TaskEvent::Hashed { id, report },
                 Err(err) => map_task_error(id, TaskKind::Hash, err),
-            };
-            send_and_wake(&tx, &waker, event);
-        });
-
-        task
-    }
-
-    pub fn spawn_preview(
-        &mut self,
-        archive: PathBuf,
-        entry: String,
-        password: Option<String>,
-        encoding: Option<String>,
-    ) -> ActiveTask {
-        let (task, cancel, tx, waker) =
-            self.alloc_task(TaskKind::Preview, format!("Previewing {entry}…"));
-        let id = task.id;
-
-        thread::spawn(move || {
-            let event = match load_preview_cancellable(
-                &archive,
-                &entry,
-                clean_opt(password),
-                clean_encoding(encoding),
-                &cancel,
-            ) {
-                Ok(data) => TaskEvent::Previewed {
-                    id,
-                    data: Box::new(data),
-                },
-                Err(err) => map_task_error(id, TaskKind::Preview, err),
             };
             send_and_wake(&tx, &waker, event);
         });
