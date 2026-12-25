@@ -1,8 +1,158 @@
+struct CachedMenuIcon {
+    exe: String,
+    cx: i32,
+    cy: i32,
+    bmp: isize,
+}
+
+static CACHED_MENU_ICON: Mutex<Option<CachedMenuIcon>> = Mutex::new(None);
+
+pub(super) fn release_cached_menu_icon() {
+    if let Ok(mut guard) = CACHED_MENU_ICON.lock() {
+        // Only free when no COM objects (including live menus) remain.
+        if LIVE_OBJECTS.load(Ordering::Acquire) == 0 {
+            if let Some(cached) = guard.take() {
+                unsafe {
+                    let _ = DeleteObject(HGDIOBJ(cached.bmp as *mut c_void));
+                }
+            }
+        }
+    }
+}
+
 #[derive(Default)]
 struct ClassicState {
     paths: Vec<(String, bool)>,
     entries: Vec<MenuCommand>,
+    owned_icon_bmp: Option<isize>,
 }
+
+impl Drop for ClassicState {
+    fn drop(&mut self) {
+        if let Some(raw) = self.owned_icon_bmp.take() {
+            unsafe {
+                let _ = DeleteObject(HGDIOBJ(raw as *mut c_void));
+            }
+        }
+    }
+}
+
+/// Returns `(hbmp, owned_by_caller)`. Reuses a module-wide cached bitmap keyed by
+/// `(exe_path, cx, cy)` so repeated right-clicks avoid calling `ExtractIconExW` on disk.
+fn get_app_menu_bitmap() -> Option<(HBITMAP, bool)> {
+    let exe = resolve_ziplyn_exe()?;
+    let cx = unsafe { GetSystemMetrics(SM_CXSMICON) }.max(16);
+    let cy = unsafe { GetSystemMetrics(SM_CYSMICON) }.max(16);
+    if let Ok(guard) = CACHED_MENU_ICON.lock() {
+        if let Some(cached) = guard.as_ref() {
+            if cached.exe == exe && cached.cx == cx && cached.cy == cy {
+                return Some((HBITMAP(cached.bmp as *mut c_void), false));
+            }
+        }
+    }
+    let hbmp = load_app_menu_bitmap(&exe, cx, cy)?;
+    if let Ok(mut guard) = CACHED_MENU_ICON.lock() {
+        if let Some(cached) = guard.as_ref() {
+            if cached.exe == exe && cached.cx == cx && cached.cy == cy {
+                unsafe {
+                    let _ = DeleteObject(HGDIOBJ(hbmp.0));
+                }
+                return Some((HBITMAP(cached.bmp as *mut c_void), false));
+            }
+            // If another ClassicMenu instance may still reference the previous cached bitmap,
+            // fall back to a per-instance owned bitmap instead of freeing it underneath them.
+            if LIVE_OBJECTS.load(Ordering::Acquire) > 1 {
+                return Some((hbmp, true));
+            }
+            if let Some(old) = guard.take() {
+                unsafe {
+                    let _ = DeleteObject(HGDIOBJ(old.bmp as *mut c_void));
+                }
+            }
+        }
+        *guard = Some(CachedMenuIcon {
+            exe,
+            cx,
+            cy,
+            bmp: hbmp.0 as isize,
+        });
+        return Some((hbmp, false));
+    }
+    Some((hbmp, true))
+}
+
+fn load_app_menu_bitmap(exe: &str, cx: i32, cy: i32) -> Option<HBITMAP> {
+    let exe_wide: Vec<u16> = OsString::from(exe).encode_wide().chain([0]).collect();
+    let mut icon = HICON::default();
+    let extracted = unsafe {
+        ExtractIconExW(PCWSTR(exe_wide.as_ptr()), 0, None, Some(&mut icon), 1)
+    };
+    if extracted == 0 || icon.is_invalid() {
+        return None;
+    }
+
+    unsafe {
+        let hdc = CreateCompatibleDC(None);
+        if hdc.is_invalid() {
+            let _ = DestroyIcon(icon);
+            return None;
+        }
+        let bmi = BITMAPINFO {
+            bmiHeader: BITMAPINFOHEADER {
+                biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+                biWidth: cx,
+                biHeight: -cy,
+                biPlanes: 1,
+                biBitCount: 32,
+                biCompression: BI_RGB.0,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let mut bits: *mut c_void = std::ptr::null_mut();
+        let hbmp = CreateDIBSection(Some(hdc), &bmi, DIB_RGB_COLORS, &mut bits, None, 0);
+        let result = match hbmp {
+            Ok(hbmp) if !hbmp.is_invalid() => {
+                let old = SelectObject(hdc, HGDIOBJ(hbmp.0));
+                let drawn = DrawIconEx(hdc, 0, 0, icon, cx, cy, 0, None, DI_NORMAL);
+                SelectObject(hdc, old);
+                if drawn.is_ok() {
+                    Some(hbmp)
+                } else {
+                    let _ = DeleteObject(HGDIOBJ(hbmp.0));
+                    None
+                }
+            }
+            _ => None,
+        };
+        let _ = DeleteDC(hdc);
+        let _ = DestroyIcon(icon);
+        result
+    }
+}
+
+fn preferred_insert_index(parent: HMENU, fallback: u32) -> u32 {
+    let count = unsafe { GetMenuItemCount(Some(parent)) };
+    if count <= 0 {
+        return fallback;
+    }
+    // Insert inside Explorer's top "Open" section (right before the first separator),
+    // alongside other app shell verbs rather than down in the Previous Versions group.
+    for pos in 0..count as u32 {
+        let mut mii = MENUITEMINFOW {
+            cbSize: std::mem::size_of::<MENUITEMINFOW>() as u32,
+            fMask: MIIM_FTYPE,
+            ..Default::default()
+        };
+        if unsafe { GetMenuItemInfoW(parent, pos, true, &mut mii) }.is_ok()
+            && (mii.fType & MFT_SEPARATOR) != MENU_ITEM_TYPE(0)
+        {
+            return pos;
+        }
+    }
+    fallback
+}
+
 #[implement(IShellExtInit, IContextMenu)]
 struct ClassicMenu {
     state: Mutex<ClassicState>,
@@ -40,27 +190,47 @@ impl ClassicMenu {
         if count == 0 || first > last || count - 1 > last - first {
             return Ok(0);
         }
+        if let Some(old) = state.owned_icon_bmp.take() {
+            unsafe {
+                let _ = DeleteObject(HGDIOBJ(old as *mut c_void));
+            }
+        }
+        let hbmp = match get_app_menu_bitmap() {
+            Some((bmp, owned)) => {
+                if owned {
+                    state.owned_icon_bmp = Some(bmp.0 as isize);
+                }
+                Some(bmp)
+            }
+            None => None,
+        };
+
+        let insert_at = preferred_insert_index(parent, index);
         let menu = if prefs.flat {
             parent
         } else {
             unsafe { CreatePopupMenu()? }
         };
         for (offset, entry) in state.entries.iter().enumerate() {
-            let text: Vec<_> = entry.title.encode_utf16().chain([0]).collect();
-            let position = if prefs.flat { index } else { 0 } + offset as u32;
-            if let Err(e) = unsafe {
-                InsertMenuW(
-                    menu,
-                    position,
-                    MF_BYPOSITION | MF_STRING,
-                    first as usize + offset,
-                    PCWSTR(text.as_ptr()),
-                )
-            } {
+            let mut text: Vec<_> = entry.title.encode_utf16().chain([0]).collect();
+            let position = if prefs.flat { insert_at } else { 0 } + offset as u32;
+            let mii = MENUITEMINFOW {
+                cbSize: std::mem::size_of::<MENUITEMINFOW>() as u32,
+                fMask: MIIM_ID | MIIM_STRING | if prefs.flat && hbmp.is_some() { MIIM_BITMAP } else { MENU_ITEM_MASK(0) },
+                wID: first + offset as u32,
+                dwTypeData: PWSTR(text.as_mut_ptr()),
+                hbmpItem: if prefs.flat {
+                    hbmp.unwrap_or_default()
+                } else {
+                    HBITMAP::default()
+                },
+                ..Default::default()
+            };
+            if let Err(e) = unsafe { InsertMenuItemW(menu, position, true, &mii) } {
                 unsafe {
                     if prefs.flat {
                         for _ in 0..offset {
-                            let _ = DeleteMenu(parent, index, MF_BYPOSITION);
+                            let _ = DeleteMenu(parent, insert_at, MF_BYPOSITION);
                         }
                     } else {
                         let _ = DestroyMenu(menu);
@@ -70,15 +240,16 @@ impl ClassicMenu {
             }
         }
         if !prefs.flat {
-            if let Err(e) = unsafe {
-                InsertMenuW(
-                    parent,
-                    index,
-                    MF_BYPOSITION | MF_POPUP,
-                    menu.0 as usize,
-                    windows_core::w!("Ziplyn"),
-                )
-            } {
+            let mut title: Vec<_> = "Ziplyn".encode_utf16().chain([0]).collect();
+            let mii = MENUITEMINFOW {
+                cbSize: std::mem::size_of::<MENUITEMINFOW>() as u32,
+                fMask: MIIM_SUBMENU | MIIM_STRING | if hbmp.is_some() { MIIM_BITMAP } else { MENU_ITEM_MASK(0) },
+                hSubMenu: menu,
+                dwTypeData: PWSTR(title.as_mut_ptr()),
+                hbmpItem: hbmp.unwrap_or_default(),
+                ..Default::default()
+            };
+            if let Err(e) = unsafe { InsertMenuItemW(parent, insert_at, true, &mii) } {
                 unsafe {
                     let _ = DestroyMenu(menu);
                 }

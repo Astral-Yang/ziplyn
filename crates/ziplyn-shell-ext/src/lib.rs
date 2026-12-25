@@ -61,6 +61,10 @@ mod win_com {
         E_POINTER, HMODULE, MAX_PATH, S_FALSE, S_OK,
     };
     use windows::Win32::Globalization::GetUserDefaultUILanguage;
+    use windows::Win32::Graphics::Gdi::{
+        CreateCompatibleDC, CreateDIBSection, DeleteDC, DeleteObject, SelectObject, BITMAPINFO,
+        BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS, HBITMAP, HGDIOBJ,
+    };
     use windows::Win32::System::Com::{
         CoTaskMemAlloc, CoTaskMemFree, IBindCtx, IClassFactory, IClassFactory_Impl,
     };
@@ -71,7 +75,7 @@ mod win_com {
         CreateProcessW, PROCESS_CREATION_FLAGS, PROCESS_INFORMATION, STARTUPINFOW,
     };
     use windows::Win32::UI::Shell::{
-        IContextMenu, IContextMenu_Impl, IShellExtInit, IShellExtInit_Impl,
+        ExtractIconExW, IContextMenu, IContextMenu_Impl, IShellExtInit, IShellExtInit_Impl,
         SHCreateShellItemArrayFromDataObject, CMF_DEFAULTONLY, CMINVOKECOMMANDINFO,
     };
     use windows::Win32::UI::Shell::{
@@ -565,6 +569,7 @@ mod win_com {
     #[no_mangle]
     pub unsafe extern "system" fn DllCanUnloadNow() -> HRESULT {
         if LIVE_OBJECTS.load(Ordering::Acquire) == 0 {
+            release_cached_menu_icon();
             S_OK
         } else {
             S_FALSE
