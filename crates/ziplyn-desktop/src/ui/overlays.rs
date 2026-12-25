@@ -4,6 +4,8 @@
 use crate::app::{ToastKind, ZiplynApp};
 use crate::format::fmt_bytes;
 use crate::i18n::Lang;
+#[cfg(any(windows, target_os = "macos", target_os = "linux"))]
+use crate::ui::DLG_ASSOC_HINT;
 use crate::ui::{
     DLG_ADD_DROPPED, DLG_DIFF, DLG_GREP, DLG_HASH, DLG_OVERWRITE, DLG_PASSWORD, DLG_REMOVE,
     DLG_RENAME, DLG_SALVAGE, DLG_VAULT, SHEET_SETTINGS,
@@ -27,6 +29,8 @@ pub fn render_overlays(app: &mut ZiplynApp, ui: &mut Ui<'_>) {
     render_password_dialog(app, ui);
     render_rename_dialog(app, ui);
     render_external_request(app, ui);
+    #[cfg(any(windows, target_os = "macos", target_os = "linux"))]
+    render_assoc_hint_dialog(app, ui);
     render_alert_dialogs(app, ui);
 }
 
@@ -74,6 +78,14 @@ fn open_pending_overlays(app: &mut ZiplynApp, ui: &mut Ui<'_>) {
     if app.need_open_add_dropped_dialog {
         app.need_open_add_dropped_dialog = false;
         ui.open_dialog(DLG_ADD_DROPPED);
+    }
+    #[cfg(any(windows, target_os = "macos", target_os = "linux"))]
+    if let Some(notice) = app.integration.pending_assoc_notice.take() {
+        if !app.preferences.assoc_protection_tip_shown {
+            app.preferences.assoc_protection_tip_shown = true;
+            app.integration.active_assoc_notice = Some(notice);
+            ui.open_dialog(DLG_ASSOC_HINT);
+        }
     }
 }
 
@@ -569,6 +581,20 @@ fn render_settings_sheet(app: &mut ZiplynApp, ui: &mut Ui<'_>) {
 }
 
 #[cfg(any(windows, target_os = "macos", target_os = "linux"))]
+fn format_ext_preview(exts: &[&str], zh: bool, limit: usize) -> String {
+    if exts.len() <= limit {
+        exts.join("  ")
+    } else {
+        let head = exts[..limit].join("  ");
+        if zh {
+            format!("{head}  等 {} 个", exts.len())
+        } else {
+            format!("{head}  (+{} more)", exts.len() - limit)
+        }
+    }
+}
+
+#[cfg(any(windows, target_os = "macos", target_os = "linux"))]
 fn render_file_associations(
     app: &mut ZiplynApp,
     ui: &mut Ui<'_>,
@@ -609,7 +635,7 @@ fn render_file_associations(
     let controls_disabled = busy || unavailable || app.integration.defaults.is_empty();
 
     ui.column().w_fill().gap(10).children(|ui| {
-        ui.row().w_fill().items_center().children(|ui| {
+        ui.row().w_fill().items_center().gap(8).children(|ui| {
             ui.text(if zh { "文件关联" } else { "File associations" })
                 .font_medium()
                 .text_sm();
@@ -627,14 +653,23 @@ fn render_file_associations(
             })
             .muted()
             .text_sm();
+            if ui
+                .button(if zh { "刷新" } else { "Refresh" })
+                .small()
+                .ghost()
+                .disabled(busy)
+                .clicked()
+            {
+                app.integration_action(Action::Query);
+            }
         });
 
         #[cfg(windows)]
         let hint = match (packaged, zh) {
-            (true, true) => "MSIX 版由 Windows 管理文件关联。请在系统默认应用中选择格式。",
+            (true, true) => "MSIX 版由 Windows 管理文件关联，请在系统设置中勾选默认格式。",
             (true, false) => "Windows manages MSIX file types. Choose defaults in Windows Settings.",
-            (false, true) => "左侧勾选控制“打开方式”注册，✓ 表示当前默认由 Ziplyn 打开。要更改默认应用，请在 Windows 设置中选择。",
-            (false, false) => "Checkboxes register Open with options; ✓ marks current defaults. Change defaults in Windows Settings.",
+            (false, true) => "勾选格式并点击“应用注册”：尚未关联的格式会直接设为默认；已有默认程序的格式需在 Windows 设置中确认。",
+            (false, false) => "Select formats and click Apply: unclaimed types become default immediately; protected types need confirmation in Windows Settings.",
         };
         #[cfg(target_os = "macos")]
         let hint = match (unavailable, zh) {
@@ -651,69 +686,126 @@ fn render_file_associations(
         };
         ui.text(hint).muted().text_sm();
 
-        ui.row().pt(2).w_fill().gap(8).items_center().children(|ui| {
-            if !packaged {
-                #[cfg(windows)]
-                let apply_label = if zh { "应用注册" } else { "Apply" };
-                #[cfg(not(windows))]
-                let apply_label = if zh { "应用" } else { "Apply" };
-                if ui
-                    .button(apply_label)
-                    .primary()
-                    .small()
-                    .disabled(controls_disabled)
-                    .clicked()
-                {
-                    *want_apply_assoc = true;
-                }
-            }
-            #[cfg(windows)]
-            if ui
-                .button(if zh { "系统默认应用…" } else { "Windows Defaults…" })
-                .outline()
-                .small()
-                .disabled(busy)
-                .clicked()
-            {
-                *want_system_defaults = true;
-            }
-            if ui
-                .button(if zh { "刷新" } else { "Refresh" })
-                .small()
-                .ghost()
-                .disabled(busy)
-                .clicked()
-            {
-                app.integration_action(Action::Query);
-            }
-        });
+        #[cfg(windows)]
+        {
+            let t = ui.theme();
+            let pending = app
+                .integration
+                .defaults
+                .iter()
+                .filter_map(|&(ext, default)| {
+                    (default == Some(false) && (packaged || app.integration.registered(ext)))
+                        .then_some(ext)
+                })
+                .collect::<Vec<_>>();
+            let report_summary = (!packaged && !busy)
+                .then_some(app.integration.last_assoc_report.as_ref())
+                .flatten()
+                .map(|report| {
+                    let active_n = report.active.len();
+                    let claimed_n = report.claimed_directly.len();
+                    let confirm_n = report.needs_system_confirm.len();
+                    let unknown_n = report.unknown.len();
+                    if active_n == 0 && confirm_n == 0 && unknown_n == 0 {
+                        if zh {
+                            "已清除 Ziplyn 的文件关联注册。".to_owned()
+                        } else {
+                            "Cleared Ziplyn file association registrations.".to_owned()
+                        }
+                    } else if confirm_n == 0 {
+                        if claimed_n > 0 {
+                            if zh {
+                                format!(
+                                    "已生效 {active_n} 个格式（直接接管 {claimed_n} 个无默认格式）。"
+                                )
+                            } else {
+                                format!(
+                                    "{active_n} active ({claimed_n} unclaimed set as default directly)."
+                                )
+                            }
+                        } else if zh {
+                            format!("已生效：{active_n} 个勾选格式均已默认使用 Ziplyn。")
+                        } else {
+                            format!("All {active_n} selected formats are set to Ziplyn.")
+                        }
+                    } else if claimed_n > 0 {
+                        if zh {
+                            format!(
+                                "已生效 {active_n} 个（直接接管 {claimed_n} 个无默认格式），另有 {confirm_n} 个受 Windows 保护需确认。"
+                            )
+                        } else {
+                            format!(
+                                "{active_n} active ({claimed_n} claimed directly); {confirm_n} protected by Windows need confirmation."
+                            )
+                        }
+                    } else if zh {
+                        format!("已生效 {active_n} 个，另有 {confirm_n} 个受 Windows 保护需确认。")
+                    } else {
+                        format!(
+                            "{active_n} active; {confirm_n} protected by Windows need confirmation."
+                        )
+                    }
+                });
+
+            ui.column()
+                .w_fill()
+                .p(10)
+                .gap(6)
+                .bg(t.surface)
+                .border(1, t.border)
+                .rounded(t.radius)
+                .children(|ui| {
+                    if let Some(summary) = &report_summary {
+                        ui.text(summary).font_medium().text_sm();
+                    } else if !pending.is_empty() {
+                        ui.text(if zh {
+                            format!("{} 个已注册格式受 Windows 保护，待系统设置确认", pending.len())
+                        } else {
+                            format!(
+                                "{} registered format(s) protected by Windows need confirmation",
+                                pending.len()
+                            )
+                        })
+                        .font_medium()
+                        .text_sm();
+                    }
+                    if !pending.is_empty() {
+                        ui.text(format!("• {}", format_ext_preview(&pending, zh, 10)))
+                            .muted()
+                            .text_sm();
+                    }
+                    ui.row().w_fill().items_center().gap(8).children(|ui| {
+                        let defaults_btn = ui
+                            .button(if zh { "系统默认应用…" } else { "Windows Defaults…" })
+                            .small()
+                            .disabled(busy);
+                        let defaults_btn = if !pending.is_empty() && !app.integration.dirty() {
+                            defaults_btn.primary()
+                        } else {
+                            defaults_btn.outline()
+                        };
+                        if defaults_btn.clicked() {
+                            *want_system_defaults = true;
+                        }
+                        ui.text(if !pending.is_empty() {
+                            if zh {
+                                "直达设置中的 Ziplyn 专属页，确认后自动刷新"
+                            } else {
+                                "Opens Ziplyn's Windows Settings page; auto-refreshes on return"
+                            }
+                        } else if zh {
+                            "在 Windows 设置中查看或切换默认程序"
+                        } else {
+                            "View or adjust default handlers in Windows Settings"
+                        })
+                        .muted()
+                        .text_sm();
+                    });
+                });
+        }
 
         if !packaged {
-            if app.integration.dirty() && !busy {
-                ui.text(if zh { "勾选已更改，尚未应用" } else { "Changes pending" })
-                    .muted()
-                    .text_sm();
-            }
-            #[cfg(any(target_os = "macos", target_os = "linux"))]
-            if !app.integration.unrevertable.is_empty() {
-                let list = app
-                    .integration
-                    .unrevertable
-                    .join(if zh { "、" } else { ", " });
-                #[cfg(target_os = "macos")]
-                let message = if zh {
-                    format!("以下格式没有其他可用应用或与已勾选格式共享类型，仍由 Ziplyn 打开：{list}")
-                } else {
-                    format!("No alternative app or a shared type. Ziplyn still opens {list}")
-                };
-                #[cfg(target_os = "linux")]
-                let message = if zh {
-                    format!("以下格式仍受其他默认应用配置影响：{list}")
-                } else {
-                    format!("Other desktop settings still control these formats: {list}")
-                };
-                ui.text(message).muted().text_sm();
-            }
+            ui.separator();
             ui.row().w_fill().gap(6).items_center().children(|ui| {
                 if ui
                     .button(if zh { "常用格式" } else { "Common" })
@@ -742,17 +834,63 @@ fn render_file_associations(
                 {
                     app.integration.edit_selection().clear();
                 }
+                ui.spacer();
+                #[cfg(windows)]
+                let apply_label = if zh { "应用注册" } else { "Apply" };
+                #[cfg(not(windows))]
+                let apply_label = if zh { "应用" } else { "Apply" };
+                let apply_btn = ui.button(apply_label).small().disabled(controls_disabled);
+                let apply_btn = if app.integration.dirty() {
+                    apply_btn.primary()
+                } else {
+                    apply_btn.outline()
+                };
+                if apply_btn.clicked() {
+                    *want_apply_assoc = true;
+                }
             });
-        }
-
-        #[cfg(windows)]
-        {
-            let pending=app.integration.defaults.iter().filter_map(|&(ext,default)|{
-                (default==Some(false) && (packaged || app.integration.registered(ext))).then_some(ext)
-            }).collect::<Vec<_>>();
-            if !pending.is_empty() {
-                ui.text(if zh {format!("已注册但未设为默认（{}）",pending.len())}else{format!("Registered but not default ({})",pending.len())}).font_medium().text_sm();
-                for row in pending.chunks(7){ui.text(format!("• {}",row.join("  "))).muted().text_sm();}
+            if app.integration.dirty() && !busy {
+                #[cfg(windows)]
+                let apply_hint = if zh {
+                    "勾选已更改，点击右侧“应用注册”生效"
+                } else {
+                    "Selection changed — click Apply to save"
+                };
+                #[cfg(not(windows))]
+                let apply_hint = if zh {
+                    "勾选已更改，点击右侧“应用”生效"
+                } else {
+                    "Selection changed — click Apply to save"
+                };
+                ui.text(apply_hint).muted().text_sm();
+            }
+            #[cfg(any(target_os = "macos", target_os = "linux"))]
+            if !app.integration.unrevertable.is_empty() {
+                let t = ui.theme();
+                let list = format_ext_preview(&app.integration.unrevertable, zh, 10);
+                #[cfg(target_os = "macos")]
+                let title = if zh {
+                    "以下格式仍由 Ziplyn 打开（无其他可用应用或共享同一类型）"
+                } else {
+                    "Still handled by Ziplyn (no alternative app or shared content type)"
+                };
+                #[cfg(target_os = "linux")]
+                let title = if zh {
+                    "以下格式仍受桌面环境专有配置影响"
+                } else {
+                    "Other desktop-specific MIME settings still override these formats"
+                };
+                ui.column()
+                    .w_fill()
+                    .p(10)
+                    .gap(4)
+                    .bg(t.surface)
+                    .border(1, t.border)
+                    .rounded(t.radius)
+                    .children(|ui| {
+                        ui.text(title).font_medium().text_sm();
+                        ui.text(format!("• {list}")).muted().text_sm();
+                    });
             }
         }
 
@@ -1435,6 +1573,181 @@ fn render_rename_dialog(app: &mut ZiplynApp, ui: &mut Ui<'_>) {
     }
 }
 
+#[cfg(any(windows, target_os = "macos", target_os = "linux"))]
+fn render_assoc_hint_dialog(app: &mut ZiplynApp, ui: &mut Ui<'_>) {
+    use crate::integration::AssocNotice;
+    let Some(notice) = app.integration.active_assoc_notice.clone() else {
+        return;
+    };
+    let zh = app.lang == Lang::ZhCn;
+    #[cfg(windows)]
+    let mut open_defaults = false;
+    let mut close = ui.dialog_dismissed(DLG_ASSOC_HINT);
+
+    let title = match &notice {
+        #[cfg(windows)]
+        AssocNotice::NeedsSystemConfirm { active_count, .. } => {
+            if *active_count == 0 {
+                if zh {
+                    "未能直接设为默认应用"
+                } else {
+                    "Could not set defaults directly"
+                }
+            } else if zh {
+                "部分格式需在 Windows 设置中确认"
+            } else {
+                "Some formats need Windows confirmation"
+            }
+        }
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        AssocNotice::PartialEffect(_) => {
+            if zh {
+                "部分格式未能按预期切换"
+            } else {
+                "Some formats could not be updated"
+            }
+        }
+        AssocNotice::Failed(_) => {
+            if zh {
+                "文件关联应用失败"
+            } else {
+                "Failed to apply file associations"
+            }
+        }
+    };
+
+    ui.dialog(DLG_ASSOC_HINT).title(title).children(|ui| {
+        ui.column().w(420).gap(12).children(|ui| {
+            match &notice {
+                #[cfg(windows)]
+                AssocNotice::NeedsSystemConfirm {
+                    claimed_directly,
+                    protected,
+                    ..
+                } => {
+                    ui.text(if zh {
+                        format!(
+                            "以下 {} 个格式当前已有其他默认程序，或受 Windows 默认应用保护机制限制，第三方应用无法在后台直接覆盖：",
+                            protected.len()
+                        )
+                    } else {
+                        format!(
+                            "{} selected format(s) already have another default handler or are protected by Windows, so apps cannot overwrite them directly:",
+                            protected.len()
+                        )
+                    })
+                    .text_sm();
+                    ui.text(format_ext_preview(protected, zh, 10))
+                        .muted()
+                        .text_sm()
+                        .mono();
+                    if !claimed_directly.is_empty() {
+                        ui.text(if zh {
+                            format!(
+                                "另外 {} 个无默认程序的格式已直接设为由 Ziplyn 打开（{}）。",
+                                claimed_directly.len(),
+                                format_ext_preview(claimed_directly, zh, 6)
+                            )
+                        } else {
+                            format!(
+                                "{} previously unclaimed format(s) were set to Ziplyn immediately ({}).",
+                                claimed_directly.len(),
+                                format_ext_preview(claimed_directly, zh, 6)
+                            )
+                        })
+                        .muted()
+                        .text_sm();
+                    }
+                    ui.text(if zh {
+                        "Ziplyn 已完成“打开方式”注册。点击下方「前往系统默认应用」可直达 Windows 设置中的 Ziplyn 页面完成确认，返回后会自动刷新状态。"
+                    } else {
+                        "Ziplyn has registered these formats. Click 'Open Windows Defaults' below to confirm on Ziplyn's Windows Settings page; status refreshes automatically when you return."
+                    })
+                    .muted()
+                    .text_sm();
+                }
+                #[cfg(any(target_os = "macos", target_os = "linux"))]
+                AssocNotice::PartialEffect(exts) => {
+                    #[cfg(target_os = "macos")]
+                    let reason = if zh {
+                        "以下格式仍由 Ziplyn 打开，原因通常是本机没有其他支持该格式的应用，或与另一个仍勾选的格式共享同一系统类型（UTI）："
+                    } else {
+                        "These formats are still handled by Ziplyn, usually because no other installed app supports them or they share a macOS content type (UTI) with another selected format:"
+                    };
+                    #[cfg(target_os = "linux")]
+                    let reason = if zh {
+                        "以下格式未能按预期生效，原因通常是桌面环境专有配置文件（如 gnome-mimeapps.list / kde-mimeapps.list）的优先级高于 ~/.config/mimeapps.list："
+                    } else {
+                        "These formats did not change as expected, usually because a desktop-specific file (such as gnome-mimeapps.list or kde-mimeapps.list) overrides ~/.config/mimeapps.list:"
+                    };
+                    ui.text(reason).text_sm();
+                    ui.text(format_ext_preview(exts, zh, 10))
+                        .muted()
+                        .text_sm()
+                        .mono();
+                }
+                AssocNotice::Failed(err) => {
+                    let danger = ui.theme().danger;
+                    #[cfg(windows)]
+                    let reason = if zh {
+                        "写入当前用户的文件关联注册表项时失败，可能是权限不足或被安全软件拦截："
+                    } else {
+                        "Failed to write per-user file association entries. Check account permissions or security software:"
+                    };
+                    #[cfg(target_os = "macos")]
+                    let reason = if zh {
+                        "调用 macOS Launch Services 修改默认应用失败，请确认正在运行打包后的 Ziplyn.app："
+                    } else {
+                        "macOS Launch Services could not update the default application. Ensure you are running the bundled Ziplyn.app:"
+                    };
+                    #[cfg(target_os = "linux")]
+                    let reason = if zh {
+                        "写入 ~/.config/mimeapps.list 失败，请检查文件权限或磁盘空间："
+                    } else {
+                        "Failed to write ~/.config/mimeapps.list. Check file permissions or available disk space:"
+                    };
+                    ui.text(reason).text_sm();
+                    ui.text(err).text_sm().text_color(danger);
+                }
+            }
+
+            ui.row().w_fill().gap(8).children(|ui| {
+                ui.spacer();
+                if ui
+                    .button(if zh { "我知道了" } else { "Got it" })
+                    .ghost()
+                    .clicked()
+                {
+                    close = true;
+                }
+                #[cfg(windows)]
+                if matches!(notice, AssocNotice::NeedsSystemConfirm { .. })
+                    && ui
+                        .button(if zh {
+                            "前往系统默认应用"
+                        } else {
+                            "Open Windows Defaults"
+                        })
+                        .primary()
+                        .clicked()
+                {
+                    open_defaults = true;
+                    close = true;
+                }
+            });
+        });
+    });
+
+    if close {
+        ui.close_dialog(DLG_ASSOC_HINT);
+        app.integration.active_assoc_notice = None;
+    }
+    #[cfg(windows)]
+    if open_defaults {
+        app.integration_action(crate::integration::Action::OpenSystemDefaults);
+    }
+}
+
 fn render_alert_dialogs(app: &mut ZiplynApp, ui: &mut Ui<'_>) {
     let ov_title = app.t("dlg_overwrite_title");
     let ov_confirm = app.t("dlg_overwrite_confirm");
@@ -1669,5 +1982,103 @@ mod association_tests {
         harness.click(Role::Button, "系统默认应用…");
         assert!(harness.app.open_defaults);
         assert!(!harness.app.apply);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_apply_report_renders_direct_and_protected_counts() {
+        let mut panel = Panel::default();
+        panel.app.integration.defaults = vec![(".lz4", Some(true)), (".rar", Some(false))];
+        panel.app.integration.last_assoc_report =
+            Some(ziplark_core::shell::windows::ApplyAssociationsReport {
+                active: vec![".lz4"],
+                claimed_directly: vec![".lz4"],
+                needs_system_confirm: vec![".rar"],
+                unknown: Vec::new(),
+            });
+        panel.app.integration.selected_exts.insert(".lz4");
+        panel.app.integration.selected_exts.insert(".rar");
+        let harness = Harness::new(panel);
+        assert!(harness
+            .find(
+                Role::Label,
+                "已生效 1 个（直接接管 1 个无默认格式），另有 1 个受 Windows 保护需确认。"
+            )
+            .is_some());
+    }
+
+    #[test]
+    fn first_failed_apply_opens_explanation_dialog_only_once() {
+        use crate::integration::AssocNotice;
+        struct DialogHost {
+            app: ZiplynApp,
+        }
+        impl cpui::App for DialogHost {
+            fn ui(&mut self, ui: &mut Ui<'_>) {
+                open_pending_overlays(&mut self.app, ui);
+                render_assoc_hint_dialog(&mut self.app, ui);
+            }
+        }
+        let mut app = ZiplynApp::default();
+        app.lang = Lang::ZhCn;
+        app.preferences.assoc_protection_tip_shown = false;
+        app.integration.pending_assoc_notice =
+            Some(AssocNotice::Failed("permission denied".into()));
+        let mut h = Harness::new(DialogHost { app });
+        h.frame();
+        assert!(h.app.app.preferences.assoc_protection_tip_shown);
+        assert!(h.find(Role::Button, "我知道了").is_some());
+        assert!(h.find(Role::Label, "permission denied").is_some());
+
+        h.click(Role::Button, "我知道了");
+        h.frame();
+        assert!(h.app.app.integration.active_assoc_notice.is_none());
+
+        h.app.app.integration.pending_assoc_notice = Some(AssocNotice::Failed("again".into()));
+        h.frame();
+        assert!(h.app.app.integration.active_assoc_notice.is_none());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn first_protected_apply_opens_explanation_dialog_only_once() {
+        use crate::integration::AssocNotice;
+        struct DialogHost {
+            app: ZiplynApp,
+        }
+        impl cpui::App for DialogHost {
+            fn ui(&mut self, ui: &mut Ui<'_>) {
+                open_pending_overlays(&mut self.app, ui);
+                render_assoc_hint_dialog(&mut self.app, ui);
+            }
+        }
+        let mut app = ZiplynApp::default();
+        app.lang = Lang::ZhCn;
+        app.preferences.assoc_protection_tip_shown = false;
+        app.integration.pending_assoc_notice = Some(AssocNotice::NeedsSystemConfirm {
+            claimed_directly: vec![".lz4"],
+            active_count: 1,
+            protected: vec![".7z", ".rar"],
+        });
+        let mut h = Harness::new(DialogHost { app });
+        h.frame();
+        assert!(h.app.app.preferences.assoc_protection_tip_shown);
+        assert!(h.find(Role::Button, "我知道了").is_some());
+        assert!(h.find(Role::Button, "前往系统默认应用").is_some());
+
+        // Dismiss first-time dialog.
+        h.click(Role::Button, "我知道了");
+        h.frame();
+        assert!(h.app.app.integration.active_assoc_notice.is_none());
+
+        // A second protected apply must not re-open the one-time explanation dialog.
+        h.app.app.integration.pending_assoc_notice = Some(AssocNotice::NeedsSystemConfirm {
+            claimed_directly: Vec::new(),
+            active_count: 0,
+            protected: vec![".zip"],
+        });
+        h.frame();
+        assert!(h.app.app.integration.active_assoc_notice.is_none());
+        assert!(h.find(Role::Button, "我知道了").is_none());
     }
 }

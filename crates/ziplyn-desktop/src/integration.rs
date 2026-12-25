@@ -21,6 +21,23 @@ pub(crate) enum Action {
     OpenSystemDefaults,
 }
 
+#[cfg(any(windows, target_os = "macos", target_os = "linux"))]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum AssocNotice {
+    /// Windows: some or all selected formats could not become default directly due to OS protection.
+    #[cfg(windows)]
+    NeedsSystemConfirm {
+        claimed_directly: Vec<&'static str>,
+        active_count: usize,
+        protected: Vec<&'static str>,
+    },
+    /// macOS / Linux: some formats stayed on another handler or could not be reverted.
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    PartialEffect(Vec<&'static str>),
+    /// Applying associations returned an OS or filesystem error.
+    Failed(String),
+}
+
 #[derive(Default)]
 pub(crate) struct Integration {
     pub status: Option<ShellStatus>,
@@ -47,6 +64,12 @@ pub(crate) struct Integration {
     pub refresh_pending: bool,
     #[cfg(any(windows, test))]
     pub packaged: bool,
+    #[cfg(windows)]
+    pub last_assoc_report: Option<shell::windows::ApplyAssociationsReport>,
+    #[cfg(any(windows, target_os = "macos", target_os = "linux"))]
+    pub pending_assoc_notice: Option<AssocNotice>,
+    #[cfg(any(windows, target_os = "macos", target_os = "linux"))]
+    pub active_assoc_notice: Option<AssocNotice>,
 }
 
 #[derive(Default)]
@@ -69,6 +92,10 @@ pub(crate) struct WorkerResult {
     applied_menu: Option<crate::menu::MenuPreferences>,
     #[cfg(windows)]
     failed_menu_apply: bool,
+    #[cfg(windows)]
+    assoc_report: Option<shell::windows::ApplyAssociationsReport>,
+    #[cfg(any(windows, target_os = "macos", target_os = "linux"))]
+    assoc_failed: bool,
 }
 
 impl Integration {
@@ -86,6 +113,10 @@ impl Integration {
     pub fn edit_selection(&mut self) -> &mut BTreeSet<&'static str> {
         #[cfg(any(target_os = "macos", target_os = "linux"))]
         self.unrevertable.clear();
+        #[cfg(windows)]
+        {
+            self.last_assoc_report = None;
+        }
         &mut self.selected_exts
     }
 
@@ -162,7 +193,13 @@ impl Integration {
                     Action::Remove => shell::uninstall(),
                     #[cfg(windows)]
                     Action::ApplyAssociations(exts) => {
-                        shell::windows::apply_associations(&exts).map(|_| ())
+                        match shell::windows::apply_associations(&exts) {
+                            Ok(report) => {
+                                result.assoc_report = Some(report);
+                                Ok(())
+                            }
+                            Err(e) => Err(e),
+                        }
                     }
                     #[cfg(target_os = "macos")]
                     Action::ApplyAssociations(exts) => {
@@ -185,6 +222,7 @@ impl Integration {
                 #[cfg(any(windows, target_os = "macos", target_os = "linux"))]
                 {
                     result.applied = applying && op.is_ok();
+                    result.assoc_failed = applying && op.is_err();
                 }
                 result.error = op.err().map(|e| e.to_string());
                 match shell::status() {
@@ -257,6 +295,12 @@ impl Integration {
                         {
                             self.pending_menu = None;
                         }
+                        #[cfg(any(windows, target_os = "macos", target_os = "linux"))]
+                        if result.assoc_failed {
+                            if let Some(err) = &self.error {
+                                self.pending_assoc_notice = Some(AssocNotice::Failed(err.clone()));
+                            }
+                        }
                     }
                     #[cfg(windows)]
                     {
@@ -280,6 +324,42 @@ impl Integration {
                             #[cfg(windows)]
                             let preserve_edits = preserve_edits && !result.packaged;
                             self.registered = result.registered.into_iter().collect();
+                            #[cfg(windows)]
+                            if result.applied {
+                                self.refresh_pending = false;
+                                if let Some(report) = &result.assoc_report {
+                                    if !report.needs_system_confirm.is_empty() {
+                                        self.pending_assoc_notice =
+                                            Some(AssocNotice::NeedsSystemConfirm {
+                                                claimed_directly: report.claimed_directly.clone(),
+                                                active_count: report.active.len(),
+                                                protected: report.needs_system_confirm.clone(),
+                                            });
+                                    }
+                                }
+                                self.last_assoc_report = result.assoc_report;
+                            } else if let Some(report) = &mut self.last_assoc_report {
+                                // Keep the report in sync after the user confirms formats in
+                                // Windows Settings or the native Open With dialog.
+                                let defaults = &self.defaults;
+                                let mut promoted = Vec::new();
+                                report.needs_system_confirm.retain(|&ext| {
+                                    let now_active = defaults
+                                        .iter()
+                                        .any(|&(e, st)| e == ext && st == Some(true));
+                                    if now_active {
+                                        promoted.push(ext);
+                                        false
+                                    } else {
+                                        true
+                                    }
+                                });
+                                for ext in promoted {
+                                    if !report.active.contains(&ext) {
+                                        report.active.push(ext);
+                                    }
+                                }
+                            }
                             #[cfg(any(target_os = "macos", target_os = "linux"))]
                             if result.applied {
                                 self.refresh_pending = false;
@@ -294,6 +374,10 @@ impl Integration {
                                         .symmetric_difference(&self.registered)
                                         .copied()
                                         .collect();
+                                }
+                                if !self.unrevertable.is_empty() {
+                                    self.pending_assoc_notice =
+                                        Some(AssocNotice::PartialEffect(self.unrevertable.clone()));
                                 }
                             } else {
                                 self.unrevertable.retain(|ext| {
@@ -510,6 +594,48 @@ mod tests {
         assert_eq!(state.menu, initial);
         assert_eq!(state.saved_menu, initial);
         assert_eq!(state.error.as_deref(), Some("registry write failed"));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn assoc_report_tracks_apply_promotes_confirmed_formats_and_clears_on_edit() {
+        let mut state = Integration::default();
+        deliver(
+            &mut state,
+            WorkerResult {
+                applied: true,
+                defaults: vec![(".lz4", Some(true)), (".rar", Some(false))],
+                registered: vec![".lz4", ".rar"],
+                assoc_report: Some(shell::windows::ApplyAssociationsReport {
+                    active: vec![".lz4"],
+                    claimed_directly: vec![".lz4"],
+                    needs_system_confirm: vec![".rar"],
+                    unknown: Vec::new(),
+                }),
+                ..Default::default()
+            },
+        );
+        let report = state.last_assoc_report.as_ref().unwrap();
+        assert_eq!(report.active, vec![".lz4"]);
+        assert_eq!(report.claimed_directly, vec![".lz4"]);
+        assert_eq!(report.needs_system_confirm, vec![".rar"]);
+
+        // After user confirms .rar via OpenWithDialog or Windows Defaults, refresh promotes it.
+        deliver(
+            &mut state,
+            WorkerResult {
+                defaults: vec![(".lz4", Some(true)), (".rar", Some(true))],
+                registered: vec![".lz4", ".rar"],
+                ..Default::default()
+            },
+        );
+        let report = state.last_assoc_report.as_ref().unwrap();
+        assert_eq!(report.active, vec![".lz4", ".rar"]);
+        assert!(report.needs_system_confirm.is_empty());
+
+        // Editing selection clears the stale apply report.
+        state.edit_selection().insert(".zip");
+        assert!(state.last_assoc_report.is_none());
     }
 
     #[cfg(windows)]

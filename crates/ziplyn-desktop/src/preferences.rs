@@ -34,6 +34,7 @@ pub struct Settings {
     pub auto_close_progress: bool,
     pub create_archive_folder: bool,
     pub density: Density,
+    pub assoc_protection_tip_shown: bool,
 }
 
 impl Default for Settings {
@@ -44,6 +45,7 @@ impl Default for Settings {
             auto_close_progress: false,
             create_archive_folder: true,
             density: Density::Standard,
+            assoc_protection_tip_shown: false,
         }
     }
 }
@@ -135,6 +137,9 @@ impl Preferences {
                     .as_bool()
                     .unwrap_or(defaults.create_archive_folder),
                 density: serde_json::from_value(settings["density"].clone()).unwrap_or_default(),
+                assoc_protection_tip_shown: settings["assoc_protection_tip_shown"]
+                    .as_bool()
+                    .unwrap_or(defaults.assoc_protection_tip_shown),
             },
         }
     }
@@ -308,6 +313,7 @@ mod tests {
                 auto_close_progress: true,
                 create_archive_folder: false,
                 density: Density::Compact,
+                assoc_protection_tip_shown: true,
             },
         };
         prefs.save(&file).unwrap();
@@ -328,6 +334,7 @@ mod tests {
         assert!(old.settings.open_after_extract);
         assert!(!old.settings.auto_close_progress);
         assert!(old.settings.create_archive_folder);
+        assert!(!old.settings.assoc_protection_tip_shown);
         assert_eq!(old.settings.density, Density::Standard);
     }
 

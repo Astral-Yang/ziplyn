@@ -6,7 +6,7 @@ use std::{
 };
 use windows_sys::Win32::UI::Shell::*;
 use winreg::{
-    enums::{HKEY_CLASSES_ROOT, HKEY_CURRENT_USER, KEY_WRITE},
+    enums::{HKEY_CLASSES_ROOT, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, KEY_WRITE},
     RegKey,
 };
 
@@ -24,10 +24,12 @@ pub const COMMON_EXTENSIONS: &[&str] = &[
 ];
 
 /// Result of applying per-format file associations.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ApplyAssociationsReport {
     /// Selected extensions where Ziplyn is now the active Windows handler.
     pub active: Vec<&'static str>,
+    /// Selected extensions that had no handler and were claimed directly via `HKCU\Software\Classes`.
+    pub claimed_directly: Vec<&'static str>,
     /// Registered formats for which another handler is effective.
     pub needs_system_confirm: Vec<&'static str>,
     /// Shell returned no usable information for these extensions.
@@ -165,9 +167,9 @@ fn sparse_package_installed() -> bool {
     let Ok(key) = root().open_subkey(PACKAGES_KEY) else {
         return false;
     };
-    key.enum_keys().flatten().any(|name| {
-        name.starts_with("AstralLab.Ziplyn.Shell_")
-    })
+    key.enum_keys()
+        .flatten()
+        .any(|name| name.starts_with("AstralLab.Ziplyn.Shell_"))
 }
 
 fn explorer_prefers_flat() -> bool {
@@ -394,10 +396,109 @@ fn type_name(ext: &str) -> String {
     };
     format!("{label} Archive")
 }
-fn register_ext(ext: &str, icon: &str, command: &str) -> io::Result<()> {
+fn has_user_choice(ext: &str) -> bool {
+    choice_paths(ext).iter().any(|path| {
+        get(path, "ProgId")
+            .ok()
+            .flatten()
+            .is_some_and(|id| !id.trim().is_empty())
+    })
+}
+
+/// Pure decision helper: returns true only when an extension has no `UserChoice` /
+/// `UserChoiceLatest` and no effective default handler owned by Windows or another app.
+fn can_claim_unclaimed_default(
+    has_choice: bool,
+    hkcu_default: Option<&str>,
+    hklm_default: Option<&str>,
+    effective_progid: Option<&str>,
+    effective_exe: Option<&str>,
+) -> bool {
+    if has_choice {
+        return false;
+    }
+    let owned_or_empty = |v: Option<&str>| {
+        v.map(str::trim)
+            .is_none_or(|s| s.is_empty() || is_ziplyn_progid(s))
+    };
+    if !owned_or_empty(hkcu_default) || !owned_or_empty(hklm_default) {
+        return false;
+    }
+    if let Some(id) = effective_progid.map(str::trim).filter(|s| !s.is_empty()) {
+        if !id.eq_ignore_ascii_case("Unknown")
+            && !is_ziplyn_progid(id)
+            && !id.eq_ignore_ascii_case(r"Applications\ziplyn.exe")
+        {
+            return false;
+        }
+    }
+    if let Some(exe) = effective_exe.map(str::trim).filter(|s| !s.is_empty()) {
+        let file_name = Path::new(exe.trim_matches('"'))
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("");
+        if !file_name.is_empty()
+            && !file_name.eq_ignore_ascii_case("OpenWith.exe")
+            && !file_name.eq_ignore_ascii_case("ziplyn.exe")
+        {
+            return false;
+        }
+    }
+    true
+}
+
+fn query_assoc_string(
+    ext: &str,
+    flags: ASSOCF,
+    field: ASSOCSTR,
+) -> std::result::Result<String, i32> {
+    let wide: Vec<u16> = ext.encode_utf16().chain([0]).collect();
+    let mut buf = vec![0u16; 4096];
+    let mut len = buf.len() as u32;
+    let hr = unsafe {
+        AssocQueryStringW(
+            flags,
+            field,
+            wide.as_ptr(),
+            ptr::null(),
+            buf.as_mut_ptr(),
+            &mut len,
+        )
+    };
+    if hr == 0 && len > 1 {
+        Ok(String::from_utf16_lossy(&buf[..len as usize - 1]))
+    } else {
+        Err(hr)
+    }
+}
+
+fn is_unclaimed_for_ziplyn(ext: &str) -> bool {
+    let has_choice = has_user_choice(ext);
+    let ext_key = format!(r"Software\Classes\{ext}");
+    let hkcu_default = get(&ext_key, "").ok().flatten();
+    let hklm_default = get_in(RegKey::predef(HKEY_LOCAL_MACHINE), &ext_key, "")
+        .ok()
+        .flatten();
+    let effective_progid = query_assoc_string(ext, ASSOCF_INIT_IGNOREUNKNOWN, ASSOCSTR_PROGID).ok();
+    let effective_exe =
+        query_assoc_string(ext, ASSOCF_INIT_IGNOREUNKNOWN, ASSOCSTR_EXECUTABLE).ok();
+    can_claim_unclaimed_default(
+        has_choice,
+        hkcu_default.as_deref(),
+        hklm_default.as_deref(),
+        effective_progid.as_deref(),
+        effective_exe.as_deref(),
+    )
+}
+
+fn register_ext(ext: &str, icon: &str, command: &str, claim_unclaimed: bool) -> io::Result<bool> {
     let id = format!("Ziplyn{ext}");
     let key = format!(r"Software\Classes\{id}");
     let label = type_name(ext);
+    let unclaimed = claim_unclaimed && is_unclaimed_for_ziplyn(ext);
+    let already_owned_hkcu = get(&format!(r"Software\Classes\{ext}"), "")?
+        .as_deref()
+        .is_some_and(|v| v.eq_ignore_ascii_case(&id) || v.eq_ignore_ascii_case("Ziplyn.Archive"));
     put(&key, "", &label)?;
     put(&key, "FriendlyTypeName", &label)?;
     // Negative indices select PE resources by ID (see ziplyn.rc).
@@ -413,8 +514,12 @@ fn register_ext(ext: &str, icon: &str, command: &str) -> io::Result<()> {
     put(&format!(r"Software\Classes\{ext}\OpenWithProgids"), &id, "")?;
     put(&format!(r"{APP}\SupportedTypes"), ext, "")?;
     put(&format!(r"{CAPS}\FileAssociations"), ext, &id)?;
-    // Open With registration leaves the choice of default application to Windows.
-    Ok(())
+    // Claim HKCU\Software\Classes\<ext> only when the extension has no UserChoice and no
+    // existing Windows or third-party handler; never bypass UserChoice protection.
+    if unclaimed {
+        put(&format!(r"Software\Classes\{ext}"), "", &id)?;
+    }
+    Ok(unclaimed && !already_owned_hkcu)
 }
 
 fn unregister_ext(ext: &str) -> io::Result<()> {
@@ -477,9 +582,12 @@ pub fn apply_associations(selected: &[&str]) -> Result<ApplyAssociationsReport> 
         put(REGISTERED, "Ziplyn", CAPS)?;
     }
 
+    let mut newly_claimed = Vec::new();
     for &ext in EXTENSIONS {
         if wanted.contains(ext) {
-            register_ext(ext, &icon, &command)?;
+            if register_ext(ext, &icon, &command, true)? {
+                newly_claimed.push(ext);
+            }
         } else {
             unregister_ext(ext)?;
         }
@@ -517,6 +625,9 @@ pub fn apply_associations(selected: &[&str]) -> Result<ApplyAssociationsReport> 
         }
         if state == Some(true) {
             report.active.push(ext);
+            if newly_claimed.contains(&ext) {
+                report.claimed_directly.push(ext);
+            }
         } else if state == Some(false) {
             report.needs_system_confirm.push(ext);
         } else {
@@ -554,7 +665,7 @@ pub fn register() -> Result<()> {
     let keep_only_previous = configured || !previous.is_empty();
     for ext in EXTENSIONS {
         if !keep_only_previous || previous.contains(ext) {
-            register_ext(ext, &icon, &command)?;
+            let _ = register_ext(ext, &icon, &command, false)?;
         }
     }
     put(REGISTERED, "Ziplyn", CAPS)?;
@@ -759,10 +870,10 @@ pub fn defaults() -> Result<Vec<(&'static str, Option<bool>)>> {
                 .flatten()
             });
             let exe = query(ASSOCSTR_EXECUTABLE);
-            let state =
-                is_handler(id, app_id.as_deref(), exe.as_deref().ok(), &bin, packaged).or_else(
-                    || (progid == Err(-2147023741) || exe == Err(-2147023741)).then_some(false),
-                );
+            let state = is_handler(id, app_id.as_deref(), exe.as_deref().ok(), &bin, packaged)
+                .or_else(|| {
+                    (progid == Err(-2147023741) || exe == Err(-2147023741)).then_some(false)
+                });
             (ext, state)
         })
         .collect())
@@ -828,4 +939,63 @@ fn registered_extensions_are_supported() {
         actions,
         vec!["compress-zip", "compress-to", "extract-here", "extract-to"]
     );
+}
+
+#[test]
+fn unclaimed_default_check_respects_user_choice_and_existing_handlers() {
+    // Truly unclaimed extension (no UserChoice, no HKCU/HKLM default, AssocQuery reports Unknown/OpenWith or None).
+    assert!(can_claim_unclaimed_default(false, None, None, None, None));
+    assert!(can_claim_unclaimed_default(
+        false,
+        Some(""),
+        None,
+        Some("Unknown"),
+        Some(r"C:\WINDOWS\system32\OpenWith.exe"),
+    ));
+    // Already owned by Ziplyn via HKCU class default -> allowed to refresh.
+    assert!(can_claim_unclaimed_default(
+        false,
+        Some("Ziplyn.lz4"),
+        None,
+        Some("Ziplyn.lz4"),
+        Some(r"C:\Program Files\Ziplyn\ziplyn.exe"),
+    ));
+    // Protected by UserChoice / UserChoiceLatest -> never touch HKCU class default.
+    assert!(!can_claim_unclaimed_default(
+        true,
+        None,
+        None,
+        Some("Unknown"),
+        Some(r"C:\WINDOWS\system32\OpenWith.exe"),
+    ));
+    // System built-in handlers (ArchiveFolder, Windows.IsoFile, CompressedFolder) -> never overwrite.
+    assert!(!can_claim_unclaimed_default(
+        false,
+        None,
+        None,
+        Some("ArchiveFolder"),
+        Some(r"C:\WINDOWS\Explorer.exe"),
+    ));
+    assert!(!can_claim_unclaimed_default(
+        false,
+        None,
+        Some("Windows.IsoFile"),
+        Some("Windows.IsoFile"),
+        Some(r"C:\WINDOWS\Explorer.exe"),
+    ));
+    // Another third-party app in HKCU or HKLM -> never overwrite.
+    assert!(!can_claim_unclaimed_default(
+        false,
+        Some("7-Zip.7z"),
+        None,
+        Some("7-Zip.7z"),
+        Some(r"C:\Program Files\7-Zip\7zFM.exe"),
+    ));
+    assert!(!can_claim_unclaimed_default(
+        false,
+        None,
+        Some("Bandizip.rar"),
+        None,
+        None,
+    ));
 }
