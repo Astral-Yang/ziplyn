@@ -1,4 +1,5 @@
 1 ICON "../../packaging/icons/icon.ico"
+1 24 "ziplyn.manifest"
 // Keep IDs aligned with shell_windows::EXTENSIONS.
 101 ICON "../../packaging/icons/files/zip.ico"
 102 ICON "../../packaging/icons/files/7z.ico"

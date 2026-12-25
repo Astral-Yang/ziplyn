@@ -3,7 +3,7 @@
 //! All `ziplark_core` operations execute on worker threads. Progress updates are
 //! throttled to avoid flooding the UI loop and delivered via `mpsc` + `cpui::Waker`.
 
-use crate::preview::{load_preview, NestedTempDir, PreviewData, StagedDragDir};
+use crate::preview::{load_preview_cancellable, NestedTempDir, PreviewData, StagedDragDir};
 use crate::tree::ArchiveTree;
 use cpui::Waker;
 use std::path::PathBuf;
@@ -13,14 +13,12 @@ use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
 use ziplark_core::{
-    add as core_add, cleanup_smart_staging, convert as core_convert, create as core_create,
-    diff as core_diff, extract as core_extract, finalize_smart_extract, grep as core_grep,
-    hash as core_hash, list as core_list, parse_byte_size, remove as core_remove,
-    rename as core_rename, smart_extract_plan, test as core_test, ArchiveInfo, ConvertOptions,
-    ConvertReport, CreateOptions, CreateReport, DiffOptions, DiffReport, Error, ExtractLimits,
-    ExtractOptions, ExtractReport, Format, GrepOptions, GrepReport, HashAlgorithm, HashOptions,
-    HashReport, Level, ListOptions, MatchMode, Progress, RemoveOptions, RemoveReport,
-    RenameOptions, RenameReport, TestReport,
+    add as core_add, convert as core_convert, diff as core_diff, extract as core_extract,
+    grep as core_grep, hash as core_hash, list as core_list, remove as core_remove,
+    rename as core_rename, test as core_test, ArchiveInfo, ConvertOptions, ConvertReport,
+    CreateOptions, DiffOptions, DiffReport, Error, ExtractLimits, ExtractOptions, ExtractReport,
+    Format, GrepOptions, GrepReport, HashAlgorithm, HashOptions, HashReport, Level, ListOptions,
+    MatchMode, Progress, RemoveOptions, RemoveReport, RenameOptions, RenameReport, TestReport,
 };
 
 /// Minimum interval between forwarded progress events.
@@ -156,6 +154,8 @@ pub struct ExtractRequest {
 /// Request specification for creating an archive.
 #[derive(Debug, Clone)]
 pub struct CreateRequest {
+    pub separate: bool,
+    pub conflict: crate::compression::Conflict,
     pub output: PathBuf,
     pub inputs: Vec<PathBuf>,
     pub format: Format,
@@ -188,9 +188,20 @@ pub enum TaskEvent {
         id: u64,
         report: TestReport,
     },
+    CreateJob {
+        id: u64,
+        index: usize,
+        total: usize,
+        output: PathBuf,
+    },
+    CreateConflict {
+        id: u64,
+        path: PathBuf,
+        reply: Sender<crate::compression::Conflict>,
+    },
     Created {
         id: u64,
-        report: CreateReport,
+        report: crate::compression::BatchReport,
     },
     Modified {
         id: u64,
@@ -214,7 +225,6 @@ pub enum TaskEvent {
     },
     FileOpened {
         id: u64,
-        session: NestedTempDir,
     },
     Previewed {
         id: u64,
@@ -261,6 +271,8 @@ impl ActiveTask {
 
 /// Spawns background archive jobs and channels their events to the UI.
 pub struct TaskRunner {
+    #[cfg(test)]
+    pub(crate) mock_open: Option<(PathBuf, Sender<PathBuf>)>,
     next_id: u64,
     tx: Sender<TaskEvent>,
     rx: Receiver<TaskEvent>,
@@ -277,6 +289,8 @@ impl TaskRunner {
     pub fn new() -> Self {
         let (tx, rx) = mpsc::channel();
         Self {
+            #[cfg(test)]
+            mock_open: None,
             next_id: 1,
             tx,
             rx,
@@ -492,27 +506,12 @@ impl TaskRunner {
                     .parent()
                     .filter(|p| !p.as_os_str().is_empty())
                     .unwrap_or_else(|| std::path::Path::new("."));
-                let info = core_list(
-                    &archive,
-                    &ListOptions {
-                        password: clean_pw.clone(),
-                        encoding: clean_enc.clone(),
-                    },
-                )?;
-                if cancel.load(Ordering::Relaxed) {
-                    return Err(Error::Cancelled);
-                }
-                let plan = smart_extract_plan(&info.path, parent, &info.entries, true);
                 let opts = ExtractOptions {
                     password: clean_pw,
-                    dest: plan.dest.clone(),
-                    overwrite: true,
-                    include: Vec::new(),
-                    match_mode: MatchMode::Auto,
-                    keep_broken,
-                    smart: false,
                     encoding: clean_enc,
-                    limits: ExtractLimits::default(),
+                    keep_broken,
+                    smart: true,
+                    ..ExtractOptions::new(parent)
                 };
                 let mut last_sent: Option<Instant> = None;
                 let mut on_progress = |p: Progress| -> bool {
@@ -525,16 +524,12 @@ impl TaskRunner {
                     }
                     true
                 };
-                match core_extract(&archive, &opts, Some(&mut on_progress)) {
-                    Ok(mut report) => {
-                        finalize_smart_extract(&plan, &mut report);
-                        Ok(report)
-                    }
-                    Err(err) => {
-                        cleanup_smart_staging(&plan, keep_broken);
-                        Err(err)
-                    }
-                }
+                ziplark_core::extract_smart_with_cancel(
+                    &archive,
+                    &opts,
+                    Some(&mut on_progress),
+                    &cancel,
+                )
             };
 
             let event = match run() {
@@ -595,31 +590,9 @@ impl TaskRunner {
         let id = task.id;
 
         thread::spawn(move || {
-            let run = || -> ziplark_core::Result<CreateReport> {
-                let split_size = match req.split_size.as_deref().map(str::trim) {
-                    Some(s) if !s.is_empty() => Some(parse_byte_size(s)?),
-                    _ => None,
-                };
-                let opts = CreateOptions {
-                    format: req.format,
-                    level: req.level,
-                    password: clean_opt(req.password),
-                    split_size,
-                };
-                let mut last_sent: Option<Instant> = None;
-                let mut on_progress = |p: Progress| -> bool {
-                    if cancel.load(Ordering::Relaxed) {
-                        return false;
-                    }
-                    if last_sent.is_none_or(|t| t.elapsed() >= PROGRESS_INTERVAL) {
-                        last_sent = Some(Instant::now());
-                        send_and_wake(&tx, &waker, TaskEvent::Progress { id, progress: p });
-                    }
-                    true
-                };
-                core_create(&req.output, &req.inputs, &opts, Some(&mut on_progress))
-            };
-            let event = match run() {
+            let event = match crate::compression::execute(req, id, &cancel, |event| {
+                send_and_wake(&tx, &waker, event);
+            }) {
                 Ok(report) => TaskEvent::Created { id, report },
                 Err(err) => map_task_error(id, TaskKind::Create, err),
             };
@@ -941,26 +914,23 @@ impl TaskRunner {
         password: Option<String>,
         encoding: Option<String>,
     ) -> ActiveTask {
-        let (task, _cancel, tx, waker) =
+        let (task, cancel, tx, waker) =
             self.alloc_task(TaskKind::Preview, format!("Previewing {entry}…"));
         let id = task.id;
 
         thread::spawn(move || {
-            let event = match load_preview(
+            let event = match load_preview_cancellable(
                 &archive,
                 &entry,
                 clean_opt(password),
                 clean_encoding(encoding),
+                &cancel,
             ) {
                 Ok(data) => TaskEvent::Previewed {
                     id,
                     data: Box::new(data),
                 },
-                Err(err) => TaskEvent::Failed {
-                    id,
-                    kind: TaskKind::Preview,
-                    error: TaskError::from_core(err),
-                },
+                Err(err) => map_task_error(id, TaskKind::Preview, err),
             };
             send_and_wake(&tx, &waker, event);
         });
@@ -972,12 +942,15 @@ impl TaskRunner {
         &mut self,
         archive: PathBuf,
         entry: String,
+        size: u64,
         password: Option<String>,
         encoding: Option<String>,
     ) -> ActiveTask {
         let kind = TaskKind::OpenFile;
         let (task, cancel, tx, waker) = self.alloc_task(kind, kind.default_label());
         let id = task.id;
+        #[cfg(test)]
+        let mock = self.mock_open.clone();
         thread::spawn(move || {
             let mut last_sent: Option<Instant> = None;
             let mut progress = |p| {
@@ -990,22 +963,39 @@ impl TaskRunner {
                 }
                 true
             };
-            let result = NestedTempDir::extract_entry(
-                &archive,
-                &entry,
-                password,
-                encoding,
-                Some(&mut progress),
-            )
-            .and_then(|session| {
-                if cancel.load(Ordering::Relaxed) {
-                    return Err(Error::Cancelled);
-                }
-                crate::platform::open_document(session.file_path())?;
-                Ok(session)
-            });
+            #[cfg(test)]
+            let dir = match &mock {
+                Some((root, _)) => crate::external::prepare_in(root, size),
+                None => crate::external::prepare(size),
+            };
+            #[cfg(not(test))]
+            let dir = crate::external::prepare(size);
+            let result = dir
+                .and_then(|dir| {
+                    NestedTempDir::extract_in(
+                        dir,
+                        &archive,
+                        &entry,
+                        password,
+                        encoding,
+                        Some(&mut progress),
+                    )
+                })
+                .and_then(|session| {
+                    if cancel.load(Ordering::Relaxed) {
+                        return Err(Error::Cancelled);
+                    }
+                    #[cfg(test)]
+                    if let Some((_, tx)) = mock {
+                        return crate::external::dispatch(session, |path| {
+                            tx.send(path.to_owned()).unwrap();
+                            Ok(())
+                        });
+                    }
+                    crate::external::dispatch(session, crate::platform::open_document)
+                });
             let event = match result {
-                Ok(session) => TaskEvent::FileOpened { id, session },
+                Ok(()) => TaskEvent::FileOpened { id },
                 Err(error) => map_task_error(id, kind, error),
             };
             send_and_wake(&tx, &waker, event);
@@ -1403,11 +1393,18 @@ mod tests {
             let mut terminal = None;
             let mut cancelled = false;
             for _ in 0..2000 {
+                // The smart job writes into its private staging directory.
+                let staged = fs::read_dir(&sub)
+                    .unwrap()
+                    .flatten()
+                    .find(|e| e.file_name().to_string_lossy().starts_with(".ziplyn-"))
+                    .map(|e| e.path().join("contents/dir/item_0000.txt"));
+                let locked_path = staged.as_ref().unwrap_or(&locked_path);
                 if is_here && late_lock.is_none() && locked_path.exists() {
                     if let Ok(h) = fs::OpenOptions::new()
                         .read(true)
                         .share_mode(0x1 | 0x2) // FILE_SHARE_READ | FILE_SHARE_WRITE (no FILE_SHARE_DELETE)
-                        .open(&locked_path)
+                        .open(locked_path)
                     {
                         late_lock = Some(h);
                         active.request_cancel();
@@ -1415,7 +1412,7 @@ mod tests {
                     }
                 } else if !is_here
                     && !cancelled
-                    && fs::metadata(&locked_path).is_ok_and(|m| m.len() > 0)
+                    && fs::metadata(locked_path).is_ok_and(|m| m.len() > 0)
                 {
                     // Wait until extraction has actually started writing `item_0000.txt`
                     // before cancelling, so parallel worker 1 cannot trigger cancel

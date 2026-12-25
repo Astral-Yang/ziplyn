@@ -19,15 +19,35 @@ fn main() -> Result<(), cpui::Error> {
     let mut args = std::env::args_os().skip(1);
     if let Some(arg) = args.next() {
         match arg.to_str() {
-            Some("compress-zip") => {
-                return quick::run(quick::Mode::CompressZip, args.map(PathBuf::from).collect());
-            }
             Some("extract-here") => {
                 return quick::run(quick::Mode::ExtractHere, args.map(PathBuf::from).collect());
+            }
+            Some(action @ ("extract-direct" | "extract-folder" | "extract-desktop")) => {
+                let mode = match action {
+                    "extract-direct" => quick::Mode::Direct,
+                    "extract-folder" => quick::Mode::NamedFolder,
+                    _ => quick::Mode::Desktop,
+                };
+                return quick::run(mode, args.map(PathBuf::from).collect());
             }
             Some("extract-to") => {
                 let (dest, paths) = quick::parse_extract_to_args(args);
                 return quick::run(quick::Mode::ExtractTo { dest }, paths);
+            }
+            Some(action) if action.starts_with("compress-") => {
+                let suffix = &action["compress-".len()..];
+                let separate = suffix.starts_with("separate-");
+                let ext = suffix.strip_prefix("separate-").unwrap_or(suffix);
+                if let Some(format) = ziplyn_desktop::app::CreateFormat::OPTIONS
+                    .into_iter()
+                    .map(|(format, _)| format)
+                    .find(|format| format.default_extension() == ext)
+                {
+                    let cwd = std::env::current_dir().unwrap_or_default();
+                    let raw_args: Vec<_> = args.collect();
+                    let paths = ziplyn_desktop::desktop::resolve_existing_paths(&cwd, &raw_args);
+                    return quick::run(quick::Mode::Compress { separate, format }, paths);
+                }
             }
             #[cfg(windows)]
             Some("--register" | "--unregister" | "--unregister-interactive")
@@ -63,13 +83,46 @@ fn main() -> Result<(), cpui::Error> {
     };
 
     let command = initial_command_from_args();
+    if let LaunchCommand::Association(_) = &command {
+        let settings = ziplyn_desktop::preferences::Preferences::load().settings;
+        if let Some(initial_paths) = command.smart_extract_paths(settings) {
+            let mut paths = initial_paths.to_vec();
+            // Drain any queued activations that raced in before releasing the desktop lock.
+            let mut leftover = Vec::new();
+            if let Some(instance) = &single_instance {
+                for act in instance.activations() {
+                    let next = parse_launch_command(act.cwd(), act.args());
+                    if let Some(more) = next.smart_extract_paths(settings) {
+                        for p in more {
+                            if !paths.contains(p) {
+                                paths.push(p.clone());
+                            }
+                        }
+                    } else {
+                        leftover.push((act.cwd().to_path_buf(), act.args().to_vec()));
+                    }
+                }
+            }
+            // A standalone progress window cannot service the desktop instance mailbox.
+            drop(single_instance);
+            for (cwd, args) in leftover {
+                if let Ok(exe) = std::env::current_exe() {
+                    let _ = std::process::Command::new(exe)
+                        .current_dir(cwd)
+                        .args(args)
+                        .spawn();
+                }
+            }
+            return quick::run(quick::Mode::ExtractHere, paths);
+        }
+    }
     let initial_title = match &command {
-        LaunchCommand::OpenArchives(initial) => initial
+        LaunchCommand::OpenArchives(initial) | LaunchCommand::Association(initial) => initial
             .first()
             .and_then(|p| p.file_name())
             .and_then(|n| n.to_str())
             .map_or_else(|| "Ziplyn".to_string(), |n| format!("{n} — Ziplyn")),
-        LaunchCommand::CreateFrom(_) => "Ziplyn".to_string(),
+        LaunchCommand::CreateFrom(_) | LaunchCommand::Compress { .. } => "Ziplyn".to_string(),
     };
 
     let desktop = ZiplynDesktop::from_launch(command, single_instance);
@@ -91,7 +144,7 @@ fn prompt_defaults(extensions: &[&str]) {
     }
     let list = extensions.join(", ");
     let message = if matches!(
-        ziplyn_desktop::preferences::Preferences::load().0,
+        ziplyn_desktop::preferences::Preferences::load().lang,
         ziplyn_desktop::i18n::Lang::ZhCn
     ) {
         format!("Windows 的默认应用记录中仍有 Ziplyn：\n{list}\n\n如果文件图标或打开方式未恢复，可重新选择应用。现在打开“默认应用”设置吗？")

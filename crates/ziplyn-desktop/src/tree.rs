@@ -36,6 +36,8 @@ impl SortOrder {
 pub struct TreeNode {
     pub name: String,
     pub path: String,
+    /// Original entry path stored in the archive metadata (used for core reads/extracts).
+    pub raw_path: String,
     pub is_dir: bool,
     pub size: u64,
     pub modified: Option<i64>,
@@ -78,6 +80,7 @@ impl ArchiveTree {
         nodes.push(TreeNode {
             name: String::new(),
             path: String::new(),
+            raw_path: String::new(),
             is_dir: true,
             size: 0,
             modified: None,
@@ -118,6 +121,7 @@ impl ArchiveTree {
                 let child_idx = if let Some(&existing) = lookup.get(&key) {
                     if is_last {
                         let node = &mut nodes[existing as usize];
+                        node.raw_path = entry.path.clone();
                         node.is_dir = entry.is_dir;
                         node.size = entry.size;
                         node.modified = entry.modified;
@@ -130,6 +134,11 @@ impl ArchiveTree {
                     nodes.push(TreeNode {
                         name: (*part).to_string(),
                         path: cur_path.clone(),
+                        raw_path: if is_last {
+                            entry.path.clone()
+                        } else {
+                            cur_path.clone()
+                        },
                         is_dir: if is_last { entry.is_dir } else { true },
                         size: if is_last { entry.size } else { 0 },
                         modified: if is_last { entry.modified } else { None },
@@ -326,15 +335,25 @@ impl ArchiveTree {
         }
     }
 
-    /// Return archive-relative paths of all selected entries.
+    /// Return archive-relative paths of all selected entries (original archive paths).
     pub fn selected_paths(&self) -> Vec<String> {
         let mut paths: Vec<String> = self
             .selected
             .iter()
-            .map(|&idx| self.nodes[idx as usize].path.clone())
+            .map(|&idx| self.nodes[idx as usize].raw_path.clone())
             .collect();
         paths.sort();
         paths
+    }
+
+    /// Resolve a normalized or raw entry path back to the archive's original raw path.
+    pub fn raw_path_for(&self, candidate: &str) -> String {
+        for node in &self.nodes[1..] {
+            if node.raw_path == candidate || node.path == candidate {
+                return node.raw_path.clone();
+            }
+        }
+        candidate.to_string()
     }
 
     /// Update search query (substring or glob `*`/`?`) and recompute visible rows.

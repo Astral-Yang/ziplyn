@@ -13,26 +13,26 @@ path = "src/main.rs"
 
 [dependencies]
 ziplark-core = { workspace = true }
-cpui = { version = "0.4", features = ["jpeg", "webp"] }
+cpui = "0.4"
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp", "bmp"] }
 cpui-desktop = "0.4"
 cpui-notify = "0.4"
 time = { version = "0.3", default-features = false, features = ["formatting"] }
 zeroize = "1"
 serde_json.workspace = true
+serde.workspace = true
 semver = "1"
 tempfile = "3"
-
-[target.'cfg(any(target_os = "linux", target_os = "macos"))'.dependencies]
-rustix = { version = "1", features = ["fs"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 objc2 = "0.6"
 block2 = "0.6"
 objc2-app-kit = { version = "0.3.2", default-features = false, features = ["NSWorkspace", "NSWindow", "NSView", "NSResponder", "NSControl", "NSButton", "block2", "objc2-uniform-type-identifiers"] }
-objc2-foundation = { version = "0.3.2", default-features = false, features = ["std", "NSBundle", "NSError", "NSString", "NSURL", "NSArray"] }
+objc2-foundation = { version = "0.3.2", default-features = false, features = ["std", "NSBundle", "NSError", "NSString", "NSURL", "NSArray", "NSPathUtilities"] }
 objc2-uniform-type-identifiers = { version = "0.3.2", default-features = false, features = ["UTType"] }
 
 [target.'cfg(windows)'.dependencies]
+winreg = "0.55"
 windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Storage_FileSystem", "Win32_System_Com", "Win32_UI_Shell", "Win32_UI_Shell_Common", "Win32_UI_WindowsAndMessaging"] }
 
 [build-dependencies]
@@ -41,3 +41,6 @@ embed-resource = "3"
 [dev-dependencies]
 cpui-test = "0.4"
 zip = { version = "2.2", default-features = false, features = ["deflate"] }
+
+[target.'cfg(unix)'.dependencies]
+rustix = { version = "1", features = ["fs"] }

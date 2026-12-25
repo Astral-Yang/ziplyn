@@ -546,6 +546,14 @@ fn sidebar_tree_and_settings_layout() {
 
     // Open Settings sheet and verify Safety Limits is gone and File associations controls exist.
     harness.click(Role::Button, "设置");
+    harness.frame();
+    harness.click(Role::Button, "解压");
+    assert!(harness.find(Role::Switch, "双击智能解压").is_some());
+    harness.click(Role::Button, "任务进度");
+    assert!(harness
+        .find(Role::Switch, "成功后自动关闭进度窗口")
+        .is_some());
+    harness.click(Role::Button, "文件关联");
     for _ in 0..10 {
         harness.frame();
         thread::sleep(Duration::from_millis(20));
@@ -723,6 +731,8 @@ fn explorer_menu_switch_is_package_only() {
     use ziplark_core::shell;
     let mut harness = new_english_harness();
     harness.click(Role::Button, "Settings");
+    harness.frame();
+    harness.click(Role::Button, "Context menu");
     let label = "Show Ziplyn in the context menu";
     let family = shell::windows::package_family();
     for _ in 0..100 {
@@ -753,4 +763,47 @@ fn explorer_menu_switch_is_package_only() {
             shell::status().unwrap().installed != visible
         });
     }
+}
+
+#[test]
+fn image_preview_switches_and_discards_superseded_results() {
+    let dir = tempfile::tempdir().unwrap();
+    let archive = dir.path().join("images.zip");
+    let mut buf = std::io::Cursor::new(Vec::new());
+    image::RgbImage::new(640, 480)
+        .write_to(&mut buf, image::ImageFormat::Png)
+        .unwrap();
+    let png = buf.get_ref().as_slice();
+    make_zip(
+        &archive,
+        &[
+            ("a.png", png),
+            ("b.txt", b""),
+            ("c.PNG", png),
+            ("d.png", png),
+        ],
+    );
+    let mut h = new_english_harness();
+    h.app.open_archive_path(archive);
+    pump_until(&mut h, |a| a.has_archive() && !a.is_busy());
+    h.app.start_open_file("a.png".into());
+    pump_until(&mut h, |a| !a.is_busy());
+    assert_eq!(h.app.preview_data().unwrap().path, "a.png");
+    for label in ["1:1", "+", "−", "Fit", "Next"] {
+        h.click(Role::Button, label);
+        h.frame();
+    }
+    pump_until(&mut h, |a| !a.is_busy());
+    assert_eq!(h.app.preview_data().unwrap().path, "c.PNG");
+    h.click(Role::Button, "Previous");
+    pump_until(&mut h, |a| !a.is_busy());
+    assert_eq!(h.app.preview_data().unwrap().path, "a.png");
+    h.app.start_preview("missing.png".into());
+    h.app.start_preview("c.PNG".into());
+    h.app.start_preview("d.png".into());
+    pump_until(&mut h, |a| !a.is_busy());
+    assert_eq!(h.app.preview_data().unwrap().path, "d.png");
+    h.click(Role::Button, "Close");
+    h.frame();
+    assert!(h.app.preview_data().is_none());
 }

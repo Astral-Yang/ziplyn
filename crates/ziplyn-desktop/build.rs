@@ -1,5 +1,6 @@
 fn main() {
     println!("cargo:rerun-if-changed=ziplyn.rc");
+    println!("cargo:rerun-if-changed=ziplyn.manifest");
     println!("cargo:rerun-if-changed=../../packaging/icons/icon.ico");
     println!("cargo:rerun-if-env-changed=CARGO_PKG_VERSION");
 
@@ -9,7 +10,16 @@ fn main() {
     println!("cargo:rustc-env=ZIPLYN_VERSION={ver}");
 
     if std::env::var_os("CARGO_CFG_WINDOWS").is_some() {
-        println!("cargo:rerun-if-changed=../../packaging/icons/files");
+        let files_dir = std::path::Path::new("../../packaging/icons/files");
+        if let Ok(rd) = std::fs::read_dir(files_dir) {
+            let mut entries: Vec<_> = rd.flatten().map(|e| e.path()).collect();
+            entries.sort();
+            for path in entries {
+                if path.extension().and_then(|s| s.to_str()) == Some("ico") {
+                    println!("cargo:rerun-if-changed={}", path.display());
+                }
+            }
+        }
         let mut nums = ver.split('.').map(|p| {
             p.split('-')
                 .next()
@@ -27,7 +37,7 @@ fn main() {
             format!("VER_STR={ver}"),
         ];
         embed_resource::compile("ziplyn.rc", &defines)
-            .manifest_optional()
+            .manifest_required()
             .unwrap();
     }
 }

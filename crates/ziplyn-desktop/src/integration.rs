@@ -11,6 +11,8 @@ use ziplark_core::shell::{self, ShellStatus};
 #[derive(Clone)]
 pub(crate) enum Action {
     Query,
+    #[cfg(windows)]
+    ApplyMenu(crate::menu::MenuPreferences),
     Install,
     Remove,
     #[cfg(any(windows, target_os = "macos", target_os = "linux"))]
@@ -25,6 +27,13 @@ pub(crate) struct Integration {
     pub pending: Option<Receiver<WorkerResult>>,
     pub error: Option<String>,
     pub focused: bool,
+    pub category: usize,
+    #[cfg(any(windows, test))]
+    pub menu: crate::menu::MenuPreferences,
+    #[cfg(any(windows, test))]
+    pub saved_menu: crate::menu::MenuPreferences,
+    #[cfg(any(windows, test))]
+    pub preview: usize,
     #[cfg(any(windows, target_os = "macos", target_os = "linux"))]
     pub defaults: Vec<(&'static str, Option<bool>)>,
     #[cfg(any(windows, target_os = "macos", target_os = "linux"))]
@@ -34,7 +43,7 @@ pub(crate) struct Integration {
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     pub unrevertable: Vec<&'static str>,
     pub refresh_pending: bool,
-    #[cfg(windows)]
+    #[cfg(any(windows, test))]
     pub packaged: bool,
 }
 
@@ -52,9 +61,18 @@ pub(crate) struct WorkerResult {
     unrevertable: Vec<&'static str>,
     #[cfg(windows)]
     packaged: bool,
+    #[cfg(windows)]
+    menu: Option<crate::menu::MenuPreferences>,
+    #[cfg(windows)]
+    applied_menu: Option<crate::menu::MenuPreferences>,
 }
 
 impl Integration {
+    #[cfg(windows)]
+    pub fn registered(&self, ext: &str) -> bool {
+        self.registered.contains(ext)
+    }
+
     #[cfg(any(windows, target_os = "macos", target_os = "linux"))]
     pub fn dirty(&self) -> bool {
         self.selected_exts != self.registered
@@ -94,6 +112,35 @@ impl Integration {
             } else {
                 let op = match action {
                     Action::Query => Ok(()),
+                    #[cfg(windows)]
+                    Action::ApplyMenu(prefs) => {
+                        let zh = lang == Lang::ZhCn;
+                        let prev = (!result.packaged)
+                            .then(|| crate::menu::MenuPreferences::read(false).ok())
+                            .flatten();
+                        let prev_flat = prev.as_ref().is_some_and(|(p, _)| p.flat);
+                        let installed =
+                            !result.packaged && shell::status().is_ok_and(|s| s.installed);
+                        let op = match prefs.save(zh, result.packaged) {
+                            Ok(()) if installed && prev_flat != prefs.flat => {
+                                match shell::windows::install_localized(zh) {
+                                    Ok(()) => Ok(()),
+                                    Err(err) => {
+                                        let (old_prefs, old_zh) =
+                                            prev.unwrap_or((Default::default(), Some(zh)));
+                                        let _ = old_prefs.save(old_zh.unwrap_or(zh), false);
+                                        Err(err)
+                                    }
+                                }
+                            }
+                            Ok(()) => Ok(()),
+                            Err(e) => Err(e.into()),
+                        };
+                        if op.is_ok() {
+                            result.applied_menu = Some(prefs);
+                        }
+                        op
+                    }
                     #[cfg(windows)]
                     Action::Install => shell::windows::install_localized(lang == Lang::ZhCn),
                     #[cfg(not(windows))]
@@ -137,6 +184,12 @@ impl Integration {
                 }
                 #[cfg(windows)]
                 {
+                    match crate::menu::MenuPreferences::load(result.packaged) {
+                        Ok(prefs) => result.menu = Some(prefs),
+                        Err(e) => {
+                            result.error.get_or_insert_with(|| e.to_string());
+                        }
+                    }
                     match shell::windows::defaults() {
                         Ok(v) => result.defaults = v,
                         Err(e) => {
@@ -193,6 +246,14 @@ impl Integration {
                     #[cfg(windows)]
                     {
                         self.packaged = result.packaged;
+                        if let Some(prefs) = result.menu {
+                            if self.menu == self.saved_menu
+                                || result.applied_menu.as_ref() == Some(&self.menu)
+                            {
+                                self.menu = prefs.clone();
+                            }
+                            self.saved_menu = prefs;
+                        }
                     }
                     #[cfg(any(windows, target_os = "macos", target_os = "linux"))]
                     {
@@ -361,6 +422,36 @@ mod tests {
         state.edit_selection().insert(".zip");
         assert!(state.unrevertable.is_empty());
         assert!(state.dirty());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn focus_refresh_and_failed_apply_preserve_menu_edits() {
+        let mut state = Integration::default();
+        state.menu.formats.push("7z".into());
+        let draft = state.menu.clone();
+        for error in [None, Some("denied".to_owned())] {
+            deliver(
+                &mut state,
+                WorkerResult {
+                    menu: Some(Default::default()),
+                    error,
+                    ..Default::default()
+                },
+            );
+            assert_eq!(state.menu, draft);
+            assert_eq!(state.saved_menu, Default::default());
+        }
+        deliver(
+            &mut state,
+            WorkerResult {
+                menu: Some(draft.clone()),
+                applied_menu: Some(draft),
+                ..Default::default()
+            },
+        );
+        assert_eq!(state.menu, state.saved_menu);
+        assert!(state.error.is_none());
     }
 
     #[cfg(windows)]

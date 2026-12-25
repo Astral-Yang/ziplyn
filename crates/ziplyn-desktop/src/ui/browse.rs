@@ -22,6 +22,11 @@ pub fn render_browse_workspace(app: &mut ZiplynApp, ui: &mut Ui<'_>) {
     }
 }
 
+// CPUI scales logical units once, including virtual row hitboxes.
+const ROW_HEIGHT: i32 = 26;
+const LIST_FONT: i32 = 13;
+const ENTRY_ICON: i32 = 15;
+
 fn render_sidebar(app: &mut ZiplynApp, ui: &mut Ui<'_>) {
     let t = ui.theme();
     let lbl_all = app.t("sidebar_all");
@@ -97,7 +102,7 @@ fn render_sidebar(app: &mut ZiplynApp, ui: &mut Ui<'_>) {
         let dir_nodes = tree_ref.dir_nodes();
         if dir_count > 0 {
             ui.list(dir_nodes.len())
-                .row_height(26)
+                .row_height(ROW_HEIGHT)
                 .fill()
                 .show(|ui, i| {
                     let idx = dir_nodes[i];
@@ -158,9 +163,9 @@ fn render_sidebar(app: &mut ZiplynApp, ui: &mut Ui<'_>) {
                                 } else {
                                     IconName::Folder
                                 })
-                                .size(14);
+                                .size(ENTRY_ICON - 1);
 
-                                let name_el = ui.text(&node.name).text_sm().truncate();
+                                let name_el = ui.text(&node.name).text_size(LIST_FONT).truncate();
                                 if is_active {
                                     name_el.font_medium();
                                 }
@@ -548,137 +553,140 @@ fn render_file_pane(app: &mut ZiplynApp, ui: &mut Ui<'_>) {
                     .text_sm();
                 });
         } else {
-            ui.list(rows.len()).row_height(26).fill().show(|ui, row_i| {
-                let node_idx = rows[row_i];
-                let node = tree_ref.node(node_idx);
-                let is_sel = tree_ref.is_selected(node_idx);
-                let is_exp = tree_ref.is_expanded(node_idx);
-                let bg = if is_sel {
-                    selected_bg
-                } else if row_i % 2 == 1 {
-                    stripe
-                } else {
-                    t.background
-                };
-                let rel_depth = node.depth.saturating_sub(base_depth);
-                let indent = (rel_depth as f32 * 16.0).min(200.0);
-
-                let (_, row_resp) = ui
-                    .row()
-                    .fill()
-                    .px(12)
-                    .gap(6)
-                    .bg(bg)
-                    .hover(|s| s.bg(if is_sel { selected_bg } else { row_hover }))
-                    .items_center()
-                    .children_with_response(|ui| {
-                        let mut checked = is_sel;
-                        if ui
-                            .checkbox(&mut checked, "")
-                            .aria_label(format!("Select {}", node.path))
-                            .changed()
-                        {
-                            toggle_select_idx = Some(node_idx);
-                        }
-
-                        if indent > 0.0 {
-                            ui.row().w(indent).h(1).children(|_| {});
-                        }
-
-                        if node.is_dir && !node.children.is_empty() {
-                            let chevron = if is_exp {
-                                IconName::ChevronDown
-                            } else {
-                                IconName::ChevronRight
-                            };
-                            if ui
-                                .button(format!("Toggle {}", node.name))
-                                .icon(chevron)
-                                .ghost()
-                                .small()
-                                .icon_only()
-                                .tooltip(tip_expand)
-                                .clicked()
-                            {
-                                toggle_expand_idx = Some(node_idx);
-                            }
-                        } else {
-                            ui.row().w(22).h(1).children(|_| {});
-                        }
-
-                        ui.icon(entry_icon(&node.name, node.is_dir, is_exp))
-                            .size(15);
-
-                        ui.text(&node.name).text_sm().truncate();
-
-                        if node.encrypted {
-                            ui.icon(IconName::Lock).size(12);
-                        }
-
-                        ui.spacer();
-
-                        ui.text(if node.is_dir {
-                            String::new()
-                        } else {
-                            fmt_timestamp(node.modified)
-                        })
-                        .muted()
-                        .text_sm()
-                        .tabular_nums(true)
-                        .w(136)
-                        .text_align(Align::End);
-
-                        ui.text(fmt_entry_size(node.size, node.is_dir))
-                            .muted()
-                            .text_sm()
-                            .tabular_nums(true)
-                            .w(88)
-                            .text_align(Align::End);
-                    });
-
-                if !busy {
-                    let drag_end = ui.drag_out(&row_resp, || {
-                        let entries = if is_sel && selected_count > 1 {
-                            tree_ref.selected_paths()
-                        } else {
-                            vec![node.path.clone()]
-                        };
-                        if let Some((sig, files)) = &cached_drag_stage {
-                            if *sig == entries {
-                                return DragOut::files(files.clone());
-                            }
-                        }
-                        match crate::preview::StagedDragDir::extract_entries(
-                            &archive_path,
-                            &entries,
-                            archive_password.clone(),
-                            archive_encoding.clone(),
-                            None,
-                        ) {
-                            Ok(staged) => {
-                                let files = staged.files().to_vec();
-                                direct_drag_result = Some((entries, Ok(staged)));
-                                DragOut::files(files)
-                            }
-                            Err(err) => {
-                                direct_drag_result = Some((entries, Err(err)));
-                                DragOut::default()
-                            }
-                        }
-                    });
-                    if drag_end == Some(DragEnd::Dropped) {
-                        drag_dropped_notice = true;
-                    }
-                }
-
-                if row_resp.double_clicked() && !busy {
-                    if node.is_dir {
-                        toggle_expand_idx = Some(node_idx);
+            ui.list(rows.len())
+                .row_height(ROW_HEIGHT)
+                .fill()
+                .show(|ui, row_i| {
+                    let node_idx = rows[row_i];
+                    let node = tree_ref.node(node_idx);
+                    let is_sel = tree_ref.is_selected(node_idx);
+                    let is_exp = tree_ref.is_expanded(node_idx);
+                    let bg = if is_sel {
+                        selected_bg
+                    } else if row_i % 2 == 1 {
+                        stripe
                     } else {
-                        activate_file = Some(node.path.clone());
+                        t.background
+                    };
+                    let rel_depth = node.depth.saturating_sub(base_depth);
+                    let indent = (rel_depth as f32 * 16.0).min(200.0);
+
+                    let (_, row_resp) = ui
+                        .row()
+                        .fill()
+                        .px(12)
+                        .gap(6)
+                        .bg(bg)
+                        .hover(|s| s.bg(if is_sel { selected_bg } else { row_hover }))
+                        .items_center()
+                        .children_with_response(|ui| {
+                            let mut checked = is_sel;
+                            if ui
+                                .checkbox(&mut checked, "")
+                                .aria_label(format!("Select {}", node.path))
+                                .changed()
+                            {
+                                toggle_select_idx = Some(node_idx);
+                            }
+
+                            if indent > 0.0 {
+                                ui.row().w(indent).h(1).children(|_| {});
+                            }
+
+                            if node.is_dir && !node.children.is_empty() {
+                                let chevron = if is_exp {
+                                    IconName::ChevronDown
+                                } else {
+                                    IconName::ChevronRight
+                                };
+                                if ui
+                                    .button(format!("Toggle {}", node.name))
+                                    .icon(chevron)
+                                    .ghost()
+                                    .small()
+                                    .icon_only()
+                                    .tooltip(tip_expand)
+                                    .clicked()
+                                {
+                                    toggle_expand_idx = Some(node_idx);
+                                }
+                            } else {
+                                ui.row().w(22).h(1).children(|_| {});
+                            }
+
+                            ui.icon(entry_icon(&node.name, node.is_dir, is_exp))
+                                .size(ENTRY_ICON);
+
+                            ui.text(&node.name).text_size(LIST_FONT).truncate();
+
+                            if node.encrypted {
+                                ui.icon(IconName::Lock).size(12);
+                            }
+
+                            ui.spacer();
+
+                            ui.text(if node.is_dir {
+                                String::new()
+                            } else {
+                                fmt_timestamp(node.modified)
+                            })
+                            .muted()
+                            .text_size(LIST_FONT)
+                            .tabular_nums(true)
+                            .w(136)
+                            .text_align(Align::End);
+
+                            ui.text(fmt_entry_size(node.size, node.is_dir))
+                                .muted()
+                                .text_size(LIST_FONT)
+                                .tabular_nums(true)
+                                .w(88)
+                                .text_align(Align::End);
+                        });
+
+                    if !busy {
+                        let drag_end = ui.drag_out(&row_resp, || {
+                            let entries = if is_sel && selected_count > 1 {
+                                tree_ref.selected_paths()
+                            } else {
+                                vec![node.raw_path.clone()]
+                            };
+                            if let Some((sig, files)) = &cached_drag_stage {
+                                if *sig == entries {
+                                    return DragOut::files(files.clone());
+                                }
+                            }
+                            match crate::preview::StagedDragDir::extract_entries(
+                                &archive_path,
+                                &entries,
+                                archive_password.clone(),
+                                archive_encoding.clone(),
+                                None,
+                            ) {
+                                Ok(staged) => {
+                                    let files = staged.files().to_vec();
+                                    direct_drag_result = Some((entries, Ok(staged)));
+                                    DragOut::files(files)
+                                }
+                                Err(err) => {
+                                    direct_drag_result = Some((entries, Err(err)));
+                                    DragOut::default()
+                                }
+                            }
+                        });
+                        if drag_end == Some(DragEnd::Dropped) {
+                            drag_dropped_notice = true;
+                        }
                     }
-                }
-            });
+
+                    if row_resp.double_clicked() && !busy {
+                        if node.is_dir {
+                            toggle_expand_idx = Some(node_idx);
+                        } else {
+                            activate_file = Some(node.raw_path.clone());
+                        }
+                    }
+                });
         }
     });
 

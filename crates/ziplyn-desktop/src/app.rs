@@ -266,6 +266,7 @@ pub enum PasswordRetry {
         encoding: Option<String>,
     },
     OpenFile {
+        size: u64,
         path: PathBuf,
         entry: String,
         encoding: Option<String>,
@@ -332,6 +333,18 @@ pub struct OpenArchive {
 /// Create-archive workspace form state.
 pub struct CreateState {
     pub inputs: Vec<PathBuf>,
+    pub input_is_dir: Vec<bool>,
+    pub separate: bool,
+    pub conflict: crate::compression::Conflict,
+    pub destination: Option<PathBuf>,
+    pub pending_output: Option<PathBuf>,
+    pub current_job: Option<(usize, usize, PathBuf)>,
+    pub pending_conflict: Option<(
+        PathBuf,
+        std::sync::mpsc::Sender<crate::compression::Conflict>,
+    )>,
+    pub result: Option<crate::compression::BatchReport>,
+    pub show_progress: bool,
     pub format: CreateFormat,
     pub level: CreateLevel,
     pub split: SplitPreset,
@@ -343,6 +356,15 @@ impl Default for CreateState {
     fn default() -> Self {
         Self {
             inputs: Vec::new(),
+            input_is_dir: Vec::new(),
+            separate: false,
+            conflict: Default::default(),
+            destination: None,
+            pending_output: None,
+            current_job: None,
+            pending_conflict: None,
+            result: None,
+            show_progress: false,
             format: CreateFormat::Zip,
             level: CreateLevel::Default,
             split: SplitPreset::None,
@@ -360,15 +382,38 @@ impl CreateState {
     pub fn add_paths(&mut self, paths: impl IntoIterator<Item = PathBuf>) {
         for p in paths {
             if !self.inputs.contains(&p) {
+                let is_dir = p.is_dir();
                 self.inputs.push(p);
+                self.input_is_dir.push(is_dir);
             }
         }
+    }
+
+    pub fn remove_at(&mut self, idx: usize) {
+        if idx < self.inputs.len() {
+            self.inputs.remove(idx);
+            if idx < self.input_is_dir.len() {
+                self.input_is_dir.remove(idx);
+            }
+        }
+    }
+
+    pub fn clear_inputs(&mut self) {
+        self.inputs.clear();
+        self.input_is_dir.clear();
+    }
+
+    pub fn is_dir_at(&self, idx: usize) -> bool {
+        self.input_is_dir.get(idx).copied().unwrap_or(false)
     }
 }
 
 /// Root CPUI application for Ziplyn Desktop.
 pub struct ZiplynApp {
     pub(crate) runner: TaskRunner,
+    // The desktop host refreshes shared settings before dispatching completion.
+    pub(crate) wait_for_preferences: bool,
+    pub(crate) pending_completion: Option<TaskEvent>,
     pub(crate) active_task: Option<ActiveTask>,
     pub(crate) mode: WorkspaceMode,
     pub(crate) archive: Option<OpenArchive>,
@@ -377,6 +422,7 @@ pub struct ZiplynApp {
     pub(crate) create: CreateState,
 
     // Layout & Preferences
+    pub(crate) preferences: crate::preferences::Settings,
     pub(crate) appearance: Appearance,
     pub(crate) lang: Lang,
     pub(crate) sidebar_open: bool,
@@ -400,8 +446,13 @@ pub struct ZiplynApp {
     pub(crate) pending_save_password: Option<String>,
 
     // Feature panel states (Sheets & Dialogs)
-    opened_files: Vec<NestedTempDir>,
+    pub(crate) need_open_external: bool,
+    pub(crate) external_request: Option<(PathBuf, String)>,
     pub(crate) preview: Option<PreviewData>,
+    pub(crate) preview_extract_path: Option<String>,
+    pub(crate) preview_zoom: Option<f32>,
+    pub(crate) preview_cursor: Option<String>,
+    pending_preview: Option<String>,
     pub(crate) need_open_preview_sheet: bool,
     pub(crate) need_open_settings_sheet: bool,
     pub(crate) integration: Integration,
@@ -458,12 +509,15 @@ impl ZiplynApp {
     pub fn new(initial_archive: Option<PathBuf>) -> Self {
         Self {
             runner: TaskRunner::new(),
+            wait_for_preferences: false,
+            pending_completion: None,
             active_task: None,
             mode: WorkspaceMode::Browse,
             archive: None,
             archive_stack: Vec::new(),
             pending_open_path: initial_archive,
             create: CreateState::default(),
+            preferences: Default::default(),
             appearance: Appearance::System,
             lang: Lang::detect_system(),
             sidebar_open: true,
@@ -483,8 +537,13 @@ impl ZiplynApp {
             vault_show_plain: false,
             vault_tried_current: HashSet::new(),
             pending_save_password: None,
-            opened_files: Vec::new(),
+            need_open_external: false,
+            external_request: None,
             preview: None,
+            preview_extract_path: None,
+            preview_zoom: None,
+            preview_cursor: None,
+            pending_preview: None,
             need_open_preview_sheet: false,
             need_open_settings_sheet: false,
             integration: Integration::default(),
@@ -555,6 +614,30 @@ impl ZiplynApp {
         &self.create.inputs
     }
 
+    pub(crate) fn configure_shell_create(
+        &mut self,
+        paths: Vec<PathBuf>,
+        separate: bool,
+        format: Option<CreateFormat>,
+    ) {
+        self.open_create_with_paths(paths);
+        self.create.separate = separate;
+        if let Some(format) = format {
+            self.create.format = format;
+            let Some(first) = self.create.inputs.first() else {
+                return;
+            };
+            self.create.pending_output = Some(if separate {
+                PathBuf::new()
+            } else {
+                first.with_file_name(crate::compression::output_name(
+                    &self.create.inputs,
+                    format.default_extension(),
+                ))
+            });
+        }
+    }
+
     pub fn set_lang(&mut self, lang: Lang) {
         self.lang = lang;
     }
@@ -576,6 +659,9 @@ impl ZiplynApp {
     }
 
     pub fn step_background(&mut self) {
+        if let Some(output) = self.create.pending_output.take() {
+            self.start_create(output);
+        }
         if let Some(path) = self.pending_open_path.take() {
             self.open_archive_path(path);
         }
@@ -583,6 +669,7 @@ impl ZiplynApp {
     }
 
     pub fn cancel_active_task(&mut self) {
+        self.pending_preview = None;
         if let Some(task) = &mut self.active_task {
             task.request_cancel();
         }
@@ -605,6 +692,7 @@ impl ZiplynApp {
     }
 
     pub fn sync_session_passwords(&mut self, passwords: &[String]) {
+        self.vault.clear();
         for pw in passwords.iter().rev() {
             self.vault.add(pw);
         }
@@ -648,11 +736,13 @@ impl ZiplynApp {
             Err(err) => {
                 if matches!(err, ziplark_core::Error::PasswordRequired) {
                     if let Some(arc) = &self.archive {
-                        self.last_retry_context = Some(PasswordRetry::StageDragOut {
+                        let retry = PasswordRetry::StageDragOut {
                             archive: arc.info.path.clone(),
                             entries,
                             encoding: arc.encoding.as_core_param(),
-                        });
+                        };
+                        self.last_retry_context = Some(retry.clone());
+                        self.password_retry = Some(retry);
                         self.password_prompt_msg = if self.lang == Lang::ZhCn {
                             "请输入解压密码以拖出文件。".to_string()
                         } else {
@@ -837,7 +927,9 @@ impl ZiplynApp {
         self.archive_stack.clear();
         self.search_query.clear();
         self.preview = None;
+        self.preview_cursor = None;
         self.drag_stage = None;
+        self.external_request = None;
         self.grep_report = None;
         self.diff_report = None;
         self.hash_report = None;
@@ -892,43 +984,120 @@ impl ZiplynApp {
     }
 
     pub fn start_open_file(&mut self, entry: String) {
-        if crate::platform::requires_internal_preview(&entry) {
-            self.start_preview(entry);
+        if self.active_task.is_some() || self.external_request.is_some() {
             return;
         }
-        if self.active_task.is_some() {
-            return;
+        let raw_entry = self
+            .archive
+            .as_ref()
+            .map_or_else(|| entry.clone(), |arc| arc.tree.raw_path_for(&entry));
+        if crate::preview::is_image_entry(&raw_entry)
+            && !crate::platform::requires_consent(&raw_entry)
+        {
+            self.start_preview(raw_entry);
+        } else if let Some(arc) = &self.archive {
+            self.need_open_external = true;
+            self.external_request = Some((arc.info.path.clone(), raw_entry));
         }
+    }
+
+    pub(crate) fn finish_external_request(&mut self, accepted: bool) {
+        let Some((source, entry)) = self.external_request.take() else {
+            return;
+        };
         let Some(arc) = &self.archive else {
+            return;
+        };
+        if !accepted || self.active_task.is_some() || source != arc.info.path {
+            return;
+        }
+        let Some(size) = arc
+            .info
+            .entries
+            .iter()
+            .find(|e| !e.is_dir && e.path == entry)
+            .map(|e| e.size)
+        else {
+            let msg = if self.lang == Lang::ZhCn {
+                format!("无法在压缩包中定位条目：{entry}")
+            } else {
+                format!("Entry not found in archive: {entry}")
+            };
+            self.push_toast(ToastKind::Error, msg, None);
             return;
         };
         let path = arc.info.path.clone();
         let password = arc.password.clone();
         let encoding = arc.encoding.as_core_param();
         self.last_retry_context = Some(PasswordRetry::OpenFile {
+            size,
             path: path.clone(),
             entry: entry.clone(),
             encoding: encoding.clone(),
         });
-        self.active_task = Some(self.runner.spawn_open_file(path, entry, password, encoding));
+        self.active_task = Some(
+            self.runner
+                .spawn_open_file(path, entry, size, password, encoding),
+        );
+    }
+
+    pub(crate) fn step_image(&mut self, forward: bool) {
+        let Some(arc) = &self.archive else { return };
+        let current = self
+            .pending_preview
+            .as_deref()
+            .or(self.preview_cursor.as_deref())
+            .or_else(|| self.preview.as_ref().map(|p| p.path.as_str()));
+        let rows = arc.tree.visible_rows();
+        let Some(pos) = rows.iter().position(|&idx| {
+            let node = arc.tree.node(idx);
+            Some(node.raw_path.as_str()) == current || Some(node.path.as_str()) == current
+        }) else {
+            return;
+        };
+        for offset in 1..rows.len() {
+            let i = if forward {
+                pos + offset
+            } else {
+                pos + rows.len() - offset
+            };
+            let node = arc.tree.node(rows[i % rows.len()]);
+            if !node.is_dir
+                && crate::preview::is_image_entry(&node.path)
+                && !crate::platform::requires_consent(&node.path)
+            {
+                self.start_preview(node.raw_path.clone());
+                break;
+            }
+        }
     }
 
     pub fn start_preview(&mut self, entry: String) {
-        if self.active_task.is_some() {
+        if let Some(task) = &mut self.active_task {
+            if task.kind == TaskKind::Preview {
+                task.request_cancel();
+                self.pending_preview = Some(entry.clone());
+                self.preview_cursor = Some(entry);
+            }
             return;
         }
         let Some(arc) = &self.archive else {
             return;
         };
+        let raw_entry = arc.tree.raw_path_for(&entry);
         let path = arc.info.path.clone();
         let password = arc.password.clone();
         let encoding = arc.encoding.as_core_param();
+        self.preview_cursor = Some(raw_entry.clone());
         self.last_retry_context = Some(PasswordRetry::Preview {
             path: path.clone(),
-            entry: entry.clone(),
+            entry: raw_entry.clone(),
             encoding: encoding.clone(),
         });
-        self.active_task = Some(self.runner.spawn_preview(path, entry, password, encoding));
+        self.active_task = Some(
+            self.runner
+                .spawn_preview(path, raw_entry, password, encoding),
+        );
     }
 
     pub fn start_grep(&mut self, pattern: String) {
@@ -1025,6 +1194,8 @@ impl ZiplynApp {
             None
         };
         let req = CreateRequest {
+            separate: self.create.separate,
+            conflict: self.create.conflict,
             output,
             inputs: self.create.inputs.clone(),
             format: self.create.format.to_core(),
@@ -1032,6 +1203,9 @@ impl ZiplynApp {
             password,
             split_size: self.create.split.as_str(),
         };
+        self.create.current_job = None;
+        self.create.result = None;
+        self.create.show_progress = true;
         self.active_task = Some(self.runner.spawn_create(req));
     }
 
@@ -1133,11 +1307,41 @@ impl ZiplynApp {
             self.push_toast(ToastKind::Info, message, None);
         }
         for ev in self.runner.drain_events() {
+            if self.wait_for_preferences
+                && matches!(ev, TaskEvent::Extracted { .. } | TaskEvent::Created { .. })
+            {
+                self.pending_completion = Some(ev);
+                continue;
+            }
             self.handle_task_event(ev);
         }
     }
 
     pub(crate) fn handle_task_event(&mut self, ev: TaskEvent) {
+        // Keep one decoder in flight. Even a successful result may have raced a switch.
+        if let TaskEvent::Previewed { id, .. }
+        | TaskEvent::Failed {
+            id,
+            kind: TaskKind::Preview,
+            ..
+        }
+        | TaskEvent::Cancelled {
+            id,
+            kind: TaskKind::Preview,
+            ..
+        } = &ev
+        {
+            let Some(active) = self.active_task.as_ref().filter(|t| t.id == *id) else {
+                return;
+            };
+            if active.cancelling {
+                self.active_task = None;
+                if let Some(entry) = self.pending_preview.take() {
+                    self.start_preview(entry);
+                }
+                return;
+            }
+        }
         match ev {
             TaskEvent::Progress { id, progress } => {
                 if let Some(task) = &mut self.active_task {
@@ -1162,6 +1366,13 @@ impl ZiplynApp {
                     self.vault.add(&pw);
                 }
                 self.vault_tried_current.clear();
+                self.preview = None;
+                self.preview_cursor = None;
+                self.drag_stage = None;
+                self.external_request = None;
+                self.grep_report = None;
+                self.diff_report = None;
+                self.hash_report = None;
 
                 if let Some(session) = nested_session {
                     if let Some(parent) = self.archive.take() {
@@ -1210,6 +1421,16 @@ impl ZiplynApp {
                 }
                 self.vault_tried_current.clear();
                 self.last_output_path = Some(report.dest.clone());
+                if self.preferences.open_after_extract
+                    && report.failed.is_empty()
+                    && report.partial.is_empty()
+                {
+                    let dest = report.dest.clone();
+                    std::thread::spawn(move || {
+                        let dir = crate::quick::output_directory(&dest);
+                        let _ = reveal_in_file_manager(&dir);
+                    });
+                }
                 let zh = self.lang == Lang::ZhCn;
                 let summary = if report.failed.is_empty() {
                     if zh {
@@ -1314,10 +1535,63 @@ impl ZiplynApp {
                     );
                 }
             }
-            TaskEvent::Created { id, report } => {
+            TaskEvent::CreateJob {
+                id,
+                index,
+                total,
+                output,
+            } => {
+                if let Some(task) = self.active_task.as_mut().filter(|task| task.id == id) {
+                    task.progress = None;
+                    self.create.current_job = Some((index, total, output));
+                }
+            }
+            TaskEvent::CreateConflict { id, path, reply } => {
+                if self.active_task.as_ref().is_some_and(|task| task.id == id) {
+                    self.create.pending_conflict = Some((path, reply));
+                    self.create.show_progress = true;
+                }
+            }
+            TaskEvent::Created { id, report: batch } => {
                 if self.active_task.as_ref().is_some_and(|t| t.id == id) {
                     self.active_task = None;
                 }
+                self.create.pending_conflict = None;
+                self.create.current_job = None;
+                self.create.show_progress =
+                    !(batch.success() && self.preferences.auto_close_progress);
+                self.create.result = Some(batch);
+                let batch = self.create.result.as_ref().unwrap();
+                if batch.completed.len() != 1 || !batch.success() {
+                    let zh = self.lang == Lang::ZhCn;
+                    let (ok, skipped, errors) = (
+                        batch.completed.len(),
+                        batch.skipped.len(),
+                        batch.errors.len(),
+                    );
+                    let prefix = match (zh, batch.cancelled) {
+                        (true, true) => "已取消 · ",
+                        (false, true) => "Cancelled · ",
+                        _ => "",
+                    };
+                    let summary = if zh {
+                        format!("{prefix}成功 {ok}，跳过 {skipped}，失败 {errors}")
+                    } else {
+                        format!("{prefix}{ok} created, {skipped} skipped, {errors} failed")
+                    };
+                    self.last_output_path =
+                        batch.completed.last().map(|report| report.output.clone());
+                    let kind = if !batch.errors.is_empty() {
+                        ToastKind::Error
+                    } else if batch.success() {
+                        ToastKind::Success
+                    } else {
+                        ToastKind::Info
+                    };
+                    self.push_toast(kind, summary, batch.errors.first().cloned());
+                    return;
+                }
+                let report = &batch.completed[0];
                 let target = report
                     .volumes
                     .first()
@@ -1444,7 +1718,7 @@ impl ZiplynApp {
                 self.hash_report = Some(report);
                 self.need_open_hash_dialog = true;
             }
-            TaskEvent::FileOpened { id, session } => {
+            TaskEvent::FileOpened { id } => {
                 if self.active_task.as_ref().is_some_and(|t| t.id == id) {
                     self.active_task = None;
                 }
@@ -1452,13 +1726,12 @@ impl ZiplynApp {
                     self.vault.add(&pw);
                 }
                 self.vault_tried_current.clear();
-                // Shell dispatch returns before the external reader has loaded the file.
-                self.opened_files.push(session);
             }
             TaskEvent::Previewed { id, data } => {
                 if self.active_task.as_ref().is_some_and(|t| t.id == id) {
                     self.active_task = None;
                 }
+                self.preview_zoom = None;
                 self.preview = Some(*data);
                 self.need_open_preview_sheet = true;
             }
@@ -1534,6 +1807,11 @@ impl ZiplynApp {
             TaskEvent::Failed { id, kind, error } => {
                 if self.active_task.as_ref().is_some_and(|t| t.id == id) {
                     self.active_task = None;
+                }
+                if kind == TaskKind::Create {
+                    self.create.show_progress = false;
+                    self.create.current_job = None;
+                    self.create.pending_conflict = None;
                 }
                 self.pending_save_password = None;
                 self.handle_task_failure(kind, error);
@@ -1666,17 +1944,22 @@ impl ZiplynApp {
                 self.active_task = Some(self.runner.spawn_verify(path, Some(pw), encoding));
             }
             PasswordRetry::OpenFile {
+                size,
                 path,
                 entry,
                 encoding,
             } => {
                 self.last_retry_context = Some(PasswordRetry::OpenFile {
+                    size,
                     path: path.clone(),
                     entry: entry.clone(),
                     encoding: encoding.clone(),
                 });
                 self.active_task =
-                    Some(self.runner.spawn_open_file(path, entry, Some(pw), encoding));
+                    Some(
+                        self.runner
+                            .spawn_open_file(path, entry, size, Some(pw), encoding),
+                    );
             }
             PasswordRetry::Preview {
                 path,
@@ -1867,16 +2150,18 @@ impl ZiplynApp {
         if let Some(FileDialogOutcome::Chosen(paths)) =
             ui.file_dialog_outcome(ui::FILE_DLG_EXTRACT_PREVIEW)
         {
-            if let (Some(dest), Some(arc), Some(prev)) =
-                (paths.first().cloned(), &self.archive, &self.preview)
-            {
+            if let (Some(dest), Some(arc), Some(prev)) = (
+                paths.first().cloned(),
+                &self.archive,
+                self.preview_extract_path.take(),
+            ) {
                 self.start_extract(ExtractRequest {
                     archive: arc.info.path.clone(),
                     dest,
                     password: arc.password.clone(),
                     encoding: arc.encoding.as_core_param(),
                     overwrite: false,
-                    include: vec![prev.path.clone()],
+                    include: vec![prev],
                     exact: true,
                     keep_broken: false,
                     smart: false,
@@ -1914,6 +2199,11 @@ impl ZiplynApp {
             self.create.add_paths(paths.iter().cloned());
         }
 
+        if let Some(FileDialogOutcome::Chosen(paths)) =
+            ui.file_dialog_outcome(ui::FILE_DLG_CREATE_DEST)
+        {
+            self.create.destination = paths.first().cloned();
+        }
         if let Some(FileDialogOutcome::Chosen(paths)) =
             ui.file_dialog_outcome(ui::FILE_DLG_CREATE_SAVE)
         {
@@ -2000,24 +2290,23 @@ fn infer_writable_format(lower_path: &str) -> Format {
 impl App for ZiplynApp {
     fn update(&mut self, app: &mut AppControl<'_>) {
         self.runner.set_waker(app.waker());
-        if let Some(path) = self.pending_open_path.take() {
-            self.open_archive_path(path);
-        }
-        self.process_task_events();
+        self.step_background();
         if app.windows().is_empty() {
             app.quit();
         }
     }
 
     fn ui(&mut self, ui: &mut Ui<'_>) {
+        ui.set_zoom(self.preferences.density.zoom());
         ui.set_locale(match self.lang {
             Lang::En => cpui::Locale::en(),
             Lang::ZhCn => cpui::Locale::zh_cn(),
         });
         self.process_task_events();
 
+        let modal_open = ui::any_modal_open(ui);
         let dropped: Vec<PathBuf> = ui.dropped_files().to_vec();
-        if !dropped.is_empty() {
+        if !dropped.is_empty() && !modal_open {
             self.handle_dropped_files(dropped);
         }
 
@@ -2025,7 +2314,8 @@ impl App for ZiplynApp {
         if ui.shortcut_pressed(Shortcut::command('n')) {
             self.request_new_window(None);
         }
-        if self.active_task.is_none() && ui.shortcut_pressed(Shortcut::command('o')) {
+        if self.active_task.is_none() && !modal_open && ui.shortcut_pressed(Shortcut::command('o'))
+        {
             ui.show_file_dialog(
                 ui::FILE_DLG_OPEN,
                 FileDialog::open_file()
@@ -2033,7 +2323,7 @@ impl App for ZiplynApp {
                     .filter(self.t("filter_archives"), ui::ARCHIVE_FILTER_EXTS),
             );
         }
-        if ui.key_pressed(Key::Escape) && !ui::any_modal_open(ui) {
+        if ui.key_pressed(Key::Escape) && !modal_open {
             if let Some(task) = &mut self.active_task {
                 if !task.cancelling {
                     task.request_cancel();
@@ -2062,6 +2352,7 @@ impl App for ZiplynApp {
         });
 
         ui::overlays::render_overlays(self, ui);
+        ui::create::render_create_progress(self, ui);
     }
 }
 
@@ -2119,5 +2410,63 @@ mod tests {
         assert_eq!(toast.kind, ToastKind::Info);
         assert_eq!(toast.title, "Extraction cancelled.");
         assert_eq!(toast.description, None);
+    }
+
+    #[test]
+    fn step_image_advances_past_corrupt_image_to_next_valid() {
+        use std::io::Write;
+        let dir = tempfile::tempdir().unwrap();
+        let zip_path = dir.path().join("gallery.zip");
+        let mut png = std::io::Cursor::new(Vec::new());
+        image::RgbImage::new(4, 4)
+            .write_to(&mut png, image::ImageFormat::Png)
+            .unwrap();
+        let png_bytes = png.into_inner();
+
+        let mut w = zip::ZipWriter::new(std::fs::File::create(&zip_path).unwrap());
+        for (name, bytes) in [
+            ("01_ok.png", png_bytes.as_slice()),
+            ("02_bad.png", b"not a valid png".as_slice()),
+            ("03_ok.png", png_bytes.as_slice()),
+        ] {
+            w.start_file(name, zip::write::SimpleFileOptions::default())
+                .unwrap();
+            w.write_all(bytes).unwrap();
+        }
+        w.finish().unwrap();
+
+        let mut app = ZiplynApp::default();
+        app.open_archive_path(zip_path);
+        let settle = |app: &mut ZiplynApp| {
+            for _ in 0..300 {
+                app.step_background();
+                if !app.is_busy() {
+                    return;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            panic!("task timeout");
+        };
+        settle(&mut app);
+        app.start_preview("01_ok.png".to_string());
+        settle(&mut app);
+        assert_eq!(
+            app.preview_data().map(|p| p.path.as_str()),
+            Some("01_ok.png")
+        );
+        // Step onto corrupt 02_bad.png -> fails, cursor moves to 02_bad.png.
+        app.step_image(true);
+        settle(&mut app);
+        assert_eq!(
+            app.preview_data().map(|p| p.path.as_str()),
+            Some("01_ok.png")
+        );
+        // Stepping again must move past 02_bad.png to 03_ok.png.
+        app.step_image(true);
+        settle(&mut app);
+        assert_eq!(
+            app.preview_data().map(|p| p.path.as_str()),
+            Some("03_ok.png")
+        );
     }
 }

@@ -329,6 +329,9 @@ mod tests {
             );
         }
         let desktop = include_str!("../../../packaging/linux/ziplyn.desktop");
+        assert!(desktop
+            .lines()
+            .any(|line| line == "Exec=ziplyn --association %F"));
         let advertised: HashSet<_> = desktop
             .lines()
             .find_map(|line| line.strip_prefix("MimeType="))

@@ -28,6 +28,7 @@ pub fn render_overlays(app: &mut ZiplynApp, ui: &mut Ui<'_>) {
     render_vault_dialog(app, ui);
     render_password_dialog(app, ui);
     render_rename_dialog(app, ui);
+    render_external_request(app, ui);
     render_alert_dialogs(app, ui);
 }
 
@@ -83,6 +84,14 @@ fn open_pending_overlays(app: &mut ZiplynApp, ui: &mut Ui<'_>) {
 }
 
 fn render_preview_sheet(app: &mut ZiplynApp, ui: &mut Ui<'_>) {
+    let mut step = None;
+    let (win_w, win_h) = ui.window_size();
+    let panel_w = (win_w * 0.85).clamp(320., 1080.);
+    let image = matches!(
+        app.preview.as_ref().map(|p| &p.kind),
+        Some(PreviewKind::Image { .. })
+    );
+    let mut zoom = app.preview_zoom;
     let lbl_title = app.t("dlg_preview");
     let lbl_copy = app.t("btn_copy");
     let lbl_extract_file = app.t("btn_extract_file");
@@ -114,12 +123,54 @@ fn render_preview_sheet(app: &mut ZiplynApp, ui: &mut Ui<'_>) {
     ui.sheet(SHEET_PREVIEW)
         .title(&header_name)
         .description(&subtitle)
-        .size(520)
+        .size(if image { panel_w } else { 520. })
         .children(|ui| {
             let Some(p) = &app.preview else {
                 return;
             };
-            ui.scroll().fill().children(|ui| match &p.kind {
+            let mut scale = 1.;
+            if let PreviewKind::Image { width, height, .. } = &p.kind {
+                let fit = ((panel_w - 64.) / *width as f32)
+                    .min((win_h - 240.).max(1.) / *height as f32)
+                    .min(1.);
+                scale = zoom.unwrap_or(fit);
+                ui.row().w_fill().gap(4).children(|ui| {
+                    if ui
+                        .button(if zh { "上一张" } else { "Previous" })
+                        .small()
+                        .clicked()
+                    {
+                        step = Some(false);
+                    }
+                    if ui
+                        .button(if zh { "下一张" } else { "Next" })
+                        .small()
+                        .clicked()
+                    {
+                        step = Some(true);
+                    }
+                    if ui
+                        .button(if zh { "适应窗口" } else { "Fit" })
+                        .small()
+                        .clicked()
+                    {
+                        zoom = None;
+                    }
+                    if ui.button("1:1").small().clicked() {
+                        zoom = Some(1.);
+                    }
+                    if ui.button("−").small().clicked() {
+                        zoom = Some((scale / 1.25).max(fit.min(0.05)));
+                    }
+                    if ui.button("+").small().clicked() {
+                        zoom = Some((scale * 1.25).min(8.));
+                    }
+                    ui.text(format!("{:.0}%", scale * 100.)).text_sm();
+                });
+            }
+            let scroll = ui.scroll().fill();
+            let scroll = if image { scroll.both_axes() } else { scroll };
+            scroll.children(|ui| match &p.kind {
                 PreviewKind::Text(text) => {
                     ui.text(text).mono().text_sm();
                 }
@@ -128,9 +179,7 @@ fn render_preview_sheet(app: &mut ZiplynApp, ui: &mut Ui<'_>) {
                     width,
                     height,
                 } => {
-                    let max_w = 460.0_f32;
-                    let w = (*width as f32).min(max_w).max(1.0);
-                    let scale = w / (*width as f32).max(1.0);
+                    let w = (*width as f32 * scale).max(1.);
                     let h = ((*height as f32) * scale).max(1.0);
                     ui.image(bitmap).alt(&p.path).size(w, h);
                 }
@@ -168,12 +217,17 @@ fn render_preview_sheet(app: &mut ZiplynApp, ui: &mut Ui<'_>) {
             });
         });
 
+    app.preview_zoom = zoom;
+    if let Some(forward) = step {
+        app.step_image(forward);
+    }
     if let Some(txt) = copy_text {
         ui.copy_text(txt);
         let msg = app.t("toast_copied").to_string();
         app.push_toast(ToastKind::Success, msg, None);
     }
     if want_extract {
+        app.preview_extract_path = app.preview.as_ref().map(|p| p.path.clone());
         ui.close_dialog(SHEET_PREVIEW);
         ui.show_file_dialog(
             FILE_DLG_EXTRACT_PREVIEW,
@@ -182,6 +236,17 @@ fn render_preview_sheet(app: &mut ZiplynApp, ui: &mut Ui<'_>) {
     }
     if want_close {
         ui.close_dialog(SHEET_PREVIEW);
+    }
+    if (want_close || want_extract || !ui.is_dialog_open(SHEET_PREVIEW)) && app.preview.is_some() {
+        if app
+            .active_task
+            .as_ref()
+            .is_some_and(|t| t.kind == crate::task::TaskKind::Preview)
+        {
+            app.cancel_active_task();
+        }
+        app.preview = None;
+        app.preview_cursor = None;
     }
 }
 
@@ -259,8 +324,165 @@ fn render_updates(app: &mut ZiplynApp, ui: &mut Ui<'_>) {
     });
 }
 
+#[cfg(any(windows, test))]
+fn render_menu_editor(
+    state: &mut crate::integration::Integration,
+    ui: &mut Ui<'_>,
+    zh: bool,
+    busy: bool,
+) -> bool {
+    let text = |cn, en| if zh { cn } else { en };
+    let menu = &mut state.menu;
+    ui.separator();
+    ui.switch(
+        &mut menu.flat,
+        text("平铺（仅 EXE 经典菜单）", "Flat layout (classic EXE only)"),
+    )
+    .disabled(state.packaged || busy);
+    ui.text(text(
+        "Windows 11 新版菜单会合并同一应用的命令。",
+        "Windows 11 groups commands from the same app.",
+    ))
+    .text_sm()
+    .muted();
+    ui.text(text(
+        "常用格式 · 按勾选顺序",
+        "Quick formats · in selection order",
+    ))
+    .font_medium()
+    .text_sm();
+    for row in crate::menu::FORMATS.chunks(3) {
+        ui.row().w_fill().gap(6).children(|ui| {
+            for &fmt in row {
+                let mut enabled = menu.formats.iter().any(|f| f == fmt);
+                ui.row().w(118).children(|ui| {
+                    if ui
+                        .checkbox(&mut enabled, fmt.to_ascii_uppercase())
+                        .disabled(busy)
+                        .changed()
+                    {
+                        if enabled {
+                            menu.formats.push(fmt.into())
+                        } else {
+                            menu.formats.retain(|f| f != fmt)
+                        }
+                    }
+                });
+            }
+        });
+    }
+    for row in [
+        ("compress", "快速压缩", "Quick compress"),
+        ("compress-to", "压缩为…", "Compress to…"),
+        ("compress-separate", "分别压缩", "Compress separately"),
+        (
+            "compress-separate-to",
+            "分别压缩为…",
+            "Compress separately to…",
+        ),
+        ("open-archive", "使用 Ziplyn 打开", "Open with Ziplyn"),
+        ("extract-here", "智能解压", "Smart extract"),
+        ("extract-direct", "解压到此处", "Extract here"),
+        (
+            "extract-folder",
+            "解压到同名文件夹",
+            "Extract to named folder",
+        ),
+        ("extract-desktop", "解压到桌面", "Extract to Desktop"),
+        ("extract-to", "解压到…", "Extract to…"),
+    ]
+    .chunks(2)
+    {
+        ui.row().w_fill().gap(6).children(|ui| {
+            for &(key, cn, en) in row {
+                let mut visible = !menu.hidden.iter().any(|k| k == key);
+                ui.row().w(194).children(|ui| {
+                    if ui
+                        .checkbox(&mut visible, text(cn, en))
+                        .disabled(busy)
+                        .changed()
+                    {
+                        if visible {
+                            menu.hidden.retain(|k| k != key)
+                        } else {
+                            menu.hidden.push(key.into())
+                        }
+                    }
+                });
+            }
+        });
+    }
+    ui.text(text("Demo.zip 含 a.txt、b.txt 时，智能解压会创建 Demo 文件夹，解压到此处会直接放在当前目录。","With a.txt and b.txt in Demo.zip, Smart extract creates Demo. Extract here puts both in the current folder.")).muted().text_sm();
+    let mut apply = false;
+    ui.row().gap(8).children(|ui| {
+        if ui
+            .button(text("恢复默认", "Restore defaults"))
+            .outline()
+            .small()
+            .disabled(busy)
+            .clicked()
+        {
+            *menu = Default::default();
+        }
+        apply = ui
+            .button(text("应用菜单", "Apply menu"))
+            .primary()
+            .small()
+            .disabled(busy)
+            .clicked();
+        if *menu != state.saved_menu {
+            ui.text(text("尚未应用", "Unsaved changes"))
+                .muted()
+                .text_sm();
+        }
+    });
+    ui.separator();
+    ui.text(text("菜单预览", "Menu preview"))
+        .font_medium()
+        .text_sm();
+    ui.select(
+        &mut state.preview,
+        &[
+            (0, text("一个压缩包", "One archive")),
+            (1, text("两个压缩包", "Two archives")),
+            (2, text("两个文件夹", "Two folders")),
+            (3, text("文件与压缩包混选", "Mixed files")),
+            (4, text("一个普通文件", "One file")),
+        ],
+    );
+    let paths = match state.preview {
+        0 => vec![("Demo.zip".into(), false)],
+        1 => vec![("Demo.zip".into(), false), ("Test.7z".into(), false)],
+        2 => vec![("A".into(), true), ("B".into(), true)],
+        3 => vec![("Demo.zip".into(), false), ("test.txt".into(), false)],
+        _ => vec![("test.txt".into(), false)],
+    };
+    let commands = menu.commands(&paths, zh);
+    if commands.is_empty() {
+        ui.text(text("无适用命令，菜单隐藏", "No commands. Menu hidden."))
+            .muted()
+            .text_sm();
+    } else {
+        if !menu.flat {
+            ui.text("Ziplyn ▸").font_medium().text_sm();
+        }
+        ui.column()
+            .w_fill()
+            .pl(if menu.flat { 0 } else { 14 })
+            .gap(4)
+            .children(|ui| {
+                for cmd in commands {
+                    ui.text(cmd.title).text_sm();
+                }
+            });
+    }
+    apply
+}
 fn render_settings_sheet(app: &mut ZiplynApp, ui: &mut Ui<'_>) {
     use crate::integration::Action;
+    use crate::preferences::Density;
+    #[cfg(windows)]
+    let mut apply_menu = false;
     let focused = ui.is_dialog_open(SHEET_SETTINGS) && ui.window_focused();
     if focused && !app.integration.focused {
         app.integration_action(Action::Query);
@@ -293,110 +515,201 @@ fn render_settings_sheet(app: &mut ZiplynApp, ui: &mut Ui<'_>) {
 
     ui.sheet(SHEET_SETTINGS)
         .title(lbl_settings)
-        .size(440)
+        .size(460)
         .children(|ui| {
-            ui.scroll().fill().children(|ui| {
-                ui.column().w_fill().pr(18).py(6).gap(20).children(|ui| {
-                    ui.column().w_fill().gap(8).children(|ui| {
-                        ui.text(lbl_appearance).font_medium().text_sm();
-                        if ui.select(&mut app.appearance, &appearance_opts).changed() {
-                            ui.set_appearance(app.appearance);
+            let text = |cn, en| if zh { cn } else { en };
+            let tabs = [
+                text("常规与外观", "General"),
+                text("解压", "Extraction"),
+                text("任务进度", "Progress"),
+                text("右键菜单", "Context menu"),
+                text("文件关联", "File associations"),
+            ];
+            ui.column().w_fill().gap(4).children(|ui| {
+                for (r, row) in tabs.chunks(3).enumerate() {
+                    ui.row().gap(6).children(|ui| {
+                        for (c, &label) in row.iter().enumerate() {
+                            let index = r * 3 + c;
+                            let button = ui.button(label).small();
+                            let button = if app.integration.category == index {
+                                button.primary()
+                            } else {
+                                button.ghost()
+                            };
+                            if button.clicked() {
+                                app.integration.category = index;
+                            }
                         }
                     });
-
-                    ui.column().w_fill().gap(8).children(|ui| {
-                        ui.text(lbl_language).font_medium().text_sm();
-                        ui.select(&mut app.lang, &Lang::OPTIONS);
-                    });
-
-                    ui.separator();
-                    render_updates(app, ui);
-                    ui.separator();
-
-                    ui.column().w_fill().gap(10).children(|ui| {
-                        ui.text(lbl_shell).font_medium().text_sm();
+                }
+            });
+            ui.separator();
+            ui.scroll().fill().children(|ui| {
+                ui.column().w_fill().pr(18).py(6).gap(14).children(|ui| {
+                    if app.integration.category >= 3 {
                         if let Some(error) = &app.integration.error {
-                            ui.text(error).text_sm();
+                            let danger = ui.theme().danger;
+                            ui.text(error).text_sm().text_color(danger);
                         }
                         if busy {
-                            ui.text(if zh { "正在更新…" } else { "Updating…" })
+                            ui.text(text("正在更新…", "Updating…")).muted().text_sm();
+                        }
+                    }
+                    match app.integration.category {
+                        0 => {
+                            ui.column().w_fill().gap(8).children(|ui| {
+                                ui.text(lbl_appearance).font_medium().text_sm();
+                                if ui.select(&mut app.appearance, &appearance_opts).changed() {
+                                    ui.set_appearance(app.appearance);
+                                }
+                            });
+
+                            ui.column().w_fill().gap(8).children(|ui| {
+                                ui.text(lbl_language).font_medium().text_sm();
+                                ui.select(&mut app.lang, &Lang::OPTIONS);
+                            });
+
+                            ui.column().w_fill().gap(8).children(|ui| {
+                                ui.text(text("界面密度", "Interface density"))
+                                    .font_medium()
+                                    .text_sm();
+                                ui.select(
+                                    &mut app.preferences.density,
+                                    &[
+                                        (Density::Compact, text("紧凑", "Compact")),
+                                        (Density::Standard, text("标准", "Standard")),
+                                        (Density::Comfortable, text("舒适", "Comfortable")),
+                                    ],
+                                );
+                                ui.text(text(
+                                    "文字、图标和控件跟随系统 DPI 缩放。",
+                                    "Text, icons and controls follow the system DPI.",
+                                ))
                                 .muted()
                                 .text_sm();
+                            });
+                            ui.separator();
+                            render_updates(app, ui);
                         }
-                        #[cfg(windows)]
-                        let managed = app.integration.packaged;
-                        #[cfg(not(windows))]
-                        let managed = false;
-                        if managed {
-                            if let Some(status) = &app.integration.status {
-                                let mut visible = status.installed;
-                                let label = if zh { "显示 Ziplyn 右键菜单" } else { "Show Ziplyn in the context menu" };
-                                if ui.switch(&mut visible, label).disabled(busy).changed() {
-                                    want_install_shell = visible;
-                                    want_uninstall_shell = !visible;
-                                }
-                                ui.text(if zh {
-                                    "控制资源管理器中的压缩和解压菜单，不影响文件关联。"
-                                } else {
-                                    "Show or hide archive commands in Explorer without changing file associations."
-                                }).muted().text_sm();
-                            }
-                        } else if let Some(st) = &app.integration.status {
-                            let plat = match (st.platform, zh) {
-                                ("Windows Explorer", true) => "Windows 资源管理器",
-                                ("macOS Finder Quick Actions", true) => "macOS 访达快速操作",
-                                ("KDE & Nautilus menus", true) => "KDE 与 Nautilus 菜单",
-                                _ => st.platform,
-                            };
-                            ui.text(plat).muted().text_sm();
-                            for (item, installed) in &st.details {
-                                ui.row().w_fill().py(2).items_center().children(|ui| {
-                                    let label = match (item.as_str(), zh) {
-                                        ("compress-zip", true) => "压缩为 ZIP",
-                                        ("compress-to", true) => "压缩为…",
-                                        ("extract-here", true) => "智能解压",
-                                        ("extract-to", true) => "解压到…",
-                                        ("compress-zip", false) => "Compress to ZIP",
-                                        ("compress-to", false) => "Compress to…",
-                                        ("extract-here", false) => "Extract here (Smart)",
-                                        ("extract-to", false) => "Extract to…",
-                                        _ => item.as_str(),
-                                    };
-                                    ui.text(label).text_sm();
-                                    ui.spacer();
-                                    ui.badge(if *installed { lbl_enabled } else { lbl_off });
-                                });
-                            }
-                            if st.supported && !busy {
-                                ui.row().pt(2).gap(8).children(|ui| {
-                                    if ui.button(lbl_install).primary().small().clicked() {
-                                        want_install_shell = true;
-                                    }
-                                    if ui.button(lbl_uninstall).outline().small().clicked() {
-                                        want_uninstall_shell = true;
-                                    }
-                                });
-                            }
+                        1 => {
+                            ui.switch(
+                                &mut app.preferences.double_click_smart_extract,
+                                text("双击智能解压", "Smart extract on double-click"),
+                            );
+                            ui.text(text(
+                                "仅用于文件关联。使用 Ziplyn 打开始终浏览压缩包。",
+                                "Applies to file associations. Open with Ziplyn always browses the archive.",
+                            ))
+                            .muted()
+                            .text_sm();
+                            ui.switch(
+                                &mut app.preferences.open_after_extract,
+                                text("解压完成后打开文件夹", "Open folder after extraction"),
+                            );
                         }
-                    });
+                        2 => {
+                            ui.switch(
+                                &mut app.preferences.auto_close_progress,
+                                text("成功后自动关闭进度窗口", "Close progress window on success"),
+                            );
+                            ui.text(text(
+                                "适用于压缩和解压。出错时保留结果。",
+                                "Applies to compression and extraction. Errors stay visible.",
+                            ))
+                            .muted()
+                            .text_sm();
+                        }
+                        3 => {
+                            ui.column().w_fill().gap(10).children(|ui| {
+                                        ui.text(lbl_shell).font_medium().text_sm();
+                                        #[cfg(windows)]
+                                        let managed = app.integration.packaged;
+                                        #[cfg(not(windows))]
+                                        let managed = false;
+                                        if managed {
+                                            if let Some(status) = &app.integration.status {
+                                                let mut visible = status.installed;
+                                                let label = if zh { "显示 Ziplyn 右键菜单" } else { "Show Ziplyn in the context menu" };
+                                                if ui.switch(&mut visible, label).disabled(busy).changed() {
+                                                    want_install_shell = visible;
+                                                    want_uninstall_shell = !visible;
+                                                }
+                                                ui.text(if zh {
+                                                    "控制资源管理器中的压缩和解压菜单，不影响文件关联。"
+                                                } else {
+                                                    "Show or hide archive commands in Explorer without changing file associations."
+                                                }).muted().text_sm();
+                                            }
+                                        } else if let Some(st) = &app.integration.status {
+                                            let plat = match (st.platform, zh) {
+                                                ("Windows Explorer", true) => "Windows 资源管理器",
+                                                ("macOS Finder Quick Actions", true) => "macOS 访达快速操作",
+                                                ("KDE & Nautilus menus", true) => "KDE 与 Nautilus 菜单",
+                                                _ => st.platform,
+                                            };
+                                            ui.text(plat).muted().text_sm();
+                                            for (item, installed) in &st.details {
+                                                ui.row().w_fill().py(2).items_center().children(|ui| {
+                                                    let label = match (item.as_str(), zh) {
+                                                        ("compress-zip", true) => "压缩为 ZIP",
+                                                        ("compress-to", true) => "压缩为…",
+                                                        ("extract-here", true) => "智能解压",
+                                                        ("extract-to", true) => "解压到…",
+                                                        ("compress-zip", false) => "Compress to ZIP",
+                                                        ("compress-to", false) => "Compress to…",
+                                                        ("extract-here", false) => "Extract here (Smart)",
+                                                        ("extract-to", false) => "Extract to…",
+                                                        ("Ziplyn (Modern)", true) => "Ziplyn（新版右键菜单）",
+                                                        ("Ziplyn (Modern)", false) => "Ziplyn (Modern menu)",
+                                                        ("Ziplyn (IContextMenu)", true) => "Ziplyn（经典右键菜单）",
+                                                        ("Ziplyn (IContextMenu)", false) => "Ziplyn (Classic menu)",
+                                                        ("Ziplyn (legacy)", true) => "Ziplyn（旧版菜单）",
+                                                        ("Ziplyn (legacy)", false) => "Ziplyn (Legacy menu)",
+                                                        _ => item.as_str(),
+                                                    };
+                                                    ui.text(label).text_sm();
+                                                    ui.spacer();
+                                                    ui.badge(if *installed { lbl_enabled } else { lbl_off });
+                                                });
+                                            }
+                                            if st.supported && !busy {
+                                                ui.row().pt(2).gap(8).children(|ui| {
+                                                    if ui.button(lbl_install).primary().small().clicked() {
+                                                        want_install_shell = true;
+                                                    }
+                                                    if ui.button(lbl_uninstall).outline().small().clicked() {
+                                                        want_uninstall_shell = true;
+                                                    }
+                                                });
+                                            }
+                                        }
+                                    });
 
-                    #[cfg(any(windows, target_os = "macos", target_os = "linux"))]
-                    render_file_associations(
-                        app,
-                        ui,
-                        zh,
-                        busy,
-                        &mut want_apply_assoc,
-                        #[cfg(windows)]
-                        &mut want_system_defaults,
-                    );
+                            #[cfg(windows)]
+                            if app.integration.status.is_some() {
+                                apply_menu = render_menu_editor(&mut app.integration, ui, zh, busy);
+                            }
+                        }
+                        _ => {
+                            #[cfg(any(windows, target_os = "macos", target_os = "linux"))]
+                            render_file_associations(
+                                app,
+                                ui,
+                                zh,
+                                busy,
+                                &mut want_apply_assoc,
+                                #[cfg(windows)]
+                                &mut want_system_defaults,
+                            );
+                        }
+                    }
                 });
             });
 
             ui.separator();
             ui.row().w_fill().pt(4).items_center().children(|ui| {
                 ui.column().gap(2).children(|ui| {
-                    ui.text("Built on Ziplark core (ziplark-core, MIT) · CPUI (Apache-2.0)")
+                    ui.text("Ziplark core (MIT) · CPUI (Apache-2.0)")
                         .muted()
                         .text_sm();
                 });
@@ -407,6 +720,10 @@ fn render_settings_sheet(app: &mut ZiplynApp, ui: &mut Ui<'_>) {
             });
         });
 
+    #[cfg(windows)]
+    if apply_menu {
+        app.integration_action(Action::ApplyMenu(app.integration.menu.clone()));
+    }
     if want_install_shell {
         app.integration_action(Action::Install);
     }
@@ -605,6 +922,17 @@ fn render_file_associations(
             });
         }
 
+        #[cfg(windows)]
+        {
+            let pending=app.integration.defaults.iter().filter_map(|&(ext,default)|{
+                (default==Some(false) && (packaged || app.integration.registered(ext))).then_some(ext)
+            }).collect::<Vec<_>>();
+            if !pending.is_empty() {
+                ui.text(if zh {format!("已注册但未设为默认（{}）",pending.len())}else{format!("Registered but not default ({})",pending.len())}).font_medium().text_sm();
+                for row in pending.chunks(7){ui.text(format!("• {}",row.join("  "))).muted().text_sm();}
+            }
+        }
+
         // 3-column aligned format checkbox grid
         ui.column().w_fill().gap(6).pt(2).children(|ui| {
             for row in all_exts.chunks(3) {
@@ -673,8 +1001,10 @@ fn render_grep_dialog(app: &mut ZiplynApp, ui: &mut Ui<'_>) {
     let mut preview_entry: Option<String> = None;
     let mut want_close = false;
 
+    let (_, win_h) = ui.window_size();
+    let dlg_h = (win_h / app.preferences.density.zoom() - 140.0).clamp(220.0, 400.0);
     ui.dialog(DLG_GREP).title(lbl_title).children(|ui| {
-        ui.column().w_fill().h(400).gap(10).children(|ui| {
+        ui.column().w_fill().h(dlg_h).gap(10).children(|ui| {
             ui.row().w_fill().gap(8).items_center().children(|ui| {
                 if ui
                     .text_input(&mut app.grep_query)
@@ -801,8 +1131,10 @@ fn render_diff_dialog(app: &mut ZiplynApp, ui: &mut Ui<'_>) {
     let zh = app.lang == Lang::ZhCn;
     let mut want_close = false;
 
+    let (_, win_h) = ui.window_size();
+    let dlg_h = (win_h / app.preferences.density.zoom() - 140.0).clamp(220.0, 420.0);
     ui.dialog(DLG_DIFF).title(lbl_title).children(|ui| {
-        ui.column().w_fill().h(420).gap(10).children(|ui| {
+        ui.column().w_fill().h(dlg_h).gap(10).children(|ui| {
             if let Some(rep) = &app.diff_report {
                 let left_name = rep
                     .left
@@ -911,8 +1243,10 @@ fn render_hash_dialog(app: &mut ZiplynApp, ui: &mut Ui<'_>) {
 
     let mut algo = app.hash_algo;
 
+    let (_, win_h) = ui.window_size();
+    let dlg_h = (win_h / app.preferences.density.zoom() - 140.0).clamp(220.0, 400.0);
     ui.dialog(DLG_HASH).title(lbl_title).children(|ui| {
-        ui.column().w_fill().h(400).gap(10).children(|ui| {
+        ui.column().w_fill().h(dlg_h).gap(10).children(|ui| {
             ui.row().w_fill().gap(8).items_center().children(|ui| {
                 if ui.select(&mut algo, &HASH_ALGO_OPTIONS).small().changed() {
                     new_algo = Some(algo);
@@ -1163,6 +1497,67 @@ fn render_password_dialog(app: &mut ZiplynApp, ui: &mut Ui<'_>) {
     }
 }
 
+fn render_external_request(app: &mut ZiplynApp, ui: &mut Ui<'_>) {
+    use crate::ui::DLG_EXTERNAL;
+    let Some((_, entry)) = &app.external_request else {
+        return;
+    };
+    if std::mem::take(&mut app.need_open_external) {
+        ui.open_dialog(DLG_EXTERNAL);
+    } else if !ui.is_dialog_open(DLG_EXTERNAL)
+        || ui.dialog_dismissed(DLG_EXTERNAL)
+        || ui.key_pressed(cpui::Key::Escape)
+    {
+        ui.close_dialog(DLG_EXTERNAL);
+        app.finish_external_request(false);
+        return;
+    }
+    let zh = app.lang == Lang::ZhCn;
+    let risk = crate::platform::requires_consent(entry);
+    let mut accepted = false;
+    let mut cancel = false;
+    let title = match (risk, zh) {
+        (true, true) => "打开有风险的文件？",
+        (true, false) => "Open a potentially unsafe file?",
+        (false, true) => "打开临时副本",
+        (false, false) => "Open temporary copy",
+    };
+    ui.dialog(DLG_EXTERNAL).title(title).children(|ui| {
+        ui.column().w(400).gap(12).children(|ui| {
+            let display: String = entry.chars().flat_map(|ch| {
+                if ch.is_control() || matches!(ch, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}') {
+                    ch.escape_unicode().collect::<Vec<_>>()
+                } else { vec![ch] }
+            }).collect();
+            ui.scroll().w_fill().h(68).children(|ui| {
+                ui.text(&display).w_fill().mono().text_sm();
+            });
+            if risk {
+                let ext = crate::platform::document_extension(entry);
+                let label = if zh {format!("真实扩展名：.{ext}")} else {format!("Actual extension: .{ext}")};
+                ui.text(&label).font_semibold();
+                ui.text(if zh {"打开此文件可能运行程序或修改系统。仅在信任文件来源时继续。"} else {"Opening this file may run a program or change your system. Continue only if you trust its source."}).w_fill();
+            }
+            ui.text(if zh {"修改不会写回压缩包，请另存到其他位置。"} else {"Changes will not be saved to the archive. Use Save As to keep a copy elsewhere."}).w_fill();
+            ui.row().w_fill().gap(8).children(|ui| {
+                ui.spacer();
+                let back = ui.button(app.t("btn_cancel")).outline().response();
+                ui.focus_on_open(&back);
+                cancel = back.clicked() || ui.key_pressed(cpui::Key::Escape);
+                accepted = if risk {
+                    ui.button(if zh {"仍然打开"} else {"Open anyway"}).danger().clicked()
+                } else {
+                    ui.button(if zh {"打开"} else {"Open"}).primary().clicked()
+                };
+            });
+        });
+    });
+    if accepted || cancel {
+        ui.close_dialog(DLG_EXTERNAL);
+        app.finish_external_request(accepted && !cancel);
+    }
+}
+
 fn render_rename_dialog(app: &mut ZiplynApp, ui: &mut Ui<'_>) {
     let lbl_title = app.t("dlg_rename");
     let lbl_cancel = app.t("btn_cancel");
@@ -1351,6 +1746,61 @@ mod association_tests {
                 &mut self.open_defaults,
             );
         }
+    }
+
+    #[test]
+    fn density_changes_the_entire_workspace_at_each_system_scale() {
+        use crate::preferences::Density::*;
+        #[derive(Default)]
+        struct Workspace {
+            app: ZiplynApp,
+            zoom: f32,
+        }
+        impl cpui::App for Workspace {
+            fn ui(&mut self, ui: &mut Ui<'_>) {
+                cpui::App::ui(&mut self.app, ui);
+                self.zoom = ui.zoom();
+            }
+        }
+        for scale in [1.0, 1.5, 2.0] {
+            let setup = cpui_test::Setup::new().size(680, 480).scale(scale);
+            let mut h = Harness::with(setup, Workspace::default());
+            h.app.app.lang = Lang::ZhCn;
+            for (density, zoom) in [(Compact, 0.9), (Comfortable, 1.1), (Standard, 1.0)] {
+                h.app.app.preferences.density = density;
+                h.frame();
+                h.frame();
+                assert_eq!(h.app.zoom, zoom);
+                assert!(h.find(Role::Button, "设置").is_some());
+            }
+        }
+    }
+
+    #[test]
+    fn menu_editor_applies_order_and_reset_without_touching_the_registry() {
+        #[derive(Default)]
+        struct Editor {
+            state: crate::integration::Integration,
+            apply: bool,
+        }
+        impl cpui::App for Editor {
+            fn ui(&mut self, ui: &mut Ui<'_>) {
+                ui.column().w_fill().children(|ui| {
+                    self.apply |= render_menu_editor(&mut self.state, ui, true, false);
+                });
+            }
+        }
+        let mut h = Harness::new(Editor::default());
+        h.click(Role::CheckBox, "7Z");
+        h.click(Role::CheckBox, "ZIP");
+        h.click(Role::CheckBox, "ZIP");
+        assert_eq!(h.app.state.menu.formats, ["7z", "zip"]);
+        h.click(Role::CheckBox, "解压到桌面");
+        assert_eq!(h.app.state.menu.hidden, ["extract-desktop"]);
+        h.click(Role::Button, "应用菜单");
+        assert!(h.app.apply);
+        h.click(Role::Button, "恢复默认");
+        assert_eq!(h.app.state.menu, crate::menu::MenuPreferences::default());
     }
 
     #[test]

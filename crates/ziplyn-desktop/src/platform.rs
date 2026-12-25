@@ -128,9 +128,11 @@ fn shell_path(path: &Path, select_in_explorer: bool) -> Result<(), String> {
 
 #[cfg(target_os = "macos")]
 fn reveal_impl(path: &Path) -> Result<(), String> {
-    std::process::Command::new("open")
-        .arg("-R")
-        .arg("--")
+    let mut cmd = std::process::Command::new("open");
+    if !path.is_dir() {
+        cmd.arg("-R");
+    }
+    cmd.arg("--")
         .arg(path)
         .spawn()
         .map(|_| ())
@@ -294,8 +296,8 @@ pub(crate) fn open_release_url(url: &str) -> Result<(), String> {
     }
 }
 
-/// Keep runnable formats and shortcuts in the built-in viewer.
-pub(crate) fn requires_internal_preview(entry: &str) -> bool {
+/// Require per-open consent for runnable formats and shortcuts.
+pub(crate) fn requires_consent(entry: &str) -> bool {
     const RUNNABLE: &[&str] = &[
         "exe",
         "com",
@@ -349,16 +351,32 @@ pub(crate) fn requires_internal_preview(entry: &str) -> bool {
         "search-ms",
         "library-ms",
         "sct",
+        "iso",
+        "img",
+        "vhd",
+        "vhdx",
+        "chm",
+        "dmg",
+        "jnlp",
+        "xbap",
     ];
+    let ext = document_extension(entry);
+    !ext.is_empty()
+        && RUNNABLE
+            .iter()
+            .any(|candidate| ext.eq_ignore_ascii_case(candidate))
+}
+
+pub(crate) fn document_extension(entry: &str) -> &str {
     let name = entry
         .rsplit(['/', '\\'])
         .next()
         .unwrap_or_default()
         .trim_end_matches([' ', '.']);
-    let ext = name.rsplit('.').next().unwrap_or_default();
-    RUNNABLE
-        .iter()
-        .any(|candidate| ext.eq_ignore_ascii_case(candidate))
+    match name.rsplit_once('.') {
+        Some((_, ext)) => ext,
+        None => "",
+    }
 }
 
 #[cfg(windows)]
@@ -376,9 +394,20 @@ pub(crate) fn open_document(path: &Path) -> std::io::Result<()> {
     } else {
         "xdg-open"
     };
-    let status = std::process::Command::new(opener).arg(path).status()?;
-    if !status.success() {
-        return Err(std::io::Error::other(format!("{opener} failed ({status})")));
+    #[cfg(target_os = "macos")]
+    {
+        let status = std::process::Command::new(opener).arg(path).status()?;
+        if !status.success() {
+            return Err(std::io::Error::other(format!("{opener} failed ({status})")));
+        }
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let mut child = std::process::Command::new(opener).arg(path).spawn()?;
+        // Reap xdg-open in the background without blocking the task worker.
+        std::thread::spawn(move || {
+            let _ = child.wait();
+        });
     }
     Ok(())
 }
@@ -386,18 +415,24 @@ pub(crate) fn open_document(path: &Path) -> std::io::Result<()> {
 #[cfg(test)]
 mod tests {
     #[test]
-    fn runnable_entries_stay_in_the_internal_viewer() {
+    fn runnable_entries_require_consent() {
         for name in [
             "a/b.Ps1",
             "report.pdf.LNK",
             "test.ExE. ",
             "file.desktop",
             "a.cmd",
+            "installer.iso",
+            "disk.vhdx",
+            "help.chm",
+            "mac.dmg",
+            "app.jnlp",
+            "web.xbap",
         ] {
-            assert!(super::requires_internal_preview(name), "{name}");
+            assert!(super::requires_consent(name), "{name}");
         }
-        for name in ["dir/test.txt", "照片.png", "a.exe.pdf", "draft.docx"] {
-            assert!(!super::requires_internal_preview(name), "{name}");
+        for name in ["dir/test.txt", "照片.png", "a.exe.pdf", "draft.docx", "sh"] {
+            assert!(!super::requires_consent(name), "{name}");
         }
     }
 

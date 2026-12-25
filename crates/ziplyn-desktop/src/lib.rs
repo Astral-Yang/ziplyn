@@ -2,13 +2,17 @@
 //! i18n, and background task runner for integration testing with `cpui-test`.
 
 pub mod app;
+pub mod compression;
 pub mod desktop;
+mod external;
 pub mod format;
 pub mod i18n;
 pub mod integration;
 pub mod linux_assoc;
 pub mod macos_assoc;
 pub mod macos_open;
+#[path = "../../ziplyn-shell-ext/src/menu.rs"]
+pub mod menu;
 pub mod platform;
 pub mod preferences;
 pub mod preview;
