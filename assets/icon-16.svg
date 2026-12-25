@@ -1,0 +1,18 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="none">
+  <defs>
+    <linearGradient id="ziplyn-back" x1="8" y1="2" x2="8" y2="7" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#3A4252"/><stop offset="100%" stop-color="#222732"/>
+    </linearGradient>
+    <linearGradient id="ziplyn-front" x1="8" y1="4.8" x2="8" y2="14.2" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#FAFBFD"/><stop offset="100%" stop-color="#E4EAF2"/>
+    </linearGradient>
+    <linearGradient id="ziplyn-fold" x1="14.5" y1="8.2" x2="9" y2="14.2" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#FFB62E"/><stop offset="100%" stop-color="#FF7400"/>
+    </linearGradient>
+  </defs>
+  <path d="M1.5 6V3.4C1.5 2.63 2.13 2 2.9 2H6.5C7.05 2 7.56 2.28 7.86 2.74L8.7 4H13.1C13.87 4 14.5 4.63 14.5 5.4V7H1.5V6Z" fill="url(#ziplyn-back)"/>
+  <path d="M3 4.5H13" stroke="#FF9B35" stroke-width="1.1" stroke-linecap="round"/>
+  <path d="M1.5 6.8C1.5 5.8 2.3 5 3.3 5H12.7C13.7 5 14.5 5.8 14.5 6.8V8.8L9.2 14.2H3.3C2.3 14.2 1.5 13.4 1.5 12.4V6.8Z" fill="url(#ziplyn-front)" stroke="#B6C2D2" stroke-width="0.85"/>
+  <path d="M10.1 11.7H13.5C14.1 11.7 14.5 12.2 14.5 12.8C14.5 13.5 13.9 14.2 13.2 14.2H8.9L10.1 11.7Z" fill="#B84200"/>
+  <path d="M12.2 8.2H14.2C14.65 8.2 14.88 8.75 14.55 9.08L9.4 14.2H7.2L12.2 8.2Z" fill="url(#ziplyn-fold)"/>
+</svg>

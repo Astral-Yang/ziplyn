@@ -7,3 +7,5 @@ node_modules
 *.provisionprofile
 .DS_Store
 .gstack/
+__pycache__/
+*.pyc

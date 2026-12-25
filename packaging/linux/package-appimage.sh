@@ -27,7 +27,9 @@ if [ -f "$REPO_ROOT/assets/icon-256.png" ]; then
   install -Dm644 "$REPO_ROOT/assets/icon-256.png" "$APPDIR/ziplyn.png"
   install -Dm644 "$REPO_ROOT/assets/icon-256.png" "$APPDIR/.DirIcon"
   install -Dm644 "$REPO_ROOT/assets/icon.png" "$APPDIR/usr/share/icons/hicolor/512x512/apps/ziplyn.png"
-  install -Dm644 "$REPO_ROOT/assets/icon-256.png" "$APPDIR/usr/share/icons/hicolor/256x256/apps/ziplyn.png"
+  for n in 16 24 32 48 64 128 256; do
+    install -Dm644 "$REPO_ROOT/assets/icon-$n.png" "$APPDIR/usr/share/icons/hicolor/${n}x${n}/apps/ziplyn.png"
+  done
 fi
 
 cat > "$APPDIR/AppRun" <<'EOF'

@@ -18,10 +18,9 @@ PKG_ROOT="$STAGE/ziplyn_${VERSION}_${ARCH}"
 install -Dm755 "$BIN" "$PKG_ROOT/usr/bin/ziplyn"
 install -Dm644 "$SCRIPT_DIR/ziplyn.desktop" "$PKG_ROOT/usr/share/applications/ziplyn.desktop"
 install -Dm644 "$REPO_ROOT/assets/icon.png" "$PKG_ROOT/usr/share/icons/hicolor/512x512/apps/ziplyn.png"
-install -Dm644 "$REPO_ROOT/assets/icon-256.png" "$PKG_ROOT/usr/share/icons/hicolor/256x256/apps/ziplyn.png"
-install -Dm644 "$REPO_ROOT/assets/icon-128.png" "$PKG_ROOT/usr/share/icons/hicolor/128x128/apps/ziplyn.png"
-install -Dm644 "$REPO_ROOT/assets/icon-64.png" "$PKG_ROOT/usr/share/icons/hicolor/64x64/apps/ziplyn.png"
-install -Dm644 "$REPO_ROOT/assets/icon-32.png" "$PKG_ROOT/usr/share/icons/hicolor/32x32/apps/ziplyn.png"
+for n in 16 24 32 48 64 128 256; do
+  install -Dm644 "$REPO_ROOT/assets/icon-$n.png" "$PKG_ROOT/usr/share/icons/hicolor/${n}x${n}/apps/ziplyn.png"
+done
 install -Dm644 "$REPO_ROOT/LICENSE" "$PKG_ROOT/usr/share/doc/ziplyn/LICENSE"
 install -Dm644 "$REPO_ROOT/NOTICE" "$PKG_ROOT/usr/share/doc/ziplyn/NOTICE"
 install -Dm644 "$REPO_ROOT/THIRD_PARTY_LICENSES.md" "$PKG_ROOT/usr/share/doc/ziplyn/THIRD_PARTY_LICENSES.md"
