@@ -1939,7 +1939,8 @@ pub fn read_entry(path: &Path, entry_path: &str, opts: &ReadOptions) -> Result<E
     let pw = opts.password.as_deref().filter(|p| !p.is_empty());
 
     for (i, name) in names.iter().enumerate() {
-        if name.trim_end_matches('/') == target {
+        let norm = name.replace('\\', "/");
+        if name == entry_path || norm.trim_start_matches("./").trim_end_matches('/') == target {
             let mut entry = match pw {
                 Some(p) => archive.by_index_decrypt(i, p.as_bytes()),
                 None => archive.by_index(i),

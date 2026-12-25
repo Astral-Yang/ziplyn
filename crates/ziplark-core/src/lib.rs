@@ -40,7 +40,9 @@ pub use model::{
 pub use volumes::VolumeSet;
 
 use std::collections::HashSet;
+use std::io;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 
 /// Compression effort, mapped per-format to the nearest supported level.
 #[derive(Debug, Default, Clone, Copy)]
@@ -428,6 +430,236 @@ pub fn archive_stem(name: &str) -> String {
     }
 }
 
+// Publish only completed work. A concurrent job can win the same destination
+// between any two calls, so an existence check followed by rename is unsafe.
+#[cfg(windows)]
+fn long_path_wide(p: &Path) -> Vec<u16> {
+    use std::os::windows::ffi::OsStrExt;
+    let abs = if p.is_absolute() {
+        p.to_path_buf()
+    } else {
+        std::env::current_dir().map_or_else(|_| p.to_path_buf(), |cwd| cwd.join(p))
+    };
+    let mut wide: Vec<u16> = abs.as_os_str().encode_wide().collect();
+    let has_verbatim = wide.starts_with(&[b'\\' as u16, b'\\' as u16, b'?' as u16, b'\\' as u16]);
+    if wide.len() >= 240 && !has_verbatim {
+        for u in &mut wide {
+            if *u == b'/' as u16 {
+                *u = b'\\' as u16;
+            }
+        }
+        let mut prefixed = Vec::with_capacity(wide.len() + 8);
+        if wide.starts_with(&[b'\\' as u16, b'\\' as u16]) {
+            prefixed.extend(r"\\?\UNC\".encode_utf16());
+            prefixed.extend_from_slice(&wide[2..]);
+        } else {
+            prefixed.extend(r"\\?\".encode_utf16());
+            prefixed.extend_from_slice(&wide);
+        }
+        wide = prefixed;
+    }
+    wide.push(0);
+    wide
+}
+
+#[cfg(windows)]
+pub fn publish_no_replace(src: &Path, dst: &Path) -> io::Result<()> {
+    use windows_sys::Win32::Storage::FileSystem::MoveFileW;
+    let src_w = long_path_wide(src);
+    let dst_w = long_path_wide(dst);
+    if unsafe { MoveFileW(src_w.as_ptr(), dst_w.as_ptr()) } == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub fn publish_no_replace(src: &Path, dst: &Path) -> io::Result<()> {
+    use rustix::fs::{renameat_with, RenameFlags, CWD};
+    Ok(renameat_with(CWD, src, CWD, dst, RenameFlags::NOREPLACE)?)
+}
+#[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
+pub fn publish_no_replace(_: &Path, _: &Path) -> io::Result<()> {
+    Err(io::ErrorKind::Unsupported.into())
+}
+
+pub fn is_clutter(name: &str) -> bool {
+    matches!(name, "__MACOSX" | ".DS_Store")
+        || name.eq_ignore_ascii_case("Thumbs.db")
+        || name.eq_ignore_ascii_case("desktop.ini")
+}
+
+/// Atomically publish a completed item, retrying with a numbered sibling
+/// when another job wins the destination.
+pub fn publish_numbered(src: &Path, wanted: &Path, cancel: &AtomicBool) -> Result<PathBuf> {
+    let is_dir = src.symlink_metadata()?.is_dir();
+    for n in 1..=10000 {
+        if cancel.load(Ordering::Relaxed) {
+            return Err(Error::Cancelled);
+        }
+        let candidate = numbered_path(wanted, is_dir, n);
+        match publish_no_replace(src, &candidate) {
+            Ok(()) => return Ok(candidate),
+            Err(e)
+                if e.kind() == io::ErrorKind::AlreadyExists
+                    || candidate.symlink_metadata().is_ok() =>
+            {
+                continue
+            }
+            Err(e) => return Err(e.into()),
+        }
+    }
+    Err(Error::other("No free output name"))
+}
+
+fn numbered_path(path: &Path, is_dir: bool, n: usize) -> PathBuf {
+    if n == 1 {
+        return path.to_owned();
+    }
+    let mut name = if is_dir {
+        path.file_name()
+    } else {
+        path.file_stem()
+    }
+    .unwrap_or_default()
+    .to_owned();
+    name.push(format!(" ({n})"));
+    if !is_dir {
+        if let Some(ext) = path.extension() {
+            name.push(".");
+            name.push(ext);
+        }
+    }
+    path.with_file_name(name)
+}
+
+/// Extract a whole archive into a private directory on the target volume.
+/// Use actual sanitized names to decide what to publish. Filters bypass Smart.
+pub fn extract_smart_with_cancel(
+    path: &Path,
+    opts: &ExtractOptions,
+    progress: Option<ProgressFn<'_>>,
+    cancel: &AtomicBool,
+) -> Result<ExtractReport> {
+    if cancel.load(Ordering::Relaxed) {
+        return Err(Error::Cancelled);
+    }
+    if !opts.include.is_empty() {
+        return extract(path, opts, progress);
+    }
+    let base = if opts.dest.as_os_str().is_empty() {
+        Path::new(".")
+    } else {
+        &opts.dest
+    };
+    let existed = base.try_exists()?;
+    let staging_parent = if existed {
+        base
+    } else {
+        base.parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or(Path::new("."))
+    };
+    std::fs::create_dir_all(staging_parent)?;
+    let stage = tempfile::Builder::new()
+        .prefix(".ziplyn-")
+        .tempdir_in(staging_parent)?;
+    let out = stage.path().join("contents");
+    std::fs::create_dir(&out)?;
+    let staged = ExtractOptions {
+        dest: out.clone(),
+        smart: false,
+        ..opts.clone()
+    };
+    let mut report = match extract(path, &staged, progress) {
+        Ok(report) => report,
+        Err(e) => {
+            if opts.keep_broken && !e.is_cancelled() {
+                let _ = stage.keep();
+            }
+            return Err(e);
+        }
+    };
+    if cancel.load(Ordering::Relaxed) {
+        return Err(Error::Cancelled);
+    }
+    let mut roots = Vec::new();
+    let mut extras = Vec::new();
+    for entry in std::fs::read_dir(&out)? {
+        let entry = entry?;
+        if is_clutter(&entry.file_name().to_string_lossy()) {
+            extras.push(entry.path());
+        } else {
+            roots.push(entry.path());
+            if roots.len() > 1 {
+                break;
+            }
+        }
+    }
+    if roots.is_empty() && extras.is_empty() {
+        if !report.failed.is_empty() {
+            report.dest = base.to_owned();
+            return Ok(report);
+        }
+        return Err(Error::other("No extractable content"));
+    }
+    let stem = smart_stem(path);
+    if roots.len() != 1 {
+        let target = if !existed && base.file_name().is_some_and(|name| name == stem.as_str()) {
+            base.to_owned()
+        } else {
+            std::fs::create_dir_all(base)?;
+            base.join(stem)
+        };
+        report.dest = publish_numbered(&out, &target, cancel)?;
+    } else {
+        let root = roots.pop().unwrap();
+        let hoist_into_parent = !existed && root.is_dir() && root.file_name() == base.file_name();
+        let parent = if hoist_into_parent {
+            staging_parent
+        } else {
+            std::fs::create_dir_all(base)?;
+            base
+        };
+        let dest = publish_numbered(&root, &parent.join(root.file_name().unwrap()), cancel)?;
+        let mut moved = vec![(dest.clone(), root)];
+        let extras_parent = if hoist_into_parent { &dest } else { parent };
+        for item in extras {
+            let target = extras_parent.join(item.file_name().unwrap());
+            match publish_numbered(&item, &target, cancel) {
+                Ok(published) => moved.push((published, item)),
+                Err(err) => {
+                    for (dst_path, src_path) in moved.into_iter().rev() {
+                        if let Err(rollback) = publish_no_replace(&dst_path, &src_path) {
+                            let msg = format!("{err}. {}: {rollback}", dst_path.display());
+                            return Err(if err.is_cancelled() {
+                                Error::CancelledWithCleanup(msg)
+                            } else {
+                                Error::other(msg)
+                            });
+                        }
+                    }
+                    return Err(err);
+                }
+            }
+        }
+        report.dest = dest;
+    }
+    Ok(report)
+}
+
+pub fn smart_stem(path: &Path) -> String {
+    let stem = archive_stem(
+        path.file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("Archive"),
+    );
+    if matches!(stem.as_str(), "" | "." | "..") {
+        "Archive".into()
+    } else {
+        stem
+    }
+}
+
 /// Inspect `entries` and return `Some(single_root_name)` if every entry in the
 /// archive sits under a single top-level item (ignoring macOS `__MACOSX`
 /// resource-fork clutter), or `None` if the archive has multiple top-level items
@@ -441,12 +673,7 @@ pub fn single_top_level_item(entries: &[ArchiveEntry]) -> Option<String> {
             continue;
         }
         let first = p.split('/').next().unwrap_or("");
-        if first.is_empty()
-            || first == "__MACOSX"
-            || first == ".DS_Store"
-            || first.eq_ignore_ascii_case("Thumbs.db")
-            || first.eq_ignore_ascii_case("desktop.ini")
-        {
+        if first.is_empty() || is_clutter(first) {
             continue;
         }
         roots.insert(first.to_string());
@@ -611,11 +838,7 @@ pub fn finalize_smart_extract(plan: &SmartExtractPlan, report: &mut ExtractRepor
             for entry in rd.flatten() {
                 let name = entry.file_name();
                 let name_s = name.to_string_lossy();
-                if name_s == "__MACOSX"
-                    || name_s == ".DS_Store"
-                    || name_s.eq_ignore_ascii_case("Thumbs.db")
-                    || name_s.eq_ignore_ascii_case("desktop.ini")
-                {
+                if is_clutter(&name_s) {
                     continue;
                 }
                 items.push(entry.path());
@@ -634,8 +857,17 @@ pub fn finalize_smart_extract(plan: &SmartExtractPlan, report: &mut ExtractRepor
         } else {
             unique_sibling_file(desired_final.clone())
         };
-        if std::fs::rename(&inner_path, &final_dest).is_ok() {
-            let _ = std::fs::remove_dir_all(&plan.dest);
+        if publish_no_replace(&inner_path, &final_dest).is_ok() {
+            if let (Some(parent), Ok(rest)) = (final_dest.parent(), std::fs::read_dir(&plan.dest)) {
+                for entry in rest.flatten() {
+                    let _ = publish_numbered(
+                        &entry.path(),
+                        &parent.join(entry.file_name()),
+                        &AtomicBool::new(false),
+                    );
+                }
+            }
+            let _ = std::fs::remove_dir(&plan.dest);
             report.dest = final_dest;
         }
     }
@@ -652,45 +884,20 @@ pub fn cleanup_smart_staging(plan: &SmartExtractPlan, keep_broken: bool) {
 /// Pick a non-existent path by appending `" (2)"`, `" (3)"`, … if `path`
 /// already exists.
 pub fn unique_sibling_dir(path: PathBuf) -> PathBuf {
-    if !path.exists() {
-        return path;
-    }
-    let parent = path.parent().unwrap_or(Path::new("."));
-    let name = path
-        .file_name()
-        .and_then(|s| s.to_str())
-        .unwrap_or("Archive");
-    for n in 2..1000 {
-        let cand = parent.join(format!("{name} ({n})"));
-        if !cand.exists() {
-            return cand;
-        }
-    }
-    path
+    unique_sibling(path, true)
+}
+
+fn unique_sibling(path: PathBuf, is_dir: bool) -> PathBuf {
+    (1..=10000)
+        .map(|n| numbered_path(&path, is_dir, n))
+        .find(|p| p.symlink_metadata().is_err())
+        .unwrap_or(path)
 }
 
 /// Pick a non-existent file path by inserting `" (2)"`, `" (3)"`, … before the
 /// extension (e.g. `report.txt` -> `report (2).txt`, `.gitignore` -> `.gitignore (2)`).
 pub fn unique_sibling_file(path: PathBuf) -> PathBuf {
-    if !path.exists() {
-        return path;
-    }
-    let parent = path.parent().unwrap_or(Path::new("."));
-    let name = path
-        .file_name()
-        .and_then(|s| s.to_str())
-        .unwrap_or("File");
-    let (base, ext) = match name.rsplit_once('.') {
-        Some((b, e)) if !b.is_empty() => (b, format!(".{e}")),
-        _ => (name, String::new()),
-    };
-    for n in 2..1000 {
-        let cand = parent.join(format!("{base} ({n}){ext}"));
-        if !cand.exists() {
-            return cand;
-        }
-    }
-    path
+    unique_sibling(path, false)
 }
 
 /// List the contents of an archive without extracting.
@@ -757,31 +964,13 @@ pub fn extract(
     let path = path.as_ref();
     let fmt = detect(path).ok_or_else(|| Error::UnsupportedFormat(Some(path.to_path_buf())))?;
 
-    let resolved_opts;
-    let mut smart_plan: Option<SmartExtractPlan> = None;
-    let opts = if opts.smart && opts.include.is_empty() {
-        let info = list(
-            path,
-            &ListOptions {
-                password: opts.password.clone(),
-                encoding: opts.encoding.clone(),
-            },
-        )?;
-        let plan = smart_extract_plan(&info.path, &opts.dest, &info.entries, !opts.overwrite);
-        resolved_opts = ExtractOptions {
-            dest: plan.dest.clone(),
-            smart: false,
-            ..opts.clone()
-        };
-        smart_plan = Some(plan);
-        &resolved_opts
-    } else {
-        opts
-    };
+    if opts.smart && opts.include.is_empty() {
+        return extract_smart_with_cancel(path, opts, progress, &AtomicBool::new(false));
+    }
 
     let mut local = noop_progress;
     let progress: ProgressFn = progress.unwrap_or(&mut local);
-    let result = match fmt {
+    match fmt {
         Format::Zip => formats::zip::extract(path, opts, progress),
         Format::SevenZ => formats::sevenz::extract(path, opts, progress),
         Format::Rar => formats::rar::extract(path, opts, progress),
@@ -799,20 +988,6 @@ pub fn extract(
         Format::Cpio | Format::Rpm => formats::cpio::extract(path, fmt, opts, progress),
         Format::Cab => formats::cab::extract(path, opts, progress),
         Format::Xar | Format::Pkg => formats::xar::extract(path, fmt, opts, progress),
-    };
-    if let Some(plan) = smart_plan {
-        match result {
-            Ok(mut report) => {
-                finalize_smart_extract(&plan, &mut report);
-                Ok(report)
-            }
-            Err(err) => {
-                cleanup_smart_staging(&plan, opts.keep_broken);
-                Err(err)
-            }
-        }
-    } else {
-        result
     }
 }
 
@@ -852,7 +1027,13 @@ pub fn create(
             let _ = std::fs::remove_file(&base_output);
             return Err(Error::other("split size must be at least 64 KiB"));
         }
-        let volumes = slice_into_volumes(&base_output, split_bytes)?;
+        let volumes = match slice_into_volumes(&base_output, split_bytes, progress) {
+            Ok(v) => v,
+            Err(e) => {
+                let _ = std::fs::remove_file(&base_output);
+                return Err(e);
+            }
+        };
         if let Some(first) = volumes.first() {
             rep.output = first.clone();
         }
@@ -879,7 +1060,11 @@ fn strip_volume_suffix(path: &Path) -> PathBuf {
 /// Slice a newly created archive file at `archive_path` into fixed-size
 /// `<archive_path>.001`, `<archive_path>.002`, … volume files and remove the
 /// unsplit file.
-fn slice_into_volumes(archive_path: &Path, split_bytes: u64) -> Result<Vec<PathBuf>> {
+fn slice_into_volumes(
+    archive_path: &Path,
+    split_bytes: u64,
+    progress: ProgressFn,
+) -> Result<Vec<PathBuf>> {
     use std::io::{Read, Write};
     let mut src = std::fs::File::open(archive_path)?;
     let total_len = src.metadata()?.len();
@@ -894,8 +1079,10 @@ fn slice_into_volumes(archive_path: &Path, split_bytes: u64) -> Result<Vec<PathB
     let mut part_num = 1usize;
 
     while remaining_total > 0 || part_num == 1 {
-        let vol_path = archive_path.with_file_name(format!("{base_name}.{part_num:03}"));
+        let vol_name = format!("{base_name}.{part_num:03}");
+        let vol_path = archive_path.with_file_name(&vol_name);
         let mut out = std::fs::File::create(&vol_path)?;
+        volumes.push(vol_path);
         let mut written_in_vol = 0u64;
         while written_in_vol < split_bytes {
             let max_chunk = ((split_bytes - written_in_vol).min(buf.len() as u64)) as usize;
@@ -903,12 +1090,29 @@ fn slice_into_volumes(archive_path: &Path, split_bytes: u64) -> Result<Vec<PathB
             if n == 0 {
                 break;
             }
-            out.write_all(&buf[..n])?;
+            if let Err(e) = out.write_all(&buf[..n]) {
+                for v in &volumes {
+                    let _ = std::fs::remove_file(v);
+                }
+                return Err(e.into());
+            }
             written_in_vol += n as u64;
             remaining_total = remaining_total.saturating_sub(n as u64);
+            if !progress(Progress {
+                current_path: vol_name.clone(),
+                entries_done: part_num as u64,
+                entries_total: total_len.div_ceil(split_bytes).max(1),
+                bytes_done: total_len.saturating_sub(remaining_total),
+                bytes_total: total_len,
+            }) {
+                drop(out);
+                for v in &volumes {
+                    let _ = std::fs::remove_file(v);
+                }
+                return Err(Error::Cancelled);
+            }
         }
         out.flush()?;
-        volumes.push(vol_path);
         part_num += 1;
         if remaining_total == 0 {
             break;

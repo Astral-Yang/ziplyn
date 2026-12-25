@@ -6,7 +6,7 @@ use std::{
 };
 use windows_sys::Win32::UI::Shell::*;
 use winreg::{
-    enums::{HKEY_CLASSES_ROOT, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, KEY_WRITE},
+    enums::{HKEY_CLASSES_ROOT, HKEY_CURRENT_USER, KEY_WRITE},
     RegKey,
 };
 
@@ -106,27 +106,6 @@ pub fn protected_ziplyn_choices() -> Vec<&'static str> {
         .collect()
 }
 
-fn has_protected_user_choice(ext: &str) -> bool {
-    for p in choice_paths(ext) {
-        if let Ok(Some(prog_id)) = get(&p, "ProgId") {
-            if !prog_id.is_empty() && !is_ziplyn_progid(&prog_id) {
-                return true;
-            }
-        }
-    }
-    false
-}
-fn has_other_class_default(ext: &str) -> bool {
-    let path = format!(r"Software\Classes\{ext}");
-    for hive in [root(), RegKey::predef(HKEY_LOCAL_MACHINE)] {
-        if let Ok(Some(val)) = get_in(hive, &path, "") {
-            if !val.is_empty() && !is_ziplyn_progid(&val) {
-                return true;
-            }
-        }
-    }
-    false
-}
 fn remove(path: &str, name: Option<&str>) -> io::Result<()> {
     let r = match name {
         Some(n) => root()
@@ -175,34 +154,67 @@ fn legacy_menu(remove_old: bool) -> io::Result<bool> {
     Ok(found)
 }
 
-fn write_menu(bin: &str, zh: bool) -> io::Result<()> {
-    let icon = format!(r#""{bin}",0"#);
-    let filter = EXTENSIONS
-        .iter()
-        .map(|e| format!(r#"System.FileExtension:="{e}""#))
-        .collect::<Vec<_>>()
-        .join(" OR ");
-    // Remove old 2-verb extract key from <= v1.0.1 so upgrading doesn't duplicate "Extract here".
-    remove(&format!(r"{MENU}\shell\02Extract"), None)?;
-    for &(verb, action, label_zh, label_en, archive_only) in MENU_VERBS {
-        let key = format!(r"{MENU}\shell\{verb}");
-        put(&key, "MUIVerb", if zh { label_zh } else { label_en })?;
-        put(&key, "Icon", &icon)?;
-        // Each selected item gets its own quoted argument and independent job (or single-instance hand-over).
-        put(&key, "MultiSelectModel", "Document")?;
-        if archive_only {
-            put(&key, "AppliesTo", &filter)?;
+const HANDLER: &str = r"Software\Classes\AllFilesystemObjects\shellex\ContextMenuHandlers\Ziplyn";
+const CLASSIC_ID: &str = "{E8A31B20-4C6F-4F92-9A51-7C1D8E30B407}";
+const CLASSIC_CLASS: &str = r"Software\Classes\CLSID\{E8A31B20-4C6F-4F92-9A51-7C1D8E30B407}";
+const EXPLORER_PREFS: &str = r"Software\Ziplyn\Explorer";
+const ASSOC_CONFIGURED: &str = "AssociationsConfigured";
+const PACKAGES_KEY: &str = r"Software\Classes\Local Settings\Software\Microsoft\Windows\CurrentVersion\AppModel\Repository\Packages";
+
+fn sparse_package_installed() -> bool {
+    let Ok(key) = root().open_subkey(PACKAGES_KEY) else {
+        return false;
+    };
+    key.enum_keys().flatten().any(|name| {
+        name.starts_with("AstralLab.Ziplyn.Shell_")
+    })
+}
+
+fn explorer_prefers_flat() -> bool {
+    let Ok(Some(raw)) = get(EXPLORER_PREFS, "MenuPreferences") else {
+        return false;
+    };
+    // Stored as `[{"flat":bool,...}, zh]` (serde tuple format).
+    raw.contains("\"flat\":true")
+}
+
+fn remove_classic_menu(bin: &str) -> io::Result<()> {
+    if owns_handler(bin)? {
+        if get(HANDLER, "")?.as_deref() == Some(CLASSIC_ID) {
+            remove(HANDLER, None)?;
         }
-        put(
-            &format!(r"{key}\command"),
-            "",
-            &format!(r#""{bin}" {action} "%1""#),
-        )?;
+        remove(CLASSIC_CLASS, None)?;
     }
-    put(MENU, "Icon", &icon)?;
-    put(MENU, "MUIVerb", "Ziplyn")?;
-    put(MENU, "MultiSelectModel", "Document")?;
-    put(MENU, "SubCommands", "")?;
+    Ok(())
+}
+fn menu_dll(bin: &str) -> io::Result<String> {
+    let dll = Path::new(bin).with_file_name("ziplyn_shell_ext.dll");
+    dll.into_os_string().into_string().map_err(|_| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            "Invalid Explorer extension path",
+        )
+    })
+}
+fn owns_handler(bin: &str) -> io::Result<bool> {
+    let dll = menu_dll(bin)?;
+    Ok(get(&format!(r"{CLASSIC_CLASS}\InprocServer32"), "")?
+        .is_some_and(|v| v.eq_ignore_ascii_case(&dll)))
+}
+fn write_menu(bin: &str) -> io::Result<()> {
+    let dll = menu_dll(bin)?;
+    if !Path::new(&dll).is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::NotFound,
+            format!("Missing Explorer extension: {dll}"),
+        ));
+    }
+    // Publish only after the server is ready. The classic IDataObject represents one selection.
+    let server = format!(r"{CLASSIC_CLASS}\InprocServer32");
+    put(&server, "ThreadingModel", "Apartment")?;
+    put(&server, "", &dll)?;
+    put(HANDLER, "", CLASSIC_ID)?;
+    remove(MENU, None)?;
     legacy_menu(true)?;
     Ok(())
 }
@@ -281,19 +293,29 @@ fn set_packaged_menu(visible: bool) -> Result<()> {
     Ok(())
 }
 
-pub fn install_localized(zh: bool) -> Result<()> {
+pub fn install_localized(_zh: bool) -> Result<()> {
     if package_family().is_some() {
         return set_packaged_menu(true);
     }
     let bin = current_exe_string()?;
-    let fresh = get(MENU, "MUIVerb")?.is_none();
-    let result = write_menu(&bin, zh);
-    if fresh && result.is_err() {
-        let _ = remove(MENU, None);
-    }
-    if result.is_ok() {
+    let flat = explorer_prefers_flat();
+    let result = if flat {
+        // Flat layout requires the classic IContextMenu; remove sparse package to avoid double menus.
+        try_unregister_sparse_package(&bin);
+        write_menu(&bin)
+    } else {
+        // Prefer the modern Sparse MSIX menu on Windows 11; only install classic IContextMenu
+        // when the Sparse MSIX is absent or failed to register, preventing duplicate classic menus.
         try_register_sparse_package(&bin);
-    }
+        if sparse_package_installed() {
+            let _ = remove_classic_menu(&bin);
+            let _ = remove(MENU, None);
+            let _ = legacy_menu(true);
+            Ok(())
+        } else {
+            write_menu(&bin)
+        }
+    };
     refresh();
     Ok(result?)
 }
@@ -307,6 +329,12 @@ pub fn uninstall() -> Result<()> {
         return set_packaged_menu(false);
     }
     if let Ok(bin) = current_exe_string() {
+        if owns_handler(&bin)? {
+            if get(HANDLER, "")?.as_deref() == Some(CLASSIC_ID) {
+                remove(HANDLER, None)?;
+            }
+            remove(CLASSIC_CLASS, None)?;
+        }
         try_unregister_sparse_package(&bin);
     }
     remove(MENU, None)?;
@@ -332,15 +360,16 @@ pub fn status() -> Result<ShellStatus> {
         });
     }
     let bin = current_exe_string()?;
+    let classic_installed = get(HANDLER, "")?.as_deref() == Some(CLASSIC_ID)
+        && owns_handler(&bin)?
+        && Path::new(&menu_dll(&bin)?).is_file();
+    let sparse_installed = sparse_package_installed();
+    let installed = classic_installed || sparse_installed;
     let mut details = Vec::new();
-    for &(verb, action, _, _, _) in MENU_VERBS {
-        let cmd = get(&format!(r"{MENU}\shell\{verb}\command"), "")?;
-        details.push((
-            action.to_owned(),
-            cmd == Some(format!(r#""{bin}" {action} "%1""#)),
-        ));
+    if sparse_installed {
+        details.push(("Ziplyn (Modern)".to_owned(), true));
     }
-    let installed = details.iter().all(|(_, ok)| *ok) && get(MENU, "SubCommands")?.is_some();
+    details.push(("Ziplyn (IContextMenu)".to_owned(), classic_installed));
     if !installed && legacy_menu(false)? {
         details.push(("Ziplyn (legacy)".into(), true));
     }
@@ -365,7 +394,7 @@ fn type_name(ext: &str) -> String {
     };
     format!("{label} Archive")
 }
-fn register_ext(ext: &str, icon: &str, command: &str, claim_unowned: bool) -> io::Result<()> {
+fn register_ext(ext: &str, icon: &str, command: &str) -> io::Result<()> {
     let id = format!("Ziplyn{ext}");
     let key = format!(r"Software\Classes\{id}");
     let label = type_name(ext);
@@ -384,10 +413,7 @@ fn register_ext(ext: &str, icon: &str, command: &str, claim_unowned: bool) -> io
     put(&format!(r"Software\Classes\{ext}\OpenWithProgids"), &id, "")?;
     put(&format!(r"{APP}\SupportedTypes"), ext, "")?;
     put(&format!(r"{CAPS}\FileAssociations"), ext, &id)?;
-    // Directly associate only when neither Windows UserChoice nor another app owns the extension.
-    if claim_unowned && !has_protected_user_choice(ext) && !has_other_class_default(ext) {
-        put(&format!(r"Software\Classes\{ext}"), "", &id)?;
-    }
+    // Open With registration leaves the choice of default application to Windows.
     Ok(())
 }
 
@@ -432,7 +458,7 @@ pub fn apply_associations(selected: &[&str]) -> Result<ApplyAssociationsReport> 
     let wanted: HashSet<&str> = selected.iter().copied().collect();
     let bin = current_exe_string()?;
     let icon = format!(r#""{bin}",0"#);
-    let command = format!(r#""{bin}" "%1""#);
+    let command = format!(r#""{bin}" --association "%1""#);
 
     put(APP, "FriendlyAppName", "Ziplyn")?;
     put(APP, "ApplicationName", "Ziplyn")?;
@@ -453,7 +479,7 @@ pub fn apply_associations(selected: &[&str]) -> Result<ApplyAssociationsReport> 
 
     for &ext in EXTENSIONS {
         if wanted.contains(ext) {
-            register_ext(ext, &icon, &command, true)?;
+            register_ext(ext, &icon, &command)?;
         } else {
             unregister_ext(ext)?;
         }
@@ -465,6 +491,11 @@ pub fn apply_associations(selected: &[&str]) -> Result<ApplyAssociationsReport> 
         }
         remove(CAPS, None)?;
     }
+    // Mark associations as explicitly configured so future upgrades never re-enable cleared types.
+    root()
+        .create_subkey(r"Software\Ziplyn")?
+        .0
+        .set_value(ASSOC_CONFIGURED, &1u32)?;
 
     // Preserve an explicit legacy default on upgrade when .zip is kept selected.
     if wanted.contains(".zip") && get(r"Software\Classes\Ziplyn.Archive", "")?.is_some() {
@@ -501,7 +532,7 @@ pub fn register() -> Result<()> {
     }
     let bin = current_exe_string()?;
     let icon = format!(r#""{bin}",0"#);
-    let command = format!(r#""{bin}" "%1""#);
+    let command = format!(r#""{bin}" --association "%1""#);
     put(APP, "FriendlyAppName", "Ziplyn")?;
     put(APP, "ApplicationName", "Ziplyn")?;
     put(&format!(r"{APP}\DefaultIcon"), "", &icon)?;
@@ -514,11 +545,16 @@ pub fn register() -> Result<()> {
     )?;
     put(CAPS, "ApplicationIcon", &icon)?;
     // An in-place upgrade should refresh paths and icons without opting a
-    // user back into formats they explicitly removed.
+    // user back into formats they explicitly removed (including clearing all).
     let previous = registered_extensions()?;
+    let configured = root()
+        .open_subkey(r"Software\Ziplyn")
+        .and_then(|k| k.get_value::<u32, _>(ASSOC_CONFIGURED))
+        .is_ok_and(|v| v == 1);
+    let keep_only_previous = configured || !previous.is_empty();
     for ext in EXTENSIONS {
-        if previous.is_empty() || previous.contains(ext) {
-            register_ext(ext, &icon, &command, false)?;
+        if !keep_only_previous || previous.contains(ext) {
+            register_ext(ext, &icon, &command)?;
         }
     }
     put(REGISTERED, "Ziplyn", CAPS)?;
@@ -542,7 +578,11 @@ pub fn register_install() -> Result<()> {
     if let Ok(bin) = current_exe_string() {
         try_register_sparse_package(&bin);
     }
-    if get(MENU, "MUIVerb")?.is_some() || legacy_menu(false)? {
+    if get(MENU, "MUIVerb")?.is_some()
+        || legacy_menu(false)?
+        || owns_handler(&current_exe_string()?)?
+        || sparse_package_installed()
+    {
         install()?;
     }
     Ok(())
@@ -568,15 +608,15 @@ pub fn unregister() -> Result<()> {
             owns_menu = true;
         }
     }
-    if owns_menu {
+    if owns_menu || owns_handler(&bin)? {
         uninstall()?;
     }
     // A partially removed installation may have lost its application key.
     // Never unregister a different copy (e.g. a portable installation).
-    let command = format!(r#""{bin}" "%1""#);
-    if get(&format!(r"{APP}\shell\open\command"), "")?
-        .is_some_and(|v| !v.eq_ignore_ascii_case(&command))
-    {
+    let command = format!(r#""{bin}" --association "%1""#);
+    if get(&format!(r"{APP}\shell\open\command"), "")?.is_some_and(|v| {
+        !v.eq_ignore_ascii_case(&command) && !v.eq_ignore_ascii_case(&format!(r#""{bin}" "%1""#))
+    }) {
         return Ok(());
     }
     try_unregister_sparse_package(&bin);
@@ -585,8 +625,10 @@ pub fn unregister() -> Result<()> {
             &format!(r"Software\Classes\Ziplyn{ext}\shell\open\command"),
             "",
         )?
-        .is_some_and(|v| !v.eq_ignore_ascii_case(&command))
-        {
+        .is_some_and(|v| {
+            !v.eq_ignore_ascii_case(&command)
+                && !v.eq_ignore_ascii_case(&format!(r#""{bin}" "%1""#))
+        }) {
             return Ok(());
         }
     }
@@ -607,6 +649,8 @@ pub fn unregister() -> Result<()> {
         }
     }
     remove(CAPS, None)?;
+    remove(EXPLORER_PREFS, None)?;
+    let _ = remove(r"Software\Ziplyn", Some(ASSOC_CONFIGURED));
     // MSI removes its shortcut marker before this action. Keep any user data.
     let parent = r"Software\Ziplyn";
     if let Ok(key) = root().open_subkey(parent) {
@@ -644,9 +688,13 @@ fn is_handler(
     app_id: Option<&str>,
     exe: Option<&str>,
     bin: &str,
+    packaged: bool,
 ) -> Option<bool> {
-    if app_id.is_some_and(ziplyn_app_id) {
-        return Some(true);
+    if packaged {
+        if app_id.is_some_and(ziplyn_app_id) {
+            return Some(true);
+        }
+        return progid.or(app_id).or(exe).map(|_| false);
     }
     if let Some(id) = progid {
         if id.eq_ignore_ascii_case("Ziplyn.Archive")
@@ -673,6 +721,7 @@ fn is_handler(
 
 pub fn defaults() -> Result<Vec<(&'static str, Option<bool>)>> {
     let bin = current_exe_string()?;
+    let packaged = package_family().is_some();
     let mut buf = vec![0u16; 32768];
     Ok(EXTENSIONS
         .iter()
@@ -711,9 +760,9 @@ pub fn defaults() -> Result<Vec<(&'static str, Option<bool>)>> {
             });
             let exe = query(ASSOCSTR_EXECUTABLE);
             let state =
-                is_handler(id, app_id.as_deref(), exe.as_deref().ok(), &bin).or_else(|| {
-                    (progid == Err(-2147023741) || exe == Err(-2147023741)).then_some(false)
-                });
+                is_handler(id, app_id.as_deref(), exe.as_deref().ok(), &bin, packaged).or_else(
+                    || (progid == Err(-2147023741) || exe == Err(-2147023741)).then_some(false),
+                );
             (ext, state)
         })
         .collect())
@@ -727,20 +776,45 @@ fn effective_handler_recognizes_packaged_and_classic_registrations() {
             Some("AppX123"),
             Some("AstralLab.Ziplyn_abc!Ziplyn"),
             None,
-            bin
+            bin,
+            true
         ),
         Some(true)
     );
     assert_eq!(
-        is_handler(Some("AppX123"), Some("Other.App_abc!Ziplyn"), None, bin),
+        is_handler(
+            Some("AppX123"),
+            Some("AstralLab.Ziplyn_abc!Ziplyn"),
+            None,
+            bin,
+            false
+        ),
         Some(false)
     );
-    assert_eq!(is_handler(Some("Ziplyn.zip"), None, None, bin), Some(true));
     assert_eq!(
-        is_handler(None, None, Some(r"\\?\C:\ziplyn\ziplyn.exe"), bin),
+        is_handler(
+            Some("AppX123"),
+            Some("Other.App_abc!Ziplyn"),
+            None,
+            bin,
+            true
+        ),
+        Some(false)
+    );
+    assert_eq!(
+        is_handler(Some("Ziplyn.zip"), None, None, bin, false),
         Some(true)
     );
-    assert_eq!(is_handler(None, None, None, bin), None);
+    assert_eq!(
+        is_handler(Some("Ziplyn.zip"), None, None, bin, true),
+        Some(false)
+    );
+    assert_eq!(
+        is_handler(None, None, Some(r"\\?\C:\ziplyn\ziplyn.exe"), bin, false),
+        Some(true)
+    );
+    assert_eq!(is_handler(None, None, None, bin, false), None);
+    assert_eq!(is_handler(None, None, None, bin, true), None);
 }
 
 #[test]

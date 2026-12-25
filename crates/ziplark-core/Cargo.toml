@@ -12,6 +12,7 @@ keywords = ["archive", "zip", "compression", "rar", "tar"]
 categories = ["compression", "filesystem"]
 
 [dependencies]
+tempfile = "3"
 serde = { workspace = true }
 thiserror = { workspace = true }
 
@@ -73,6 +74,7 @@ libc = "0.2"
 # GlobalMemoryStatusEx, for the same dictionary decision as above.
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.59", features = [
+    "Win32_Storage_FileSystem",
     "Win32_Globalization",
     "Win32_Storage_Packaging_Appx",
     "Win32_System_SystemInformation",
@@ -82,6 +84,9 @@ windows-sys = { version = "0.59", features = [
     "Win32_Foundation",
 ] }
 winreg = "0.55"
+
+[target.'cfg(any(target_os = "linux", target_os = "macos"))'.dependencies]
+rustix = { version = "1", features = ["fs"] }
 
 [features]
 default = []

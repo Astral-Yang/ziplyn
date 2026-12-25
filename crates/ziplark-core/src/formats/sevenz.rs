@@ -1050,7 +1050,8 @@ pub fn read_entry(path: &Path, entry_path: &str, opts: &ReadOptions) -> Result<E
 
     let iter_res = reader.for_each_entries(|entry, rd| {
         let name = entry.name().to_string();
-        if name.trim_end_matches('/') == target {
+        let norm = name.replace('\\', "/");
+        if name == entry_path || norm.trim_start_matches("./").trim_end_matches('/') == target {
             if encrypted && !pw_set && entry.size() > 0 {
                 found = Some(Err(Error::PasswordRequired));
                 return Ok(false);
@@ -1196,21 +1197,41 @@ pub fn create(
     writer.set_content_methods(content_methods(opts));
 
     let total = files.len() as u64;
+    let bytes_total: u64 = files
+        .iter()
+        .filter(|input| input.kind == InputKind::File)
+        .map(|input| input.size)
+        .sum();
+    let bytes_read = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
+    let cancelled = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let mut entries_done = 0u64;
     let mut entries_added = 0u64;
     let mut bytes_in = 0u64;
     // Files accumulate here until they add up to a solid block.
     let mut block: Vec<(SevenZEntry, EntrySource)> = Vec::new();
     let mut block_bytes = 0u64;
+    let mut current_rel = String::new();
 
-    for (idx, input) in files.iter().enumerate() {
-        let done = idx as u64 + 1;
+    for input in &files {
         let (src, rel) = (&input.path, &input.rel);
+        current_rel.clone_from(rel);
 
         if input.kind == InputKind::EmptyDir {
             let entry = SevenZEntry::new_directory(rel.trim_end_matches('/'));
             writer
                 .push_archive_entry::<&[u8]>(entry, None)
                 .map_err(map_err)?;
+            entries_done += 1;
+            report(
+                progress,
+                Progress {
+                    current_path: rel.clone(),
+                    entries_done,
+                    entries_total: total,
+                    bytes_done: bytes_read.load(std::sync::atomic::Ordering::Relaxed),
+                    bytes_total,
+                },
+            )?;
             continue;
         }
 
@@ -1226,7 +1247,11 @@ pub fn create(
             entry.windows_attributes = ATTR_UNIX_EXTENSION | ((S_IFLNK | 0o777) << 16);
             (
                 entry,
-                EntrySource::Bytes(io::Cursor::new(target.into_bytes())),
+                EntrySource::Bytes {
+                    cursor: io::Cursor::new(target.into_bytes()),
+                    bytes_read: std::sync::Arc::clone(&bytes_read),
+                    cancelled: std::sync::Arc::clone(&cancelled),
+                },
                 size,
             )
         } else {
@@ -1237,7 +1262,11 @@ pub fn create(
             set_unix_mode(&mut entry, &meta);
             (
                 entry,
-                EntrySource::File(LazyFile::new(src.clone())),
+                EntrySource::File(LazyFile::new(
+                    src.clone(),
+                    std::sync::Arc::clone(&bytes_read),
+                    std::sync::Arc::clone(&cancelled),
+                )),
                 meta.len(),
             )
         };
@@ -1248,27 +1277,52 @@ pub fn create(
         bytes_in += size;
         entries_added += 1;
 
-        report(
-            progress,
-            Progress {
-                current_path: rel.clone(),
-                entries_done: done,
-                entries_total: total,
-                bytes_done: bytes_in,
-                bytes_total: 0,
-            },
-        )?;
-
         if block_bytes >= SOLID_BLOCK_BYTES {
-            write_block(&mut writer, &mut block)?;
+            let block_entries = block.len() as u64;
+            write_block_with_progress(
+                &mut writer,
+                &mut block,
+                &bytes_read,
+                &cancelled,
+                &current_rel,
+                entries_done,
+                total,
+                bytes_total,
+                progress,
+            )?;
+            entries_done += block_entries;
             block_bytes = 0;
         }
     }
-    write_block(&mut writer, &mut block)?;
+    let final_block_entries = block.len() as u64;
+    if final_block_entries > 0 {
+        write_block_with_progress(
+            &mut writer,
+            &mut block,
+            &bytes_read,
+            &cancelled,
+            &current_rel,
+            entries_done,
+            total,
+            bytes_total,
+            progress,
+        )?;
+        entries_done += final_block_entries;
+    }
 
     let mut finished = writer.finish().map_err(Error::Io)?;
     finished.flush()?;
     let bytes_out = std::fs::metadata(output)?.len();
+    report(
+        progress,
+        Progress {
+            current_path: current_rel,
+            entries_done: entries_done.max(total),
+            entries_total: total,
+            bytes_done: bytes_in.max(bytes_total),
+            bytes_total: bytes_total.max(bytes_in),
+        },
+    )?;
     Ok(CreateReport {
         output: output.to_path_buf(),
         format: Format::SevenZ,
@@ -1277,6 +1331,54 @@ pub fn create(
         bytes_out,
         volumes: Vec::new(),
     })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn write_block_with_progress<W: Write + std::io::Seek + Send>(
+    writer: &mut ArchiveWriter<W>,
+    block: &mut Vec<(SevenZEntry, EntrySource)>,
+    bytes_read: &std::sync::Arc<std::sync::atomic::AtomicU64>,
+    cancelled: &std::sync::Arc<std::sync::atomic::AtomicBool>,
+    current_rel: &str,
+    entries_done: u64,
+    entries_total: u64,
+    bytes_total: u64,
+    progress: ProgressFn,
+) -> Result<()> {
+    if block.is_empty() {
+        return Ok(());
+    }
+    let (done_tx, done_rx) = std::sync::mpsc::channel();
+    let res = std::thread::scope(|scope| {
+        let handle = scope.spawn(|| {
+            let r = write_block(writer, block);
+            let _ = done_tx.send(());
+            r
+        });
+        loop {
+            match done_rx.recv_timeout(std::time::Duration::from_millis(50)) {
+                Ok(()) | Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                    let ok = progress(Progress {
+                        current_path: current_rel.to_string(),
+                        entries_done,
+                        entries_total,
+                        bytes_done: bytes_read.load(std::sync::atomic::Ordering::Relaxed),
+                        bytes_total,
+                    });
+                    if !ok {
+                        cancelled.store(true, std::sync::atomic::Ordering::Relaxed);
+                        break;
+                    }
+                }
+            }
+        }
+        handle.join().unwrap_or_else(|_| Err(Error::other("7z worker panicked")))
+    });
+    if cancelled.load(std::sync::atomic::Ordering::Relaxed) {
+        return Err(Error::Cancelled);
+    }
+    res
 }
 
 /// Compress everything accumulated so far as one solid block.
@@ -1312,14 +1414,29 @@ fn set_unix_mode(_entry: &mut SevenZEntry, _meta: &std::fs::Metadata) {}
 /// memory.
 enum EntrySource {
     File(LazyFile),
-    Bytes(io::Cursor<Vec<u8>>),
+    Bytes {
+        cursor: io::Cursor<Vec<u8>>,
+        bytes_read: std::sync::Arc<std::sync::atomic::AtomicU64>,
+        cancelled: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    },
 }
 
 impl Read for EntrySource {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
         match self {
             EntrySource::File(f) => f.read(buf),
-            EntrySource::Bytes(c) => c.read(buf),
+            EntrySource::Bytes {
+                cursor,
+                bytes_read,
+                cancelled,
+            } => {
+                if cancelled.load(std::sync::atomic::Ordering::Relaxed) {
+                    return Err(io::Error::new(io::ErrorKind::Interrupted, "cancelled"));
+                }
+                let n = cursor.read(buf)?;
+                bytes_read.fetch_add(n as u64, std::sync::atomic::Ordering::Relaxed);
+                Ok(n)
+            }
         }
     }
 }
@@ -1334,20 +1451,31 @@ struct LazyFile {
     path: PathBuf,
     file: Option<File>,
     finished: bool,
+    bytes_read: std::sync::Arc<std::sync::atomic::AtomicU64>,
+    cancelled: std::sync::Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl LazyFile {
-    fn new(path: PathBuf) -> Self {
+    fn new(
+        path: PathBuf,
+        bytes_read: std::sync::Arc<std::sync::atomic::AtomicU64>,
+        cancelled: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    ) -> Self {
         Self {
             path,
             file: None,
             finished: false,
+            bytes_read,
+            cancelled,
         }
     }
 }
 
 impl Read for LazyFile {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        if self.cancelled.load(std::sync::atomic::Ordering::Relaxed) {
+            return Err(io::Error::new(io::ErrorKind::Interrupted, "cancelled"));
+        }
         if self.finished {
             return Ok(0);
         }
@@ -1355,6 +1483,8 @@ impl Read for LazyFile {
             self.file = Some(File::open(&self.path)?);
         }
         let n = self.file.as_mut().unwrap().read(buf)?;
+        self.bytes_read
+            .fetch_add(n as u64, std::sync::atomic::Ordering::Relaxed);
         if n == 0 {
             self.file = None;
             self.finished = true;

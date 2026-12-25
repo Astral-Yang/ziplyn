@@ -339,7 +339,8 @@ pub fn read_entry(
         let raw = entry.path_bytes().into_owned();
         names.sample(&raw);
         let name = names.decode(&raw);
-        if name.trim_end_matches('/') == target {
+        let norm = name.replace('\\', "/");
+        if name == entry_path || norm.trim_start_matches("./").trim_end_matches('/') == target {
             let size = entry.size();
             return read_bounded(&mut entry, name, size, opts);
         }
@@ -481,12 +482,50 @@ pub(crate) fn xz_encoder<W: Write>(
     xz2::write::XzEncoder::new(out, preset)
 }
 
+struct ProgressReader<'a, R> {
+    inner: R,
+    progress: &'a mut dyn FnMut(Progress) -> bool,
+    current_path: &'a str,
+    entries_done: u64,
+    entries_total: u64,
+    bytes_done: &'a mut u64,
+    bytes_total: u64,
+    cancelled: &'a mut bool,
+    last_report: std::time::Instant,
+}
+
+impl<R: Read> Read for ProgressReader<'_, R> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let n = self.inner.read(buf)?;
+        *self.bytes_done += n as u64;
+        if self.last_report.elapsed() >= std::time::Duration::from_millis(50) {
+            self.last_report = std::time::Instant::now();
+            if !(self.progress)(Progress {
+                current_path: self.current_path.to_string(),
+                entries_done: self.entries_done,
+                entries_total: self.entries_total,
+                bytes_done: *self.bytes_done,
+                bytes_total: self.bytes_total,
+            }) {
+                *self.cancelled = true;
+                return Err(io::Error::new(io::ErrorKind::Interrupted, "cancelled"));
+            }
+        }
+        Ok(n)
+    }
+}
+
 fn add_all<W: Write>(
     builder: &mut tar::Builder<W>,
     files: &[Input],
     progress: ProgressFn,
 ) -> Result<(u64, u64)> {
     let total = files.len() as u64;
+    let bytes_total: u64 = files
+        .iter()
+        .filter(|input| input.kind == InputKind::File)
+        .map(|input| input.size)
+        .sum();
     let mut entries_added = 0u64;
     let mut bytes_in = 0u64;
     for (idx, input) in files.iter().enumerate() {
@@ -506,13 +545,29 @@ fn add_all<W: Write>(
                 builder.append_link(&mut header, &input.rel, &target)?;
             }
             InputKind::File => {
-                let mut f = BufReader::with_capacity(COPY_CHUNK, File::open(&input.path)?);
-                bytes_in += input.size;
+                let f = BufReader::with_capacity(COPY_CHUNK, File::open(&input.path)?);
                 let meta = std::fs::symlink_metadata(&input.path)?;
                 let mut header = tar::Header::new_gnu();
                 header.set_metadata(&meta);
                 header.set_size(input.size);
-                builder.append_data(&mut header, &input.rel, &mut f)?;
+                let mut cancelled = false;
+                let mut reader = ProgressReader {
+                    inner: f,
+                    progress,
+                    current_path: &input.rel,
+                    entries_done: idx as u64,
+                    entries_total: total,
+                    bytes_done: &mut bytes_in,
+                    bytes_total,
+                    cancelled: &mut cancelled,
+                    last_report: std::time::Instant::now(),
+                };
+                if let Err(e) = builder.append_data(&mut header, &input.rel, &mut reader) {
+                    if cancelled {
+                        return Err(Error::Cancelled);
+                    }
+                    return Err(e.into());
+                }
             }
         }
         entries_added += 1;
@@ -523,7 +578,7 @@ fn add_all<W: Write>(
                 entries_done: idx as u64 + 1,
                 entries_total: total,
                 bytes_done: bytes_in,
-                bytes_total: 0,
+                bytes_total,
             },
         )?;
     }

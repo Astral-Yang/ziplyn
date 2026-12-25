@@ -173,6 +173,7 @@ fn smart_extract_wraps_tarbombs_and_avoids_double_nesting() {
     assert!(collide_base.join("app (2)/main.rs").is_file());
     assert!(!collide_base.join("app (2)/app").exists());
     assert!(!collide_base.join("bundle").exists());
+    assert_eq!(fs::read(collide_base.join("Thumbs.db")).unwrap(), b"thumb");
 
     // Case E: Single-file archive colliding with an existing file stays flat in
     // `<base>` and renames to `<stem> (2).<ext>` without wrapping in a folder.
@@ -686,5 +687,90 @@ fn add_appends_and_replaces_entries_in_zip_7z_and_targz() {
         let r2 = read_entry(&archive, "second.txt", &ReadOptions::default()).unwrap();
         assert_eq!(r1.bytes, b"initial first");
         assert_eq!(r2.bytes, b"added second");
+    }
+}
+
+#[test]
+fn smart_extract_into_existing_same_name_dir_stays_inside_dest() {
+    use std::io::Write;
+    let root = tmp("smart_same_name");
+    for stem in ["Demo", "Desktop"] {
+        let dest = root.join(stem);
+        fs::create_dir_all(&dest).unwrap();
+        let zip_path = dest.join(format!("{stem}.zip"));
+        let mut w = zip::ZipWriter::new(fs::File::create(&zip_path).unwrap());
+        for name in ["a.txt", "b.txt"] {
+            w.start_file(name, zip::write::SimpleFileOptions::default())
+                .unwrap();
+            w.write_all(name.as_bytes()).unwrap();
+        }
+        w.finish().unwrap();
+        let rep = extract_smart_with_cancel(
+            &zip_path,
+            &ExtractOptions::new(&dest),
+            None,
+            &std::sync::atomic::AtomicBool::new(false),
+        )
+        .unwrap();
+        assert_eq!(rep.dest, dest.join(stem), "must stay inside {dest:?}");
+        assert!(!root.join(format!("{stem} (2)")).exists());
+        assert_eq!(fs::read(rep.dest.join("a.txt")).unwrap(), b"a.txt");
+        assert_eq!(fs::read(rep.dest.join("b.txt")).unwrap(), b"b.txt");
+    }
+}
+
+#[test]
+fn smart_extract_single_root_with_clutter_does_not_leak_to_parent() {
+    use std::io::Write;
+    let root = tmp("smart_clutter_leak");
+    let target = root.join("project");
+    assert!(!target.exists());
+    let zip_path = root.join("bundle.zip");
+    let mut w = zip::ZipWriter::new(fs::File::create(&zip_path).unwrap());
+    for name in ["project/hello.txt", ".DS_Store"] {
+        w.start_file(name, zip::write::SimpleFileOptions::default())
+            .unwrap();
+        w.write_all(name.as_bytes()).unwrap();
+    }
+    w.finish().unwrap();
+    let rep = extract_smart_with_cancel(
+        &zip_path,
+        &ExtractOptions::new(&target),
+        None,
+        &std::sync::atomic::AtomicBool::new(false),
+    )
+    .unwrap();
+    assert_eq!(rep.dest, target);
+    assert!(!root.join(".DS_Store").exists());
+    assert!(target.join("hello.txt").is_file());
+    assert!(target.join(".DS_Store").is_file());
+}
+
+#[test]
+fn sevenz_and_tar_create_report_real_bytes_total() {
+    let root = tmp("create_progress_totals");
+    let payload = root.join("data.bin");
+    fs::write(&payload, vec![0x5Au8; 512 * 1024]).unwrap();
+    for (fmt, ext) in [(Format::SevenZ, "7z"), (Format::TarGz, "tar.gz")] {
+        let out = root.join(format!("out.{ext}"));
+        let mut saw_total = false;
+        let mut saw_premature_100 = false;
+        create(
+            &out,
+            std::slice::from_ref(&payload),
+            &CreateOptions::new(fmt),
+            Some(&mut |p| {
+                if p.bytes_total > 0 {
+                    saw_total = true;
+                }
+                if p.entries_total > 0 && p.entries_done == p.entries_total && p.bytes_done == 0 {
+                    saw_premature_100 = true;
+                }
+                true
+            }),
+        )
+        .unwrap();
+        assert!(saw_total, "{ext}: expected bytes_total > 0");
+        assert!(!saw_premature_100, "{ext}: premature 100% before bytes read");
     }
 }

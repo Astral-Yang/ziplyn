@@ -8,11 +8,7 @@
 
 use crate::error::{Error, Result};
 use crate::model::{CreateReport, ExtractReport, Format};
-use crate::{
-    cleanup_smart_staging, create, extract, finalize_smart_extract, list, smart_extract_plan,
-    unique_sibling_dir, CreateOptions, ExtractOptions, Level, ListOptions, MatchMode,
-    SmartExtractPlan,
-};
+use crate::{create, extract, CreateOptions, ExtractOptions, Level};
 use serde::Serialize;
 use std::path::{Path, PathBuf};
 
@@ -41,42 +37,15 @@ pub fn extract_here_batch(
     for a in archives {
         let path = Path::new(a);
         let parent = path.parent().unwrap_or(Path::new("."));
-        let plan = match list(
-            path,
-            &ListOptions {
-                password: password.clone(),
-                encoding: None,
-            },
-        ) {
-            Ok(info) => smart_extract_plan(&info.path, parent, &info.entries, true),
-            Err(_) => {
-                let name = path.file_name().and_then(|s| s.to_str()).unwrap_or(a);
-                SmartExtractPlan {
-                    dest: unique_sibling_dir(parent.join(crate::archive_stem(name))),
-                    unwrap_root: None,
-                }
-            }
-        };
         let opts = ExtractOptions {
             password: password.clone(),
-            dest: plan.dest.clone(),
-            overwrite: true,
-            include: Vec::new(),
-            match_mode: MatchMode::Auto,
             keep_broken,
-            smart: false,
-            encoding: None,
-            limits: crate::ExtractLimits::default(),
+            smart: true,
+            ..ExtractOptions::new(parent)
         };
         match extract(path, &opts, None) {
-            Ok(mut r) => {
-                finalize_smart_extract(&plan, &mut r);
-                reports.push(r);
-            }
-            Err(e) => {
-                cleanup_smart_staging(&plan, keep_broken);
-                errors.push(format!("{a}: {e}"));
-            }
+            Ok(r) => reports.push(r),
+            Err(e) => errors.push(format!("{a}: {e}")),
         }
     }
 
