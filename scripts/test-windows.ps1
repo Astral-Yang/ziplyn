@@ -183,7 +183,7 @@ try {
     $job=Start-ZiplynTest "compress-zip ""$a"" ""$b"""
     [void](Wait-ZiplynControl $job '1 created, 0 skipped, 0 failed')
     Close-ZiplynTest $job
-    $merged=Join-Path $dir 'Archive.zip'
+    $merged=Join-Path $dir "$(Split-Path -Leaf $dir).zip"
     Assert-ZiplynContents $merged $both
     $job=Start-ZiplynTest "compress-separate-zip ""$a"" ""$b"""
     [void](Wait-ZiplynControl $job '2 created, 0 skipped, 0 failed')

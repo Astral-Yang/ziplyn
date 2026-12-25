@@ -74,13 +74,23 @@ pub fn compress_zip_batch(
     let first = Path::new(&items[0]);
     let parent = first.parent().unwrap_or(Path::new(".")).to_path_buf();
     let out = if items.len() == 1 {
-        let base = first
-            .file_name()
-            .and_then(|s| s.to_str())
-            .unwrap_or("Archive");
+        let base = if first.is_dir() {
+            first.file_name()
+        } else {
+            first.file_stem().or_else(|| first.file_name())
+        }
+        .and_then(|s| s.to_str())
+        .filter(|s| !s.is_empty())
+        .unwrap_or("Archive");
         parent.join(format!("{base}.zip"))
     } else {
-        parent.join("Archive.zip")
+        let base = first
+            .parent()
+            .and_then(Path::file_name)
+            .and_then(|s| s.to_str())
+            .filter(|s| !s.is_empty())
+            .unwrap_or("Archive");
+        parent.join(format!("{base}.zip"))
     };
     let out = unique_file_path(out);
     let inputs: Vec<PathBuf> = items.iter().map(PathBuf::from).collect();
@@ -532,7 +542,58 @@ fn quote_posix_shell(arg: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{quote_desktop_exec, quote_posix_shell};
+    use super::{compress_zip_batch, quote_desktop_exec, quote_posix_shell};
+    use crate::Level;
+
+    #[test]
+    fn compress_zip_batch_matches_desktop_default_naming() {
+        let dir = tempfile::tempdir().unwrap();
+
+        // Single file: foo.txt -> foo.zip
+        let file = dir.path().join("foo.txt");
+        std::fs::write(&file, b"hello").unwrap();
+        let report = compress_zip_batch(
+            &[file.to_string_lossy().into_owned()],
+            Level::Store,
+            None,
+        )
+        .unwrap();
+        assert_eq!(report.output, dir.path().join("foo.zip"));
+        assert!(report.output.is_file());
+
+        // Single directory with dot: my.dir -> my.dir.zip
+        let sub = dir.path().join("my.dir");
+        std::fs::create_dir(&sub).unwrap();
+        std::fs::write(sub.join("a.txt"), b"a").unwrap();
+        let report = compress_zip_batch(
+            &[sub.to_string_lossy().into_owned()],
+            Level::Store,
+            None,
+        )
+        .unwrap();
+        assert_eq!(report.output, dir.path().join("my.dir.zip"));
+        assert!(report.output.is_file());
+
+        // Multiple items: named after parent folder
+        let f2 = dir.path().join("bar.txt");
+        std::fs::write(&f2, b"world").unwrap();
+        let expected_base = dir
+            .path()
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("Archive");
+        let report = compress_zip_batch(
+            &[
+                file.to_string_lossy().into_owned(),
+                f2.to_string_lossy().into_owned(),
+            ],
+            Level::Store,
+            None,
+        )
+        .unwrap();
+        assert_eq!(report.output, dir.path().join(format!("{expected_base}.zip")));
+        assert!(report.output.is_file());
+    }
 
     #[test]
     fn desktop_exec_quoting_handles_spaces_and_special_chars() {

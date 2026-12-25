@@ -437,20 +437,9 @@ pub fn render_create_workspace(app: &mut ZiplynApp, ui: &mut Ui<'_>) {
         app.start_create(app.create.destination.clone().unwrap_or_default());
     } else if want_save {
         let ext = app.create.format.default_extension();
-        let default_name = match app.create.inputs.as_slice() {
-            [only] => {
-                let base = if only.is_dir() {
-                    only.file_name()
-                } else {
-                    only.file_stem().or_else(|| only.file_name())
-                }
-                .and_then(|s| s.to_str())
-                .filter(|s| !s.is_empty())
-                .unwrap_or("archive");
-                format!("{base}.{ext}")
-            }
-            _ => format!("archive.{ext}"),
-        };
+        let default_name = crate::compression::output_name(&app.create.inputs, ext)
+            .to_string_lossy()
+            .into_owned();
         let mut dialog = FileDialog::save_file()
             .title(app.t("fdlg_save_archive"))
             .file_name(default_name);

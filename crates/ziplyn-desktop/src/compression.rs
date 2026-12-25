@@ -38,13 +38,21 @@ impl BatchReport {
     }
 }
 
+fn parent_dir_name(path: &Path) -> Option<&std::ffi::OsStr> {
+    path.parent()
+        .and_then(Path::file_name)
+        .filter(|name| !name.is_empty())
+}
+
 pub fn output_name(inputs: &[PathBuf], extension: &str) -> OsString {
     let base = match inputs {
         [input] if input.is_dir() => input.file_name(),
-        [input] => input.file_stem(),
-        _ => None,
+        [input] => input.file_stem().or_else(|| input.file_name()),
+        [first, ..] => parent_dir_name(first),
+        [] => None,
     };
     let mut name = base
+        .filter(|s| !s.is_empty())
         .unwrap_or_else(|| std::ffi::OsStr::new("Archive"))
         .to_owned();
     name.push(".");
@@ -461,5 +469,48 @@ mod tests {
         .unwrap();
         assert_eq!(skipped.skipped, vec![zip_path]);
         assert!(!saw_progress);
+    }
+
+    #[test]
+    fn output_name_uses_parent_dir_for_multi_select_and_falls_back_at_root() {
+        let dir = tempfile::tempdir().unwrap();
+        let parent = dir.path().join("Photos");
+        let sub = parent.join("Album");
+        let a = parent.join("a.jpg");
+        let b = parent.join("b.jpg");
+        fs::create_dir_all(&sub).unwrap();
+        fs::write(&a, b"a").unwrap();
+        fs::write(&b, b"b").unwrap();
+
+        assert_eq!(
+            output_name(std::slice::from_ref(&a), "zip"),
+            OsString::from("a.zip")
+        );
+        assert_eq!(
+            output_name(std::slice::from_ref(&sub), "7z"),
+            OsString::from("Album.7z")
+        );
+        assert_eq!(
+            output_name(&[a, b], "tar.gz"),
+            OsString::from("Photos.tar.gz")
+        );
+        assert_eq!(
+            output_name(&[PathBuf::from("a.txt"), PathBuf::from("b.txt")], "zip"),
+            OsString::from("Archive.zip")
+        );
+        #[cfg(unix)]
+        assert_eq!(
+            output_name(&[PathBuf::from("/a.txt"), PathBuf::from("/b.txt")], "zip"),
+            OsString::from("Archive.zip")
+        );
+        #[cfg(windows)]
+        assert_eq!(
+            output_name(
+                &[PathBuf::from(r"C:\a.txt"), PathBuf::from(r"C:\b.txt")],
+                "zip"
+            ),
+            OsString::from("Archive.zip")
+        );
+        assert_eq!(output_name(&[], "zip"), OsString::from("Archive.zip"));
     }
 }
