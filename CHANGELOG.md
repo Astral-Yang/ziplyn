@@ -3,6 +3,27 @@
 All notable changes to Ziplyn (forked from **Ziplark v0.7.0**, powered by `ziplark-core`) are documented here.
 This project adheres to [Semantic Versioning](https://semver.org).
 
+## [1.1.0] — 2026-12
+
+### Added
+- **Customizable Windows Context Menu (`ziplyn-shell-ext`)**: Added Windows 11 modern (`IExplorerCommand`) and classic (`IContextMenu`) Explorer shell extensions sharing a single registry-backed menu model. Supports archives, files, folders, and mixed multi-selections, customizable common formats (all 8 creatable formats), command ordering, visibility toggles, reset-to-defaults, and flat vs. grouped layout switching with mutual-exclusion registration and automatic rollback on failure.
+- **Batch Separate Compression**: Compress multiple selected files and/or folders into individual archives across all 8 creatable formats with default or unified output directory selection, `Auto-number` / `Skip` / `Ask` conflict policies, continue-on-error, cancel-preserving-completed-outputs, and accurate overall + per-item progress.
+- **Pure-Rust Image Preview**: Added on-demand pure-Rust image decoding (`image` crate: PNG, JPEG, WebP, BMP) directly from archive entries without full extraction, enforcing pre-decode dimension and 128 MiB decoded RGBA memory budgets, zoom/fit/100%/prev/next navigation, stale-result cancellation, and graceful corrupt-image skipping.
+- **External File Opening & Isolated Temp Lifecycle**: Open single archive entries in external system applications via isolated per-entry temporary copies (never written back to the archive, with save-as notice, disk-space checks, and 7-day idle cleanup isolated from nested-archive and drag-out temp directories). Risky executable/script/disk-image formats always prompt with an unremembered, cancel-by-default warning dialog.
+- **Workflow Automation & Extract to Desktop**: Added **Smart Extract on Double-Click** (opt-in, triggered only via file-association launches while explicit *Open with Ziplyn* always browses), **Open Folder After Extraction** (default on), **Auto-Close Progress Window on Success** (default off, shared across compression and extraction, live-editable in Settings and the progress window), and **Extract to Desktop** (supporting redirected Desktop folders via unified smart-extract rules).
+- **UI Density Presets & Categorized Settings**: Added **Compact**, **Standard**, and **Comfortable** density modes working harmoniously with system DPI scaling, alongside a categorized Settings sheet (General, Extraction, Completion, Context Menu, File Associations).
+- **Fluent Solid App Icon & Asset Pipeline**: Adopted the Fluent solid app icon with a dedicated 16px optical variant and added `packaging/app_icons.py` + `packaging/test_app_icons.py` to generate and verify Windows `.ico`, macOS `.icns`, Linux 16–512px hicolor PNGs, and MSIX unplated assets.
+
+### Changed
+- **Unified Smart Extraction (`ziplark-core`)**: Unified Core and Quick smart-extract layout analysis and atomic `publish_no_replace` / `publish_numbered` publishing across GUI, Quick, CLI, and MCP—consistently handling single-file, single-root, multi-root, mixed, empty, and system-clutter (`__MACOSX`, `.DS_Store`, `Thumbs.db`, `desktop.ini`) archives while preserving staging isolation and rollback cleanup.
+- **File Association & Registration Hardening**: Wired explicit `--association` arguments into Windows Registry verbs, MSIX `uap3:FileTypeAssociation`, and Linux `.desktop` entries; distinguished registered vs. active default handlers; preserved empty format selections across upgrades (`AssociationsConfigured`); and cleaned up Explorer keys on uninstall.
+- **Windows Long-Path, Installer & Packaging Polish**: Embedded a `longPathAware` application manifest (`ziplyn.manifest`), updated NSIS upgrades/uninstalls to safely swap locked `ziplyn_shell_ext.dll` via rename + `/REBOOTOK`, bundled `ziplyn_shell_ext.dll` into Windows Portable ZIP artifacts, and expanded CI/release checks (`ziplyn-shell-ext`, icon tests, workspace version parity).
+
+### Fixed
+- **Concurrent Preferences Persistence**: Added shared/exclusive file locking and strict I/O error propagation (`load_checked`) so concurrent Ziplyn instances never lose fields or silently reset user preferences to defaults.
+- **7z & TAR Progress & Path Normalization**: Fixed 7z extraction progress reporting (`bytes_total` and streaming progress instead of premature 100%) and normalized `./` TAR prefixes and backslash ZIP entry paths across extraction, external opening, preview, and temp expiration.
+- **Extraction & Session Edge Cases**: Prevented `Demo/Demo.zip` target escape and case-insensitive / clutter-triggered double nesting in `extract-folder`, synchronized multi-window session password vault clearing, made Quick compression use the lightweight progress window with working auto-close, and ensured temporary/split artifacts are cleaned up on cancellation or failure.
+
 ## [1.0.1] — 2026-12
 
 ### Added
