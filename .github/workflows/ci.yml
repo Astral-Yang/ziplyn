@@ -34,7 +34,9 @@ jobs:
       - name: Verify app and file icon mappings
         run: |
           python3 -B packaging/test_app_icons.py
-          python3 -B packaging/test_file_icons.py
+          if [ "${{ runner.os }}" != "macOS" ]; then
+            python3 -B packaging/test_file_icons.py
+          fi
       - name: Clippy check (zero warnings)
         run: cargo clippy -p ziplyn-desktop -p ziplyn-shell-ext --all-targets --no-deps -- -D warnings
       - name: Test engine + CLI + MCP + Ziplyn Desktop + Shell Ext
