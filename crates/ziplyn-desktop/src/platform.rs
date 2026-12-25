@@ -274,6 +274,59 @@ pub fn ensure_windows_top_resize(ui: &cpui::Ui<'_>) {
 #[cfg(not(target_os = "windows"))]
 pub fn ensure_windows_top_resize(_ui: &cpui::Ui<'_>) {}
 
+/// Grant Windows foreground-activation permission before forwarding a double-click launch
+/// to an already running Ziplyn instance so its window can reliably surface to the front.
+pub fn allow_set_foreground_any() {
+    #[cfg(target_os = "windows")]
+    unsafe {
+        use windows_sys::Win32::UI::WindowsAndMessaging::{AllowSetForegroundWindow, ASFW_ANY};
+        let _ = AllowSetForegroundWindow(ASFW_ANY);
+    }
+}
+
+/// Reliably bring the given window to the foreground (restoring from minimized if needed).
+/// Avoids `AttachThreadInput` to prevent deadlocking if an external foreground process is hung.
+/// Only uses a transient `HWND_TOPMOST` pulse when `allow_topmost_fallback` is true
+/// (i.e. single-instance wake), never on cold start.
+#[cfg(target_os = "windows")]
+pub fn bring_window_to_front(ui: &cpui::Ui<'_>, allow_topmost_fallback: bool) {
+    use cpui::raw_window_handle::{HasWindowHandle, RawWindowHandle};
+    use windows_sys::Win32::Foundation::HWND;
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        BringWindowToTop, GetForegroundWindow, IsIconic, SetForegroundWindow, SetWindowPos,
+        ShowWindow, HWND_NOTOPMOST, HWND_TOPMOST, SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW,
+        SW_RESTORE, SW_SHOW,
+    };
+
+    let Ok(handle) = ui.window_handle() else {
+        return;
+    };
+    let RawWindowHandle::Win32(win32) = handle.as_raw() else {
+        return;
+    };
+    let hwnd = win32.hwnd.get() as HWND;
+    unsafe {
+        if IsIconic(hwnd) != 0 {
+            let _ = ShowWindow(hwnd, SW_RESTORE);
+        } else {
+            let _ = ShowWindow(hwnd, SW_SHOW);
+        }
+        let _ = BringWindowToTop(hwnd);
+        let _ = SetForegroundWindow(hwnd);
+        if allow_topmost_fallback && GetForegroundWindow() != hwnd {
+            // Final fallback for single-instance wake: transient TOPMOST pulse lifts the window
+            // without leaving it pinned.
+            let flags = SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW;
+            let _ = SetWindowPos(hwnd, HWND_TOPMOST, 0, 0, 0, 0, flags);
+            let _ = SetWindowPos(hwnd, HWND_NOTOPMOST, 0, 0, 0, 0, flags);
+            let _ = SetForegroundWindow(hwnd);
+        }
+    }
+}
+
+#[cfg(not(target_os = "windows"))]
+pub fn bring_window_to_front(_ui: &cpui::Ui<'_>, _allow_topmost_fallback: bool) {}
+
 pub(crate) fn open_release_url(url: &str) -> Result<(), String> {
     #[cfg(windows)]
     return shell_path(Path::new(url), false);

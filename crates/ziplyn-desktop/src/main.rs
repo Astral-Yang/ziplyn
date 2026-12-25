@@ -73,6 +73,7 @@ fn main() -> Result<(), cpui::Error> {
         }
     }
 
+    ziplyn_desktop::platform::allow_set_foreground_any();
     let single_instance = match SingleInstance::acquire(APP_ID) {
         Ok(Acquired::Held(instance)) => Some(instance),
         Ok(Acquired::Forwarded) => return Ok(()),

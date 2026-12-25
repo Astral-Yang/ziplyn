@@ -52,7 +52,7 @@ pub fn window_options(title: impl Into<String>) -> Options {
 /// - macOS: `integrated_title_bar(true)` (retains native traffic light controls).
 /// - Linux: retains native WM decorations.
 pub fn main_window_options(title: impl Into<String>) -> Options {
-    let opts = window_options(title);
+    let opts = window_options(title).size(1200, 740).min_size(960, 600);
     #[cfg(target_os = "windows")]
     let opts = opts.decorations(false);
     #[cfg(target_os = "macos")]
@@ -168,6 +168,7 @@ pub struct ZiplynDesktop {
     /// Newly requested windows that CPUI has not yet reported in `app.windows()`.
     /// Must never be pruned before the OS finishes opening them.
     pending_open_windows: HashSet<Window>,
+    pending_bring_to_front: HashMap<Window, bool>,
     next_window_id: u64,
     pending_extra_archives: Vec<PathBuf>,
     single_instance: Option<SingleInstance>,
@@ -233,6 +234,7 @@ impl ZiplynDesktop {
         Self {
             windows,
             pending_open_windows: HashSet::new(),
+            pending_bring_to_front: HashMap::from([(Window::MAIN, false)]),
             next_window_id: 1,
             pending_extra_archives: extra,
             single_instance,
@@ -288,6 +290,7 @@ impl ZiplynDesktop {
     ) {
         if paths.is_empty() {
             if let Some(&first_win) = app.windows().first() {
+                self.pending_bring_to_front.insert(first_win, true);
                 app.focus_window_with_token(first_win, token);
             } else {
                 let mut state = ZiplynApp::new(None);
@@ -297,6 +300,7 @@ impl ZiplynDesktop {
                 state.sync_session_passwords(&self.shared_vault_snapshot);
                 self.windows.insert(Window::MAIN, state);
                 self.pending_open_windows.insert(Window::MAIN);
+                self.pending_bring_to_front.insert(Window::MAIN, true);
                 app.open_window(
                     Window::MAIN,
                     main_window_options("Ziplyn").appearance(self.shared_appearance),
@@ -318,6 +322,7 @@ impl ZiplynDesktop {
                     main_app.set_waker(app.waker());
                     main_app.open_archive_path(path);
                 }
+                self.pending_bring_to_front.insert(Window::MAIN, true);
                 app.focus_window_with_token(Window::MAIN, token_opt.take());
             } else {
                 let (win, opts) = self.alloc_window(Some(path));
@@ -326,10 +331,9 @@ impl ZiplynDesktop {
                     w.step_background();
                 }
                 self.pending_open_windows.insert(win);
+                self.pending_bring_to_front.insert(win, true);
                 app.open_window(win, opts);
-                if let Some(tok) = token_opt.take() {
-                    app.focus_window_with_token(win, Some(tok));
-                }
+                app.focus_window_with_token(win, token_opt.take());
             }
         }
     }
@@ -407,10 +411,9 @@ impl ZiplynDesktop {
             state.configure_shell_create(paths, separate, format);
         }
         self.pending_open_windows.insert(win);
+        self.pending_bring_to_front.insert(win, true);
         app.open_window(win, opts);
-        if token.is_some() {
-            app.focus_window_with_token(win, token);
-        }
+        app.focus_window_with_token(win, token);
     }
 
     fn refresh_before_completion(&mut self, pending_notices: &mut Vec<(Window, DesktopNotice)>) {
@@ -673,6 +676,9 @@ impl App for ZiplynDesktop {
 
     fn ui(&mut self, ui: &mut Ui<'_>) {
         let win = ui.window();
+        if let Some(allow_topmost) = self.pending_bring_to_front.remove(&win) {
+            crate::platform::bring_window_to_front(ui, allow_topmost);
+        }
         if ui.window_focused() && self.focused != Some(win) {
             self.focused = Some(win);
             self.refresh = self.writer.as_ref().and_then(Writer::reload);
@@ -913,6 +919,11 @@ mod tests {
             assert_eq!(batch.errors.len(), 1);
             assert!(batch.errors[0].contains("gone.txt"));
             assert!(!dir.path().join("Archive.zip").exists());
+            let merged_name = crate::compression::output_name(
+                &[dir.path().join("gone.txt"), dir.path().join("good.txt")],
+                "zip",
+            );
+            assert!(!dir.path().join(merged_name).exists());
             assert_eq!(dir.path().join("good.zip").exists(), app.create.separate);
         }
     }
