@@ -4263,12 +4263,15 @@ dependencies = [
 name = "ziplyn-desktop"
 version = "1.1.0"
 dependencies = [
+ "aes 0.8.4",
  "block2 0.6.2",
  "cpui",
  "cpui-desktop",
  "cpui-notify",
  "cpui-test",
  "embed-resource",
+ "getrandom 0.3.4",
+ "hmac",
  "image",
  "objc2 0.6.4",
  "objc2-app-kit 0.3.2",
@@ -4278,6 +4281,8 @@ dependencies = [
  "semver",
  "serde",
  "serde_json",
+ "sha2 0.10.9",
+ "subtle",
  "tempfile",
  "time",
  "windows-sys 0.61.2",

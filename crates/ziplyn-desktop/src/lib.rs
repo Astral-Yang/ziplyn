@@ -21,6 +21,7 @@ pub mod task;
 pub mod tree;
 mod ui;
 mod updates;
+pub mod vault;
 
 pub use app::ZiplynApp;
 pub use desktop::ZiplynDesktop;

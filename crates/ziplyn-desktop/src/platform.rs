@@ -1,55 +1,9 @@
-//! Platform utilities and zeroized session-only password vault.
+//! Platform-specific OS integration utilities (file manager reveal, window controls,
+//! document opening, and runnable-extension consent checks).
 //!
-//! Security rule: passwords are NEVER persisted to disk in plaintext. They live
-//! strictly in process memory wrapped in `Zeroizing<String>` and are scrubbed on
-//! removal, clear, or application exit.
+//! Password storage lives in `crate::vault` (`PasswordVault` + `VaultWorker`).
 
 use std::path::Path;
-use zeroize::Zeroizing;
-
-/// In-memory session password vault with automatic zeroization on drop/remove.
-#[derive(Debug, Default)]
-pub struct SessionVault {
-    entries: Vec<Zeroizing<String>>,
-}
-
-impl SessionVault {
-    pub fn len(&self) -> usize {
-        self.entries.len()
-    }
-
-    pub fn is_empty(&self) -> bool {
-        self.entries.is_empty()
-    }
-
-    /// Add a password to the front of the session vault if not already present.
-    pub fn add(&mut self, pw: &str) {
-        if pw.is_empty() {
-            return;
-        }
-        if self.entries.iter().any(|existing| existing.as_str() == pw) {
-            return;
-        }
-        self.entries.insert(0, Zeroizing::new(pw.to_string()));
-    }
-
-    /// Remove the entry at `index` (automatically zeroizes its heap buffer).
-    pub fn remove(&mut self, index: usize) {
-        if index < self.entries.len() {
-            let _ = self.entries.remove(index);
-        }
-    }
-
-    /// Clear all stored session passwords (zeroizes every buffer).
-    pub fn clear(&mut self) {
-        self.entries.clear();
-    }
-
-    /// Iterate stored passwords in priority order (most recently added first).
-    pub fn iter(&self) -> impl Iterator<Item = &str> {
-        self.entries.iter().map(|z| z.as_str())
-    }
-}
 
 /// Reveal `path` in the operating system's native file manager without going
 /// through a command shell (avoids `cmd /C` or `explorer /select,` argument
@@ -487,23 +441,5 @@ mod tests {
         for name in ["dir/test.txt", "照片.png", "a.exe.pdf", "draft.docx", "sh"] {
             assert!(!super::requires_consent(name), "{name}");
         }
-    }
-
-    use super::*;
-
-    #[test]
-    fn session_vault_deduplicates_and_removes() {
-        let mut vault = SessionVault::default();
-        assert!(vault.is_empty());
-        vault.add("secret-1");
-        vault.add("secret-2");
-        vault.add("secret-1");
-        assert_eq!(vault.len(), 2);
-        let list: Vec<&str> = vault.iter().collect();
-        assert_eq!(list, vec!["secret-2", "secret-1"]);
-        vault.remove(0);
-        assert_eq!(vault.iter().collect::<Vec<_>>(), vec!["secret-1"]);
-        vault.clear();
-        assert!(vault.is_empty());
     }
 }

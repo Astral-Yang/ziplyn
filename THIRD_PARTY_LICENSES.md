@@ -119,4 +119,5 @@ _Total: 426 third-party crates (all permissive or Unicode/Zlib; zero WebView/Tau
 ## Notes
 
 - **Apache-2.0** components: their `NOTICE` requirements are tracked in [`NOTICE`](NOTICE) and preserved in the respective crate sources.
+- **Encrypted password vault (`ziplyn-desktop`)**: directly depends on `zeroize` (cross-platform), and on non-Windows targets / unit tests on `aes` (`MIT OR Apache-2.0`), `hmac` (`MIT OR Apache-2.0`), `sha2` (`MIT OR Apache-2.0`), `getrandom` (`MIT OR Apache-2.0`), and `subtle` (`BSD-3-Clause`), all already present in the resolved graph above.
 - Full, verbatim license texts for every crate are retrievable from <https://crates.io> or via `cargo metadata`.

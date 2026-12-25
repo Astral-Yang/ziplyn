@@ -59,7 +59,7 @@ wsl -d Debian -- bash -lc 'source "$HOME/.cargo/env" && export CARGO_TARGET_DIR=
 2. **禁止在 UI 线程执行耗时操作**：`cpui::App::ui` 中不得直接调用 `ziplark-core` 的解压、压缩、遍历磁盘或校验接口；必须派发到后台工作线程并通过 `mpsc` + `cpui::Waker::wake()` 在 `App::update` 中消费结果。
 3. **废弃 WebView 栈已于 P3 清理**：`src-tauri/` 与 `ui/` 已在 P3 验收后移除；全工作区不再包含 Tauri / WebView 依赖。
 4. **安全校验下沉引擎层**：路径穿越（Zip Slip）、符号链接/硬链接/Windows Reparse Point 拦截、Windows 保留设备名检查、Zip Bomb 资源限制必须在 `ziplark-core` 实现，不得仅依赖 GUI 层防护。
-5. **严禁明文持久化密码**：不得将用户解压密码以明文 JSON/文本落盘。
+5. **严禁明文持久化密码**：不得将用户解压密码以明文 JSON/文本落盘；永久密码本仅允许经由系统级密钥保护（Windows DPAPI / macOS Keychain + AEAD / Linux Secret Service + AEAD）写入加密信封文件 `ziplyn/passwords.vault`，无系统密钥环时须显式退回内存会话态。
 6. **避免过度抽象**：优先复用 `ziplark-core` 现有公开 API；不为形式主义制造无实际价值的包装 trait 或空壳 crate。
 
 ---

@@ -7,8 +7,8 @@ use crate::i18n::Lang;
 #[cfg(any(windows, target_os = "macos", target_os = "linux"))]
 use crate::ui::DLG_ASSOC_HINT;
 use crate::ui::{
-    DLG_ADD_DROPPED, DLG_DIFF, DLG_GREP, DLG_HASH, DLG_OVERWRITE, DLG_PASSWORD, DLG_REMOVE,
-    DLG_RENAME, DLG_SALVAGE, DLG_VAULT, SHEET_SETTINGS,
+    DLG_ADD_DROPPED, DLG_CLEAR_SAVED, DLG_DIFF, DLG_GREP, DLG_HASH, DLG_OVERWRITE, DLG_PASSWORD,
+    DLG_REMOVE, DLG_RENAME, DLG_SALVAGE, DLG_VAULT, SHEET_SETTINGS,
 };
 use cpui::{Align, Appearance, IconName, Ui};
 use ziplark_core::{DiffStatus, HashAlgorithm};
@@ -54,6 +54,10 @@ fn open_pending_overlays(app: &mut ZiplynApp, ui: &mut Ui<'_>) {
     if app.need_open_vault_dialog {
         app.need_open_vault_dialog = false;
         ui.open_dialog(DLG_VAULT);
+    }
+    if app.need_open_clear_saved_dialog {
+        app.need_open_clear_saved_dialog = false;
+        ui.open_dialog(DLG_CLEAR_SAVED);
     }
     if app.need_open_password_dialog {
         app.need_open_password_dialog = false;
@@ -442,6 +446,20 @@ fn render_settings_sheet(app: &mut ZiplynApp, ui: &mut Ui<'_>) {
                                 &mut app.preferences.open_after_extract,
                                 text("解压完成后打开文件夹", "Open folder after extraction"),
                             );
+                            ui.separator();
+                            ui.switch(
+                                &mut app.preferences.auto_try_saved_passwords,
+                                text(
+                                    "解压时自动尝试已保存密码",
+                                    "Automatically try saved passwords",
+                                ),
+                            );
+                            ui.text(text(
+                                "遇到加密压缩包时优先使用上次命中的密码和已启用的密码本条目。",
+                                "When extracting an encrypted archive, try the last matched password and enabled vault entries first.",
+                            ))
+                            .muted()
+                            .text_sm();
                         }
                         2 => {
                             ui.switch(
@@ -1283,83 +1301,266 @@ fn render_hash_dialog(app: &mut ZiplynApp, ui: &mut Ui<'_>) {
 }
 
 fn render_vault_dialog(app: &mut ZiplynApp, ui: &mut Ui<'_>) {
+    use crate::vault::VaultBackendStatus;
+
+    let zh = app.lang == Lang::ZhCn;
     let lbl_title = app.t("dlg_vault");
     let lbl_desc = app.t("vault_desc");
     let lbl_empty = app.t("vault_empty");
-    let lbl_clear = app.t("btn_clear");
+    let lbl_saved_title = app.t("vault_saved_title");
+    let lbl_session_title = app.t("vault_session_title");
+    let lbl_add_session = app.t("vault_add_session");
+    let lbl_add_saved = app.t("vault_add_saved");
+    let lbl_clear_session = app.t("vault_clear_session");
+    let lbl_clear_saved = app.t("vault_clear_saved");
     let lbl_close = app.t("btn_close");
-    let lbl_add = app.t("btn_add");
     let lbl_show = app.t("btn_show");
     let lbl_hide = app.t("btn_hide");
+    let lbl_locate = app.t("vault_locate_file");
+    let lbl_reset_corrupt = app.t("vault_reset_corrupt");
     let tip_remove = app.t("tip_remove");
+    let tip_pin = app.t("vault_pin_top");
+    let tip_promote = app.t("vault_promote");
     let ph_vault_add = app.t("ph_vault_add");
+    let ph_label = app.t("ph_pw_label");
 
-    let mut add_pw = false;
-    let mut remove_idx: Option<usize> = None;
-    let mut clear_all = false;
+    let can_persist = app.vault.can_persist();
+    let backend_badge = match app.vault.backend_status() {
+        VaultBackendStatus::Initializing => (
+            false,
+            if zh {
+                "正在检测系统密钥保护…".to_string()
+            } else {
+                "Checking OS key store…".to_string()
+            },
+        ),
+        VaultBackendStatus::Available(p) => (true, p.label(zh).to_string()),
+        VaultBackendStatus::Unavailable(reason) => (
+            false,
+            if zh {
+                format!("仅会话有效：{reason}")
+            } else {
+                format!("Session only: {reason}")
+            },
+        ),
+    };
+    let load_error = app.vault.load_error().map(str::to_string);
+    let has_vault_file = app.vault.vault_path().is_some_and(|p| p.exists());
+
+    let mut add_session = false;
+    let mut add_saved = false;
+    let mut remove_session_idx: Option<usize> = None;
+    let mut promote_session_idx: Option<usize> = None;
+    let mut toggle_saved: Option<(u64, bool)> = None;
+    let mut pin_saved_id: Option<u64> = None;
+    let mut remove_saved_id: Option<u64> = None;
+    let mut clear_session = false;
+    let mut want_clear_saved = false;
+    let mut want_locate_file = false;
+    let mut want_reset_corrupt = false;
     let mut want_close = false;
+    let dismissed = ui.dialog_dismissed(DLG_VAULT);
 
     ui.dialog(DLG_VAULT).title(lbl_title).children(|ui| {
-        ui.column().w(440).gap(12).children(|ui| {
+        ui.column().w(500).gap(12).children(|ui| {
             ui.text(lbl_desc).muted().text_sm();
 
             ui.row().w_fill().gap(8).items_center().children(|ui| {
+                ui.badge(&backend_badge.1);
+                ui.spacer();
+                if has_vault_file
+                    && ui
+                        .button(lbl_locate)
+                        .icon(IconName::ExternalLink)
+                        .ghost()
+                        .small()
+                        .clicked()
+                {
+                    want_locate_file = true;
+                }
+            });
+
+            if let Some(err) = &load_error {
+                let danger = ui.theme().danger;
+                ui.column().w_fill().gap(6).children(|ui| {
+                    ui.text(err).text_sm().text_color(danger);
+                    if ui.button(lbl_reset_corrupt).outline().small().clicked() {
+                        want_reset_corrupt = true;
+                    }
+                });
+            }
+
+            ui.column().w_fill().gap(6).children(|ui| {
                 if ui
                     .text_input(&mut app.vault_input)
                     .password()
                     .placeholder(ph_vault_add)
                     .submitted()
                 {
-                    add_pw = true;
+                    if can_persist {
+                        add_saved = true;
+                    } else {
+                        add_session = true;
+                    }
                 }
-                if ui
-                    .button(lbl_add)
-                    .primary()
-                    .small()
-                    .disabled(app.vault_input.is_empty())
-                    .clicked()
-                {
-                    add_pw = true;
-                }
-            });
-
-            if app.vault.is_empty() {
-                ui.text(lbl_empty).muted().text_sm();
-            } else {
-                let items: Vec<String> = app
-                    .vault
-                    .iter()
-                    .map(|p| {
-                        if app.vault_show_plain {
-                            p.to_string()
-                        } else {
-                            "•".repeat(p.chars().count().clamp(6, 16))
-                        }
-                    })
-                    .collect();
-                ui.column().w_fill().gap(4).children(|ui| {
-                    for (idx, display) in items.iter().enumerate() {
-                        ui.row().w_fill().items_center().children(|ui| {
-                            ui.text(display).mono().text_sm();
-                            ui.spacer();
-                            if ui
-                                .button(format!("Remove password #{idx}"))
-                                .icon(IconName::Close)
-                                .ghost()
-                                .small()
-                                .icon_only()
-                                .tooltip(tip_remove)
-                                .clicked()
-                            {
-                                remove_idx = Some(idx);
-                            }
-                        });
+                ui.row().w_fill().gap(8).items_center().children(|ui| {
+                    ui.text_input(&mut app.vault_label_input)
+                        .placeholder(ph_label)
+                        .w_fill();
+                    if ui
+                        .button(lbl_add_session)
+                        .outline()
+                        .small()
+                        .disabled(app.vault_input.is_empty())
+                        .clicked()
+                    {
+                        add_session = true;
+                    }
+                    if ui
+                        .button(lbl_add_saved)
+                        .primary()
+                        .small()
+                        .disabled(app.vault_input.is_empty() || !can_persist)
+                        .clicked()
+                    {
+                        add_saved = true;
                     }
                 });
-            }
+            });
 
             ui.separator();
-            ui.row().w_fill().gap(8).children(|ui| {
+
+            ui.scroll().w_fill().h(230).children(|ui| {
+                ui.column().w_fill().pr(10).gap(10).children(|ui| {
+                    // Saved encrypted entries
+                    let saved_snapshot: Vec<(u64, String, Option<String>, bool, u64)> = app
+                        .vault
+                        .saved_entries()
+                        .iter()
+                        .map(|e| {
+                            let display = if app.vault_show_plain {
+                                e.secret.as_str().to_string()
+                            } else {
+                                "•".repeat(e.secret.chars().count().clamp(6, 16))
+                            };
+                            (e.id, display, e.label.clone(), e.enabled, e.use_count)
+                        })
+                        .collect();
+
+                    ui.row().w_fill().items_center().children(|ui| {
+                        ui.text(format!("{lbl_saved_title} ({})", saved_snapshot.len()))
+                            .font_medium()
+                            .text_sm();
+                    });
+                    if saved_snapshot.is_empty() {
+                        ui.text(lbl_empty).muted().text_sm();
+                    } else {
+                        for (idx, (id, display, label, enabled, use_count)) in
+                            saved_snapshot.into_iter().enumerate()
+                        {
+                            let mut checked = enabled;
+                            ui.row().w_fill().gap(6).items_center().children(|ui| {
+                                if ui.checkbox(&mut checked, display).changed() {
+                                    toggle_saved = Some((id, checked));
+                                }
+                                if let Some(lbl) = label {
+                                    ui.badge(lbl);
+                                }
+                                if use_count > 0 {
+                                    ui.text(if zh {
+                                        format!("· {use_count}次")
+                                    } else {
+                                        format!("· {use_count}x")
+                                    })
+                                    .muted()
+                                    .text_sm();
+                                }
+                                ui.spacer();
+                                if idx > 0
+                                    && ui
+                                        .button(format!("Pin saved password {id}"))
+                                        .icon(IconName::ArrowUp)
+                                        .ghost()
+                                        .small()
+                                        .icon_only()
+                                        .tooltip(tip_pin)
+                                        .clicked()
+                                {
+                                    pin_saved_id = Some(id);
+                                }
+                                if ui
+                                    .button(format!("Remove saved password {id}"))
+                                    .icon(IconName::Close)
+                                    .ghost()
+                                    .small()
+                                    .icon_only()
+                                    .tooltip(tip_remove)
+                                    .clicked()
+                                {
+                                    remove_saved_id = Some(id);
+                                }
+                            });
+                        }
+                    }
+
+                    ui.separator();
+
+                    // Session memory-only entries (never clone raw secrets into per-frame UI Vec)
+                    let session_items: Vec<String> = app
+                        .vault
+                        .session_iter()
+                        .map(|p| {
+                            if app.vault_show_plain {
+                                p.to_string()
+                            } else {
+                                "•".repeat(p.chars().count().clamp(6, 16))
+                            }
+                        })
+                        .collect();
+
+                    ui.row().w_fill().items_center().children(|ui| {
+                        ui.text(format!("{lbl_session_title} ({})", session_items.len()))
+                            .font_medium()
+                            .text_sm();
+                    });
+                    if session_items.is_empty() {
+                        ui.text(lbl_empty).muted().text_sm();
+                    } else {
+                        for (idx, display) in session_items.into_iter().enumerate() {
+                            ui.row().w_fill().gap(6).items_center().children(|ui| {
+                                ui.text(display).mono().text_sm();
+                                ui.spacer();
+                                if can_persist
+                                    && ui
+                                        .button(format!("Save session password #{idx}"))
+                                        .icon(IconName::Plus)
+                                        .ghost()
+                                        .small()
+                                        .icon_only()
+                                        .tooltip(tip_promote)
+                                        .clicked()
+                                {
+                                    promote_session_idx = Some(idx);
+                                }
+                                if ui
+                                    .button(format!("Remove password #{idx}"))
+                                    .icon(IconName::Close)
+                                    .ghost()
+                                    .small()
+                                    .icon_only()
+                                    .tooltip(tip_remove)
+                                    .clicked()
+                                {
+                                    remove_session_idx = Some(idx);
+                                }
+                            });
+                        }
+                    }
+                });
+            });
+
+            ui.separator();
+            ui.row().w_fill().gap(8).items_center().children(|ui| {
                 if ui
                     .button(if app.vault_show_plain {
                         lbl_hide
@@ -1372,8 +1573,16 @@ fn render_vault_dialog(app: &mut ZiplynApp, ui: &mut Ui<'_>) {
                 {
                     app.vault_show_plain = !app.vault_show_plain;
                 }
-                if !app.vault.is_empty() && ui.button(lbl_clear).ghost().small().clicked() {
-                    clear_all = true;
+                if app.vault.session_len() > 0
+                    && ui.button(lbl_clear_session).ghost().small().clicked()
+                {
+                    clear_session = true;
+                }
+                if app.vault.saved_len() > 0
+                    && can_persist
+                    && ui.button(lbl_clear_saved).ghost().small().clicked()
+                {
+                    want_clear_saved = true;
                 }
                 ui.spacer();
                 if ui.button(lbl_close).primary().small().clicked() {
@@ -1383,34 +1592,86 @@ fn render_vault_dialog(app: &mut ZiplynApp, ui: &mut Ui<'_>) {
         });
     });
 
-    if add_pw && !app.vault_input.is_empty() {
-        let pw = std::mem::take(&mut app.vault_input);
-        app.vault.add(&pw);
+    if add_session && !app.vault_input.is_empty() {
+        let pw = zeroize::Zeroizing::new(std::mem::take(&mut app.vault_input));
+        app.vault_label_input.clear();
+        app.vault.add_session(&pw);
+    } else if add_saved && !app.vault_input.is_empty() {
+        let pw = zeroize::Zeroizing::new(std::mem::take(&mut app.vault_input));
+        let label = std::mem::take(&mut app.vault_label_input);
+        app.vault_add_saved_async(pw, Some(label), false);
     }
-    if let Some(idx) = remove_idx {
-        app.vault.remove(idx);
+    if let Some(idx) = promote_session_idx {
+        if let Some(pw) = app.vault.session_get(idx).cloned() {
+            app.vault_add_saved_async(pw, None, false);
+        }
     }
-    if clear_all {
-        app.vault.clear();
+    if let Some((id, enabled)) = toggle_saved {
+        app.vault_set_saved_enabled_async(id, enabled);
     }
-    if want_close {
-        ui.close_dialog(DLG_VAULT);
+    if let Some(id) = pin_saved_id {
+        app.vault_move_saved_to_top_async(id);
+    }
+    if let Some(id) = remove_saved_id {
+        app.vault_remove_saved_async(id);
+    }
+    if let Some(idx) = remove_session_idx {
+        app.vault.remove_session(idx);
+    }
+    if clear_session {
+        app.vault.clear_session();
+    }
+    if want_clear_saved {
+        app.need_open_clear_saved_dialog = true;
+    }
+    if want_locate_file {
+        if let Some(path) = app.vault.vault_path() {
+            if let Err(err) = crate::platform::reveal_in_file_manager(path) {
+                app.push_toast(crate::app::ToastKind::Error, err, None);
+            }
+        }
+    }
+    if want_reset_corrupt {
+        app.vault_reset_corrupt_async();
+    }
+    if want_close || dismissed {
+        app.vault_show_plain = false;
+        crate::vault::zeroize_clear(&mut app.vault_input);
+        app.vault_label_input.clear();
+        if want_close {
+            ui.close_dialog(DLG_VAULT);
+        }
     }
 }
 
 fn render_password_dialog(app: &mut ZiplynApp, ui: &mut Ui<'_>) {
+    use crate::vault::PasswordSaveMode;
+
+    let zh = app.lang == Lang::ZhCn;
     let lbl_title = app.t("dlg_password");
-    let lbl_remember = app.t("pw_remember_session");
     let lbl_cancel = app.t("btn_cancel");
     let lbl_unlock = app.t("btn_unlock");
+    let lbl_try_saved = app.t("btn_try_saved");
     let ph_pw = app.t("ph_pw_enter");
+    let ph_label = app.t("ph_pw_label");
+
+    let mode_opts = [
+        (PasswordSaveMode::Once, app.t("pw_mode_once")),
+        (PasswordSaveMode::Session, app.t("pw_mode_session")),
+        (PasswordSaveMode::Permanent, app.t("pw_mode_permanent")),
+    ];
+    let can_persist = app.vault.can_persist();
+    let saved_available = app.vault.enabled_saved_len() + app.vault.session_len();
+    let show_try_saved = (!app.preferences.auto_try_saved_passwords || app.password_skipped_auto)
+        && saved_available > 0;
 
     let mut submit_pw = false;
+    let mut try_saved_clicked = false;
     let mut cancel_pw = ui.dialog_dismissed(DLG_PASSWORD);
     let prompt_msg = app.password_prompt_msg.clone();
 
     ui.dialog(DLG_PASSWORD).title(lbl_title).children(|ui| {
-        ui.column().w(380).gap(12).children(|ui| {
+        ui.column().w(410).gap(12).children(|ui| {
             ui.text(&prompt_msg).muted().text_sm();
             if ui
                 .text_input(&mut app.password_input)
@@ -1420,8 +1681,32 @@ fn render_password_dialog(app: &mut ZiplynApp, ui: &mut Ui<'_>) {
             {
                 submit_pw = true;
             }
-            ui.checkbox(&mut app.password_remember_session, lbl_remember);
-            ui.row().w_fill().gap(8).children(|ui| {
+            ui.select(&mut app.password_save_mode, &mode_opts);
+            if app.password_save_mode == PasswordSaveMode::Permanent {
+                if can_persist {
+                    ui.text_input(&mut app.password_label_input)
+                        .placeholder(ph_label)
+                        .w_fill();
+                } else {
+                    ui.text(if zh {
+                        "当前环境不支持系统密钥保护，将回退为仅本次会话记住。"
+                    } else {
+                        "System key protection is unavailable; will fall back to session memory."
+                    })
+                    .muted()
+                    .text_sm();
+                }
+            }
+            ui.row().w_fill().gap(8).items_center().children(|ui| {
+                if show_try_saved
+                    && ui
+                        .button(format!("{lbl_try_saved} ({saved_available})"))
+                        .outline()
+                        .small()
+                        .clicked()
+                {
+                    try_saved_clicked = true;
+                }
                 ui.spacer();
                 if ui.button(lbl_cancel).ghost().clicked() {
                     cancel_pw = true;
@@ -1438,22 +1723,40 @@ fn render_password_dialog(app: &mut ZiplynApp, ui: &mut Ui<'_>) {
         });
     });
 
-    if submit_pw && !app.password_input.is_empty() {
+    if try_saved_clicked {
         ui.close_dialog(DLG_PASSWORD);
-        let pw = std::mem::take(&mut app.password_input);
-        app.pending_save_password = if app.password_remember_session {
-            Some(pw.clone())
-        } else {
-            None
-        };
-        app.vault_tried_current.insert(pw.clone());
+        crate::vault::zeroize_clear(&mut app.password_input);
+        app.password_label_input.clear();
+        app.password_skipped_auto = false;
         if let Some(retry) = app.password_retry.take() {
-            app.dispatch_password_retry(retry, pw);
+            app.dispatch_password_retry_with_vault(retry);
+        }
+    } else if submit_pw && !app.password_input.is_empty() {
+        ui.close_dialog(DLG_PASSWORD);
+        let pw_plain = std::mem::take(&mut app.password_input);
+        let pw_z = zeroize::Zeroizing::new(pw_plain);
+        let raw_label = std::mem::take(&mut app.password_label_input);
+        let label = if raw_label.trim().is_empty() {
+            None
+        } else {
+            Some(raw_label)
+        };
+        let mode = app.password_save_mode;
+        // Persist the user's last save-mode choice for next time.
+        app.preferences.password_save_mode = mode;
+        app.pending_save_password = Some((pw_z.clone(), mode, label));
+        app.vault_tried_current.insert(pw_z.as_str().to_string());
+        app.force_saved_for_current_retry = false;
+        if let Some(retry) = app.password_retry.take() {
+            app.dispatch_password_retry(retry, pw_z.as_str().to_string());
         }
     } else if cancel_pw {
         ui.close_dialog(DLG_PASSWORD);
-        app.password_input.clear();
+        crate::vault::zeroize_clear(&mut app.password_input);
+        app.password_label_input.clear();
         app.password_retry = None;
+        app.password_skipped_auto = false;
+        app.clear_pending_save_password();
         app.vault_tried_current.clear();
     }
 }
@@ -1831,6 +2134,17 @@ fn render_alert_dialogs(app: &mut ZiplynApp, ui: &mut Ui<'_>) {
         app.start_remove_entries(entries);
     } else if ui.dialog_dismissed(DLG_REMOVE) {
         app.remove_confirm_entries.clear();
+    }
+
+    // 3b. Clear all saved encrypted vault passwords confirmation
+    if ui
+        .alert_dialog(DLG_CLEAR_SAVED, app.t("vault_clear_saved_title"))
+        .description(app.t("vault_clear_saved_desc"))
+        .confirm(app.t("vault_clear_saved"))
+        .danger()
+        .confirmed()
+    {
+        app.vault_clear_saved_async();
     }
 
     // 4. Add dropped files into open modifiable archive

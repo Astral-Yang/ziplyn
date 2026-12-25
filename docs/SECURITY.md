@@ -29,7 +29,7 @@
 
 | 严重度 | 风险项 | 源码位置 | 现状与问题 | 修复状态 / 计划 |
 |---|---|---|---|---|
-| **高** | **明文存储密码本** | `ui/main.js:546–575`（旧版） / `crates/ziplyn-desktop/src/platform.rs` | 旧版 WebView 将密码明文写入 `localStorage` | **已完成（P1）**：`ziplyn-desktop` 实现纯内存态 `SessionVault`（`zeroize::Zeroizing<String>`），严禁落盘，清空或退出即清零 |
+| **高** | **明文存储密码本** | `ui/main.js:546–575`（旧版） / `crates/ziplyn-desktop/src/vault.rs` | 旧版 WebView 将密码明文写入 `localStorage` | **已完成（P1/P3+）**：会话密码纯内存 `Zeroizing<String>`；可选永久保存至 `passwords.vault`（Windows DPAPI / macOS Keychain + AEAD / Linux Secret Service + AEAD，Encrypt-then-MAC，严禁明文落盘或硬编码密钥） |
 | **高** | **缺少 Zip Bomb / 资源耗尽防护** | `crates/ziplark-core/src/lib.rs`, `formats/*.rs` | 旧版无总解压字节、单文件字节与最大条目数上限 | **已完成（P1）**：新增 `ExtractLimits`（默认 64 GiB 总量 / 32 GiB 单文件 / 1,000,000 条目）与 `ExtractBudget` / `copy_watched_limited`，贯穿全 10 个归档后端并新增 `Error::ResourceLimit` |
 | **高** | **Windows Junction / Reparse Point 绕过风险** | `crates/ziplark-core/src/formats/mod.rs` | 旧版仅判断 `is_symlink()`，可能遗漏 NTFS Reparse Point | **已完成（P1）**：新增 `is_symlink_or_reparse()`，在 `#[cfg(windows)]` 检测 `FILE_ATTRIBUTE_REPARSE_POINT (0x0400)`，全面接入 `DestGuard`、`prepare_dir`、`prepare_leaf` |
 | **中** | **Windows 保留设备名与非法文件名未拦截** | `crates/ziplark-core/src/formats/mod.rs`, `formats/stream.rs` | 旧版未拦截 `CON`/`NUL`/`COM1`–`9`、NTFS ADS、控制字符，且 `stream.rs` 绕过 `DestGuard` | **已完成（P1）**：`safe_join` 跨平台拒绝控制字符、`:` (NTFS ADS)、尾随 `.`/` ` 及 Windows 保留设备名；`stream.rs` 全部经由 `DestGuard` 与 `ExtractBudget` |

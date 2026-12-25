@@ -33,7 +33,14 @@ objc2-uniform-type-identifiers = { version = "0.3.2", default-features = false, 
 
 [target.'cfg(windows)'.dependencies]
 winreg = "0.55"
-windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Storage_FileSystem", "Win32_System_Com", "Win32_UI_Shell", "Win32_UI_Shell_Common", "Win32_UI_WindowsAndMessaging"] }
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Security_Cryptography", "Win32_Storage_FileSystem", "Win32_System_Com", "Win32_UI_Shell", "Win32_UI_Shell_Common", "Win32_UI_WindowsAndMessaging"] }
+
+[target.'cfg(not(target_os = "windows"))'.dependencies]
+aes = "0.8"
+hmac = "0.12"
+sha2 = "0.10"
+getrandom = "0.3"
+subtle = "2.6"
 
 [build-dependencies]
 embed-resource = "3"
@@ -41,6 +48,11 @@ embed-resource = "3"
 [dev-dependencies]
 cpui-test = "0.4"
 zip = { version = "2.2", default-features = false, features = ["deflate"] }
+aes = "0.8"
+hmac = "0.12"
+sha2 = "0.10"
+getrandom = "0.3"
+subtle = "2.6"
 
 [target.'cfg(unix)'.dependencies]
 rustix = { version = "1", features = ["fs"] }

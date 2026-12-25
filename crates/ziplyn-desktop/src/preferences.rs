@@ -1,4 +1,5 @@
 use crate::i18n::Lang;
+use crate::vault::PasswordSaveMode;
 use cpui::{Appearance, Waker};
 use std::{
     fs,
@@ -35,6 +36,8 @@ pub struct Settings {
     pub create_archive_folder: bool,
     pub density: Density,
     pub assoc_protection_tip_shown: bool,
+    pub auto_try_saved_passwords: bool,
+    pub password_save_mode: PasswordSaveMode,
 }
 
 impl Default for Settings {
@@ -46,6 +49,8 @@ impl Default for Settings {
             create_archive_folder: true,
             density: Density::Standard,
             assoc_protection_tip_shown: false,
+            auto_try_saved_passwords: true,
+            password_save_mode: PasswordSaveMode::Session,
         }
     }
 }
@@ -140,6 +145,11 @@ impl Preferences {
                 assoc_protection_tip_shown: settings["assoc_protection_tip_shown"]
                     .as_bool()
                     .unwrap_or(defaults.assoc_protection_tip_shown),
+                auto_try_saved_passwords: settings["auto_try_saved_passwords"]
+                    .as_bool()
+                    .unwrap_or(defaults.auto_try_saved_passwords),
+                password_save_mode: serde_json::from_value(settings["password_save_mode"].clone())
+                    .unwrap_or(defaults.password_save_mode),
             },
         }
     }
@@ -213,6 +223,12 @@ fn save_changes(file: &Path, before: Preferences, after: Preferences) -> io::Res
     }
     if old.density != new.density {
         latest.settings.density = new.density;
+    }
+    if old.auto_try_saved_passwords != new.auto_try_saved_passwords {
+        latest.settings.auto_try_saved_passwords = new.auto_try_saved_passwords;
+    }
+    if old.password_save_mode != new.password_save_mode {
+        latest.settings.password_save_mode = new.password_save_mode;
     }
     latest.save(file)
 }
@@ -314,6 +330,8 @@ mod tests {
                 create_archive_folder: false,
                 density: Density::Compact,
                 assoc_protection_tip_shown: true,
+                auto_try_saved_passwords: false,
+                password_save_mode: PasswordSaveMode::Permanent,
             },
         };
         prefs.save(&file).unwrap();
@@ -336,6 +354,8 @@ mod tests {
         assert!(old.settings.create_archive_folder);
         assert!(!old.settings.assoc_protection_tip_shown);
         assert_eq!(old.settings.density, Density::Standard);
+        assert!(old.settings.auto_try_saved_passwords);
+        assert_eq!(old.settings.password_save_mode, PasswordSaveMode::Session);
     }
 
     #[test]
@@ -343,11 +363,14 @@ mod tests {
         let prefs = Preferences::parse(
             br#"{"settings":{
             "double_click_smart_extract":"true","density":"unknown",
+            "password_save_mode":"invalid","auto_try_saved_passwords":"yes",
             "open_after_extract":false,"auto_close_progress":true
         }}"#,
         );
         assert!(!prefs.settings.double_click_smart_extract);
         assert_eq!(prefs.settings.density, Density::Standard);
+        assert!(prefs.settings.auto_try_saved_passwords);
+        assert_eq!(prefs.settings.password_save_mode, PasswordSaveMode::Session);
         assert!(!prefs.settings.open_after_extract);
         assert!(prefs.settings.auto_close_progress);
     }

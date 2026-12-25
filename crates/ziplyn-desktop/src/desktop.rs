@@ -183,7 +183,7 @@ pub struct ZiplynDesktop {
     refresh: Option<std::sync::mpsc::Receiver<std::io::Result<Preferences>>>,
     focused: Option<Window>,
     shared_lang: Lang,
-    shared_vault_snapshot: Vec<String>,
+    shared_vault_snapshot: crate::vault::VaultSnapshot,
 }
 
 impl ZiplynDesktop {
@@ -225,8 +225,10 @@ impl ZiplynDesktop {
         main_app.preferences = settings;
         main_app.set_lang(lang);
         main_app.set_appearance(appearance);
+        main_app.start_vault_init();
         let shared_appearance = main_app.appearance();
         let shared_lang = main_app.lang();
+        let shared_vault_snapshot = main_app.vault_snapshot();
 
         let mut windows = HashMap::new();
         windows.insert(Window::MAIN, main_app);
@@ -249,7 +251,7 @@ impl ZiplynDesktop {
             refresh: None,
             focused: None,
             shared_lang,
-            shared_vault_snapshot: Vec::new(),
+            shared_vault_snapshot,
         }
     }
 
@@ -265,6 +267,16 @@ impl ZiplynDesktop {
         self.windows.get_mut(&window)
     }
 
+    fn restore_window_vault(&self, state: &mut ZiplynApp) {
+        state.sync_vault_snapshot(&self.shared_vault_snapshot);
+        if matches!(
+            self.shared_vault_snapshot.backend,
+            crate::vault::VaultBackendStatus::Initializing
+        ) {
+            state.start_vault_init();
+        }
+    }
+
     fn alloc_window(&mut self, initial: Option<PathBuf>) -> (Window, Options) {
         let id = self.next_window_id;
         self.next_window_id += 1;
@@ -274,7 +286,7 @@ impl ZiplynDesktop {
         state.preferences = self.shared_settings;
         state.set_appearance(self.shared_appearance);
         state.set_lang(self.shared_lang);
-        state.sync_session_passwords(&self.shared_vault_snapshot);
+        self.restore_window_vault(&mut state);
         self.windows.insert(win, state);
         (
             win,
@@ -297,7 +309,7 @@ impl ZiplynDesktop {
                 state.preferences = self.shared_settings;
                 state.set_appearance(self.shared_appearance);
                 state.set_lang(self.shared_lang);
-                state.sync_session_passwords(&self.shared_vault_snapshot);
+                self.restore_window_vault(&mut state);
                 self.windows.insert(Window::MAIN, state);
                 self.pending_open_windows.insert(Window::MAIN);
                 self.pending_bring_to_front.insert(Window::MAIN, true);
@@ -468,7 +480,7 @@ impl ZiplynDesktop {
         let lang_changed = src.lang() != self.shared_lang;
         let settings_changed = src.preferences != self.shared_settings;
         self.shared_settings = src.preferences;
-        let src_pws = src.session_passwords();
+        let src_pws = src.vault_snapshot();
         let vault_changed = src_pws != self.shared_vault_snapshot;
 
         if app_changed {
@@ -532,7 +544,7 @@ impl ZiplynDesktop {
                     state.preferences = self.shared_settings;
                 }
                 if vault_changed {
-                    state.sync_session_passwords(&self.shared_vault_snapshot);
+                    state.sync_vault_snapshot(&self.shared_vault_snapshot);
                 }
             }
         }
@@ -585,7 +597,7 @@ impl App for ZiplynDesktop {
             state.preferences = self.shared_settings;
             state.set_appearance(self.shared_appearance);
             state.set_lang(self.shared_lang);
-            state.sync_session_passwords(&self.shared_vault_snapshot);
+            self.restore_window_vault(&mut state);
             self.windows.insert(Window::MAIN, state);
             self.pending_open_windows.insert(Window::MAIN);
             app.open_window(

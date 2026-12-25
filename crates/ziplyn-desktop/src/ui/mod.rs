@@ -41,6 +41,7 @@ pub const SHEET_SETTINGS: &str = "ziplyn-sheet-settings";
 pub const DLG_EXTERNAL: &str = "ziplyn-external";
 pub const DLG_PASSWORD: &str = "ziplyn-dlg-password";
 pub const DLG_VAULT: &str = "ziplyn-dlg-vault";
+pub const DLG_CLEAR_SAVED: &str = "ziplyn-dlg-clear-saved";
 pub const DLG_GREP: &str = "ziplyn-dlg-grep";
 pub const DLG_DIFF: &str = "ziplyn-dlg-diff";
 pub const DLG_HASH: &str = "ziplyn-dlg-hash";
@@ -57,6 +58,7 @@ pub fn any_modal_open(ui: &Ui<'_>) -> bool {
         DLG_PASSWORD,
         DLG_EXTERNAL,
         DLG_VAULT,
+        DLG_CLEAR_SAVED,
         DLG_GREP,
         DLG_DIFF,
         DLG_HASH,
@@ -121,7 +123,7 @@ pub fn render_header(app: &mut ZiplynApp, ui: &mut Ui<'_>) {
     let can_modify = app.can_modify_current();
     let selected_count = app.archive.as_ref().map_or(0, |a| a.tree.selected_count());
     let has_parent = !app.archive_stack.is_empty();
-    let vault_count = app.vault.len();
+    let vault_count = app.vault.total_len();
     let compact = ui.window_size().0 < 780.0;
 
     let lbl_browse = app.t("mode_browse");
@@ -389,6 +391,12 @@ pub fn render_header(app: &mut ZiplynApp, ui: &mut Ui<'_>) {
     });
     ui.separator();
 
+    let focus_now = ui.window_focused();
+    if focus_now && !app.vault_focused_prev {
+        app.request_vault_reload_if_changed();
+    }
+    app.vault_focused_prev = focus_now;
+
     if want_parent {
         app.go_to_parent_archive();
     } else if want_new_window {
@@ -457,6 +465,7 @@ pub fn render_header(app: &mut ZiplynApp, ui: &mut Ui<'_>) {
     } else if want_close {
         app.close_archive();
     } else if want_vault {
+        app.request_vault_reload_if_changed();
         app.need_open_vault_dialog = true;
     } else if want_settings {
         app.integration_action(crate::integration::Action::Query);
@@ -627,6 +636,7 @@ pub fn render_status_bar(app: &mut ZiplynApp, ui: &mut Ui<'_>) {
     let has_last_out = app.last_output_path.is_some();
 
     let mut cancel_clicked = false;
+    let mut skip_auto_clicked = false;
     let mut reveal_clicked = false;
 
     ui.separator();
@@ -639,44 +649,81 @@ pub fn render_status_bar(app: &mut ZiplynApp, ui: &mut Ui<'_>) {
         .bg(t.surface)
         .children(|ui| {
             if let Some(task) = &app.active_task {
-                ui.text(task.kind.label(app.lang)).text_sm().font_medium();
-                let fraction = task.progress.as_ref().and_then(crate::quick::fraction);
-                ui.progress(fraction).w(160);
-
-                if let Some(p) = &task.progress {
-                    let detail = if p.entries_total > 0 {
-                        format!(
-                            "{} · {}/{} · {}",
-                            short_path(&p.current_path, 40),
-                            p.entries_done,
-                            p.entries_total,
-                            fmt_bytes(p.bytes_done)
-                        )
-                    } else if p.bytes_done > 0 {
-                        format!(
-                            "{} · {}",
-                            short_path(&p.current_path, 40),
-                            fmt_bytes(p.bytes_done)
-                        )
-                    } else {
-                        short_path(&p.current_path, 44)
+                if let Some((idx, total, ref label)) = task.trying_password {
+                    let zh = app.lang == crate::i18n::Lang::ZhCn;
+                    let text = match (label.as_deref(), zh) {
+                        (Some(lbl), true) => format!("正在尝试已保存密码 ({idx}/{total}) · {lbl}"),
+                        (None, true) => format!("正在尝试已保存密码 ({idx}/{total})…"),
+                        (Some(lbl), false) => {
+                            format!("Trying saved password ({idx}/{total}) · {lbl}")
+                        }
+                        (None, false) => format!("Trying saved password ({idx}/{total})…"),
                     };
-                    ui.text(detail).muted().text_sm().tabular_nums(true);
-                }
+                    ui.text(text).text_sm().font_medium();
+                    ui.progress(Some(idx as f64 / total.max(1) as f64)).w(140);
+                    ui.spacer();
+                    if ui
+                        .button(app.t("btn_manual_pw"))
+                        .outline()
+                        .small()
+                        .disabled(task.cancelling)
+                        .clicked()
+                    {
+                        skip_auto_clicked = true;
+                    }
+                    if ui
+                        .button(if task.cancelling {
+                            lbl_stopping
+                        } else {
+                            lbl_cancel
+                        })
+                        .outline()
+                        .small()
+                        .disabled(task.cancelling)
+                        .clicked()
+                    {
+                        cancel_clicked = true;
+                    }
+                } else {
+                    ui.text(task.kind.label(app.lang)).text_sm().font_medium();
+                    let fraction = task.progress.as_ref().and_then(crate::quick::fraction);
+                    ui.progress(fraction).w(160);
 
-                ui.spacer();
-                if ui
-                    .button(if task.cancelling {
-                        lbl_stopping
-                    } else {
-                        lbl_cancel
-                    })
-                    .outline()
-                    .small()
-                    .disabled(task.cancelling)
-                    .clicked()
-                {
-                    cancel_clicked = true;
+                    if let Some(p) = &task.progress {
+                        let detail = if p.entries_total > 0 {
+                            format!(
+                                "{} · {}/{} · {}",
+                                short_path(&p.current_path, 40),
+                                p.entries_done,
+                                p.entries_total,
+                                fmt_bytes(p.bytes_done)
+                            )
+                        } else if p.bytes_done > 0 {
+                            format!(
+                                "{} · {}",
+                                short_path(&p.current_path, 40),
+                                fmt_bytes(p.bytes_done)
+                            )
+                        } else {
+                            short_path(&p.current_path, 44)
+                        };
+                        ui.text(detail).muted().text_sm().tabular_nums(true);
+                    }
+
+                    ui.spacer();
+                    if ui
+                        .button(if task.cancelling {
+                            lbl_stopping
+                        } else {
+                            lbl_cancel
+                        })
+                        .outline()
+                        .small()
+                        .disabled(task.cancelling)
+                        .clicked()
+                    {
+                        cancel_clicked = true;
+                    }
                 }
             } else {
                 let status = match app.mode {
@@ -719,6 +766,11 @@ pub fn render_status_bar(app: &mut ZiplynApp, ui: &mut Ui<'_>) {
             }
         });
 
+    if skip_auto_clicked {
+        if let Some(task) = &mut app.active_task {
+            task.request_skip_auto_password();
+        }
+    }
     if cancel_clicked {
         if let Some(task) = &mut app.active_task {
             task.request_cancel();

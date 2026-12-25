@@ -5,24 +5,210 @@
 
 use crate::preview::{NestedTempDir, StagedDragDir};
 use crate::tree::ArchiveTree;
+use crate::vault::VaultCandidate;
 use cpui::Waker;
-use std::path::PathBuf;
+use std::fmt;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
+use zeroize::Zeroizing;
 use ziplark_core::{
     add as core_add, convert as core_convert, diff as core_diff, extract as core_extract,
-    grep as core_grep, hash as core_hash, list as core_list, remove as core_remove,
-    rename as core_rename, test as core_test, ArchiveInfo, ConvertOptions, ConvertReport,
-    CreateOptions, DiffOptions, DiffReport, Error, ExtractLimits, ExtractOptions, ExtractReport,
-    Format, GrepOptions, GrepReport, HashAlgorithm, HashOptions, HashReport, Level, ListOptions,
-    MatchMode, Progress, RemoveOptions, RemoveReport, RenameOptions, RenameReport, TestReport,
+    grep as core_grep, hash as core_hash, list as core_list, read_entry as core_read_entry,
+    remove as core_remove, rename as core_rename, test as core_test, ArchiveInfo, ConvertOptions,
+    ConvertReport, CreateOptions, DiffOptions, DiffReport, Error, ExtractLimits, ExtractOptions,
+    ExtractReport, Format, GrepOptions, GrepReport, HashAlgorithm, HashOptions, HashReport, Level,
+    ListOptions, MatchMode, Progress, RemoveOptions, RemoveReport, RenameOptions, RenameReport,
+    TestReport,
 };
 
 /// Minimum interval between forwarded progress events.
 pub(crate) const PROGRESS_INTERVAL: Duration = Duration::from_millis(50);
+
+/// Delay before surfacing `TryingPassword` progress so fast hits stay invisible.
+pub(crate) const TRY_PASSWORD_SHOW_DELAY: Duration = Duration::from_millis(200);
+
+/// Secret wrapper that redacts its contents in `Debug` output and zeroizes on drop.
+#[derive(Clone)]
+pub struct RedactedSecret(pub Zeroizing<String>);
+
+impl fmt::Debug for RedactedSecret {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("<redacted>")
+    }
+}
+
+/// Candidate password plan consumed by the next spawned task.
+#[derive(Debug, Clone, Default)]
+pub struct PasswordPlan {
+    pub try_none_first: bool,
+    pub candidates: Vec<VaultCandidate>,
+}
+
+/// Result of running a background operation across a candidate password list.
+pub(crate) enum CandidateRunOutcome<T> {
+    Ok(T, Option<(Zeroizing<String>, Option<u64>)>),
+    PasswordExhausted {
+        bad_password: bool,
+        tried_count: usize,
+    },
+    Err(Error),
+}
+
+/// Execute `op` across `candidates` on a worker thread, stopping immediately on any
+/// non-password error, cancellation, or `skip_auto` signal.
+pub(crate) fn run_with_candidates<T, F>(
+    id: u64,
+    plan: PasswordPlan,
+    cancel: &AtomicBool,
+    skip_auto: &AtomicBool,
+    tx: &Sender<TaskEvent>,
+    waker: &Option<Waker>,
+    mut op: F,
+) -> CandidateRunOutcome<T>
+where
+    F: FnMut(Option<String>) -> ziplark_core::Result<T>,
+{
+    if cancel.load(Ordering::Relaxed) {
+        return CandidateRunOutcome::Err(Error::Cancelled);
+    }
+    if plan.candidates.is_empty() {
+        return match op(None) {
+            Ok(val) => CandidateRunOutcome::Ok(val, None),
+            Err(err @ (Error::PasswordRequired | Error::BadPassword)) => {
+                CandidateRunOutcome::PasswordExhausted {
+                    bad_password: matches!(err, Error::BadPassword),
+                    tried_count: 0,
+                }
+            }
+            Err(err) => CandidateRunOutcome::Err(err),
+        };
+    }
+
+    if plan.try_none_first {
+        match op(None) {
+            Ok(val) => return CandidateRunOutcome::Ok(val, None),
+            Err(Error::PasswordRequired | Error::BadPassword) => {
+                // Fall through to candidate passwords.
+            }
+            Err(err) => return CandidateRunOutcome::Err(err),
+        }
+    }
+
+    let started = Instant::now();
+    let mut last_notice: Option<Instant> = None;
+    let total = plan.candidates.len();
+    let mut tried = 0usize;
+    let mut saw_bad = false;
+
+    for (idx, candidate) in plan.candidates.into_iter().enumerate() {
+        if cancel.load(Ordering::Relaxed) {
+            return CandidateRunOutcome::Err(Error::Cancelled);
+        }
+        if skip_auto.load(Ordering::Relaxed) {
+            return CandidateRunOutcome::PasswordExhausted {
+                bad_password: saw_bad,
+                tried_count: tried,
+            };
+        }
+        if started.elapsed() >= TRY_PASSWORD_SHOW_DELAY
+            && last_notice.is_none_or(|t| t.elapsed() >= PROGRESS_INTERVAL)
+        {
+            last_notice = Some(Instant::now());
+            send_and_wake(
+                tx,
+                waker,
+                TaskEvent::TryingPassword {
+                    id,
+                    index: idx + 1,
+                    total,
+                    label: candidate.label.clone(),
+                },
+            );
+        }
+        tried += 1;
+        match op(Some(candidate.secret.as_str().to_string())) {
+            Ok(val) => {
+                return CandidateRunOutcome::Ok(val, Some((candidate.secret, candidate.saved_id)));
+            }
+            Err(Error::PasswordRequired) => continue,
+            Err(Error::BadPassword) => {
+                saw_bad = true;
+                continue;
+            }
+            Err(err) => return CandidateRunOutcome::Err(err),
+        }
+    }
+
+    CandidateRunOutcome::PasswordExhausted {
+        bad_password: saw_bad,
+        tried_count: tried,
+    }
+}
+
+/// Lightweight password probe before heavy extraction so wrong passwords avoid
+/// repeatedly touching the destination directory or extracting large payloads.
+///
+/// Checks `cancel` / `skip_auto` before each `ziplark-core` call. Note that
+/// `ziplark-core::read_entry` does not yet support mid-stream cancellation inside
+/// solid 7z/RAR blocks; for archives whose smallest encrypted entry exceeds 4 MiB,
+/// we probe only the first 64 KiB (enough for ZIP/7z header/block verification
+/// without buffering a large payload in memory).
+pub(crate) fn probe_archive_password(
+    archive: &Path,
+    password: &Option<String>,
+    encoding: &Option<String>,
+    cancel: &AtomicBool,
+    skip_auto: &AtomicBool,
+) -> ziplark_core::Result<()> {
+    if cancel.load(Ordering::Relaxed) {
+        return Err(Error::Cancelled);
+    }
+    if skip_auto.load(Ordering::Relaxed) {
+        return Err(Error::PasswordRequired);
+    }
+    let info = core_list(
+        archive,
+        &ListOptions {
+            password: password.clone(),
+            encoding: encoding.clone(),
+        },
+    )?;
+    if cancel.load(Ordering::Relaxed) {
+        return Err(Error::Cancelled);
+    }
+    if skip_auto.load(Ordering::Relaxed) {
+        return Err(Error::PasswordRequired);
+    }
+    const MAX_FULL_PROBE_BYTES: u64 = 4 * 1024 * 1024;
+    const LARGE_HEAD_PROBE_BYTES: u64 = 64 * 1024;
+    if let Some(sample) = info
+        .entries
+        .iter()
+        .filter(|e| !e.is_dir && e.encrypted)
+        .min_by_key(|e| e.size)
+    {
+        let max_bytes = if sample.size <= MAX_FULL_PROBE_BYTES {
+            MAX_FULL_PROBE_BYTES
+        } else {
+            LARGE_HEAD_PROBE_BYTES
+        };
+        let _ = core_read_entry(
+            archive,
+            &sample.path,
+            &ziplark_core::ReadOptions {
+                password: password.clone(),
+                encoding: encoding.clone(),
+                max_bytes,
+                offset: 0,
+            },
+        )?;
+    }
+    Ok(())
+}
 
 /// High-level category of a running background task.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -168,6 +354,23 @@ pub enum TaskEvent {
         id: u64,
         progress: Progress,
     },
+    TryingPassword {
+        id: u64,
+        index: usize,
+        total: usize,
+        label: Option<String>,
+    },
+    PasswordMatched {
+        id: u64,
+        secret: RedactedSecret,
+        saved_id: Option<u64>,
+    },
+    PasswordExhausted {
+        id: u64,
+        kind: TaskKind,
+        bad_password: bool,
+        tried_count: usize,
+    },
     Opened {
         id: u64,
         info: Box<ArchiveInfo>,
@@ -250,8 +453,10 @@ pub struct ActiveTask {
     pub kind: TaskKind,
     pub label: String,
     pub cancel: Arc<AtomicBool>,
+    pub skip_auto_password: Arc<AtomicBool>,
     pub cancelling: bool,
     pub progress: Option<Progress>,
+    pub trying_password: Option<(usize, usize, Option<String>)>,
     pub started_at: Instant,
 }
 
@@ -259,6 +464,10 @@ impl ActiveTask {
     pub fn request_cancel(&mut self) {
         self.cancelling = true;
         self.cancel.store(true, Ordering::SeqCst);
+    }
+
+    pub fn request_skip_auto_password(&mut self) {
+        self.skip_auto_password.store(true, Ordering::SeqCst);
     }
 }
 
@@ -270,6 +479,7 @@ pub struct TaskRunner {
     tx: Sender<TaskEvent>,
     rx: Receiver<TaskEvent>,
     pub(crate) waker: Option<Waker>,
+    pending_password_plan: Option<PasswordPlan>,
 }
 
 impl Default for TaskRunner {
@@ -288,7 +498,12 @@ impl TaskRunner {
             tx,
             rx,
             waker: None,
+            pending_password_plan: None,
         }
+    }
+
+    pub fn set_password_plan(&mut self, plan: PasswordPlan) {
+        self.pending_password_plan = Some(plan);
     }
 
     pub fn set_waker(&mut self, waker: Waker) {
@@ -316,16 +531,36 @@ impl TaskRunner {
         let id = self.next_id;
         self.next_id += 1;
         let cancel = Arc::new(AtomicBool::new(false));
+        let skip_auto_password = Arc::new(AtomicBool::new(false));
         let task = ActiveTask {
             id,
             kind,
             label: label.into(),
             cancel: Arc::clone(&cancel),
+            skip_auto_password,
             cancelling: false,
             progress: None,
+            trying_password: None,
             started_at: Instant::now(),
         };
         (task, cancel, self.tx.clone(), self.waker.clone())
+    }
+
+    fn take_password_plan(&mut self, explicit: Option<String>) -> PasswordPlan {
+        if let Some(plan) = self.pending_password_plan.take() {
+            return plan;
+        }
+        match clean_opt(explicit) {
+            Some(pw) => PasswordPlan {
+                try_none_first: false,
+                candidates: vec![VaultCandidate {
+                    secret: Zeroizing::new(pw),
+                    saved_id: None,
+                    label: None,
+                }],
+            },
+            None => PasswordPlan::default(),
+        }
     }
 
     pub fn spawn_open(
@@ -340,33 +575,49 @@ impl TaskRunner {
                 .and_then(|n| n.to_str())
                 .unwrap_or("archive")
         );
-        let (task, _cancel, tx, waker) = self.alloc_task(TaskKind::Open, label);
+        let (task, cancel, tx, waker) = self.alloc_task(TaskKind::Open, label);
         let id = task.id;
-        let clean_pw = clean_opt(password);
+        let skip_auto = Arc::clone(&task.skip_auto_password);
+        let plan = self.take_password_plan(password);
         let clean_enc = clean_encoding(encoding);
 
         thread::spawn(move || {
-            let res = core_list(
-                &path,
-                &ListOptions {
-                    password: clean_pw.clone(),
-                    encoding: clean_enc.clone(),
-                },
-            );
-            let event = match res {
-                Ok(info) => {
+            let mut matched_pw: Option<String> = None;
+            let outcome = run_with_candidates(id, plan, &cancel, &skip_auto, &tx, &waker, |pw| {
+                let info = core_list(
+                    &path,
+                    &ListOptions {
+                        password: pw.clone(),
+                        encoding: clean_enc.clone(),
+                    },
+                )?;
+                matched_pw = pw;
+                Ok(info)
+            });
+            let event = match outcome {
+                CandidateRunOutcome::Ok(info, matched) => {
+                    send_matched(&tx, &waker, id, matched);
                     let tree = ArchiveTree::from_entries(&info.entries);
                     TaskEvent::Opened {
                         id,
                         info: Box::new(info),
                         tree: Box::new(tree),
-                        password: clean_pw,
+                        password: matched_pw,
                         encoding: clean_enc,
                         nested_session: None,
                         nested_label: None,
                     }
                 }
-                Err(err) => map_task_error(id, TaskKind::Open, err),
+                CandidateRunOutcome::PasswordExhausted {
+                    bad_password,
+                    tried_count,
+                } => TaskEvent::PasswordExhausted {
+                    id,
+                    kind: TaskKind::Open,
+                    bad_password,
+                    tried_count,
+                },
+                CandidateRunOutcome::Err(err) => map_task_error(id, TaskKind::Open, err),
             };
             send_and_wake(&tx, &waker, event);
         });
@@ -385,44 +636,57 @@ impl TaskRunner {
         let (task, cancel, tx, waker) =
             self.alloc_task(TaskKind::OpenNested, format!("Opening {entry_path}…"));
         let id = task.id;
-        let clean_pw = clean_opt(password);
+        let skip_auto = Arc::clone(&task.skip_auto_password);
+        let plan = self.take_password_plan(password);
         let clean_enc = clean_encoding(encoding);
 
         thread::spawn(move || {
-            let mut last_sent: Option<Instant> = None;
-            let mut on_progress = |p: Progress| -> bool {
-                if cancel.load(Ordering::Relaxed) {
-                    return false;
-                }
-                if last_sent.is_none_or(|t| t.elapsed() >= PROGRESS_INTERVAL) {
-                    last_sent = Some(Instant::now());
-                    send_and_wake(&tx, &waker, TaskEvent::Progress { id, progress: p });
-                }
-                true
-            };
-            let run = || -> ziplark_core::Result<(NestedTempDir, ArchiveInfo, ArchiveTree)> {
+            let outcome = run_with_candidates(id, plan, &cancel, &skip_auto, &tx, &waker, |pw| {
+                let mut last_sent: Option<Instant> = None;
+                let mut on_progress = |p: Progress| -> bool {
+                    if cancel.load(Ordering::Relaxed) {
+                        return false;
+                    }
+                    if last_sent.is_none_or(|t| t.elapsed() >= PROGRESS_INTERVAL) {
+                        last_sent = Some(Instant::now());
+                        send_and_wake(&tx, &waker, TaskEvent::Progress { id, progress: p });
+                    }
+                    true
+                };
                 let session = NestedTempDir::extract_entry(
                     &parent_archive,
                     &entry_path,
-                    clean_pw,
-                    clean_enc,
+                    pw,
+                    clean_enc.clone(),
                     Some(&mut on_progress),
                 )?;
                 let info = core_list(session.file_path(), &ListOptions::default())?;
                 let tree = ArchiveTree::from_entries(&info.entries);
                 Ok((session, info, tree))
-            };
-            let event = match run() {
-                Ok((session, info, tree)) => TaskEvent::Opened {
+            });
+            let event = match outcome {
+                CandidateRunOutcome::Ok((session, info, tree), matched) => {
+                    send_matched(&tx, &waker, id, matched);
+                    TaskEvent::Opened {
+                        id,
+                        info: Box::new(info),
+                        tree: Box::new(tree),
+                        password: None,
+                        encoding: None,
+                        nested_session: Some(session),
+                        nested_label: Some(entry_path),
+                    }
+                }
+                CandidateRunOutcome::PasswordExhausted {
+                    bad_password,
+                    tried_count,
+                } => TaskEvent::PasswordExhausted {
                     id,
-                    info: Box::new(info),
-                    tree: Box::new(tree),
-                    password: None,
-                    encoding: None,
-                    nested_session: Some(session),
-                    nested_label: Some(entry_path),
+                    kind: TaskKind::OpenNested,
+                    bad_password,
+                    tried_count,
                 },
-                Err(err) => map_task_error(id, TaskKind::OpenNested, err),
+                CandidateRunOutcome::Err(err) => map_task_error(id, TaskKind::OpenNested, err),
             };
             send_and_wake(&tx, &waker, event);
         });
@@ -440,39 +704,60 @@ impl TaskRunner {
         };
         let (task, cancel, tx, waker) = self.alloc_task(TaskKind::Extract, label);
         let id = task.id;
+        let skip_auto = Arc::clone(&task.skip_auto_password);
+        let plan = self.take_password_plan(req.password.clone());
+        let probe_multi = plan.candidates.len() > 1;
+        let clean_enc = clean_encoding(req.encoding);
 
         thread::spawn(move || {
-            let opts = ExtractOptions {
-                password: clean_opt(req.password),
-                dest: req.dest,
-                overwrite: req.overwrite,
-                include: req.include,
-                match_mode: if req.exact {
-                    MatchMode::Exact
-                } else {
-                    MatchMode::Auto
+            let outcome = run_with_candidates(id, plan, &cancel, &skip_auto, &tx, &waker, |pw| {
+                if probe_multi && pw.is_some() {
+                    probe_archive_password(&req.archive, &pw, &clean_enc, &cancel, &skip_auto)?;
+                }
+                let opts = ExtractOptions {
+                    password: pw,
+                    dest: req.dest.clone(),
+                    overwrite: req.overwrite,
+                    include: req.include.clone(),
+                    match_mode: if req.exact {
+                        MatchMode::Exact
+                    } else {
+                        MatchMode::Auto
+                    },
+                    keep_broken: req.keep_broken,
+                    smart: req.smart,
+                    encoding: clean_enc.clone(),
+                    limits: ExtractLimits::default(),
+                };
+                let mut last_sent: Option<Instant> = None;
+                let mut on_progress = |p: Progress| -> bool {
+                    if cancel.load(Ordering::Relaxed) {
+                        return false;
+                    }
+                    if last_sent.is_none_or(|t| t.elapsed() >= PROGRESS_INTERVAL) {
+                        last_sent = Some(Instant::now());
+                        send_and_wake(&tx, &waker, TaskEvent::Progress { id, progress: p });
+                    }
+                    true
+                };
+                core_extract(&req.archive, &opts, Some(&mut on_progress))
+            });
+
+            let event = match outcome {
+                CandidateRunOutcome::Ok(report, matched) => {
+                    send_matched(&tx, &waker, id, matched);
+                    TaskEvent::Extracted { id, report }
+                }
+                CandidateRunOutcome::PasswordExhausted {
+                    bad_password,
+                    tried_count,
+                } => TaskEvent::PasswordExhausted {
+                    id,
+                    kind: TaskKind::Extract,
+                    bad_password,
+                    tried_count,
                 },
-                keep_broken: req.keep_broken,
-                smart: req.smart,
-                encoding: clean_encoding(req.encoding),
-                limits: ExtractLimits::default(),
-            };
-
-            let mut last_sent: Option<Instant> = None;
-            let mut on_progress = |p: Progress| -> bool {
-                if cancel.load(Ordering::Relaxed) {
-                    return false;
-                }
-                if last_sent.is_none_or(|t| t.elapsed() >= PROGRESS_INTERVAL) {
-                    last_sent = Some(Instant::now());
-                    send_and_wake(&tx, &waker, TaskEvent::Progress { id, progress: p });
-                }
-                true
-            };
-
-            let event = match core_extract(&req.archive, &opts, Some(&mut on_progress)) {
-                Ok(report) => TaskEvent::Extracted { id, report },
-                Err(err) => map_task_error(id, TaskKind::Extract, err),
+                CandidateRunOutcome::Err(err) => map_task_error(id, TaskKind::Extract, err),
             };
             send_and_wake(&tx, &waker, event);
         });
@@ -490,21 +775,27 @@ impl TaskRunner {
         let (task, cancel, tx, waker) =
             self.alloc_task(TaskKind::ExtractHere, TaskKind::ExtractHere.default_label());
         let id = task.id;
-        let clean_pw = clean_opt(password);
+        let skip_auto = Arc::clone(&task.skip_auto_password);
+        let plan = self.take_password_plan(password);
+        let probe_multi = plan.candidates.len() > 1;
         let clean_enc = clean_encoding(encoding);
 
         thread::spawn(move || {
-            let run = || -> ziplark_core::Result<ExtractReport> {
-                let parent = archive
-                    .parent()
-                    .filter(|p| !p.as_os_str().is_empty())
-                    .unwrap_or_else(|| std::path::Path::new("."));
+            let parent = archive
+                .parent()
+                .filter(|p| !p.as_os_str().is_empty())
+                .unwrap_or_else(|| std::path::Path::new("."))
+                .to_path_buf();
+            let outcome = run_with_candidates(id, plan, &cancel, &skip_auto, &tx, &waker, |pw| {
+                if probe_multi && pw.is_some() {
+                    probe_archive_password(&archive, &pw, &clean_enc, &cancel, &skip_auto)?;
+                }
                 let opts = ExtractOptions {
-                    password: clean_pw,
-                    encoding: clean_enc,
+                    password: pw,
+                    encoding: clean_enc.clone(),
                     keep_broken,
                     smart: true,
-                    ..ExtractOptions::new(parent)
+                    ..ExtractOptions::new(&parent)
                 };
                 let mut last_sent: Option<Instant> = None;
                 let mut on_progress = |p: Progress| -> bool {
@@ -523,11 +814,23 @@ impl TaskRunner {
                     Some(&mut on_progress),
                     &cancel,
                 )
-            };
+            });
 
-            let event = match run() {
-                Ok(report) => TaskEvent::Extracted { id, report },
-                Err(err) => map_task_error(id, TaskKind::ExtractHere, err),
+            let event = match outcome {
+                CandidateRunOutcome::Ok(report, matched) => {
+                    send_matched(&tx, &waker, id, matched);
+                    TaskEvent::Extracted { id, report }
+                }
+                CandidateRunOutcome::PasswordExhausted {
+                    bad_password,
+                    tried_count,
+                } => TaskEvent::PasswordExhausted {
+                    id,
+                    kind: TaskKind::ExtractHere,
+                    bad_password,
+                    tried_count,
+                },
+                CandidateRunOutcome::Err(err) => map_task_error(id, TaskKind::ExtractHere, err),
             };
             send_and_wake(&tx, &waker, event);
         });
@@ -544,32 +847,48 @@ impl TaskRunner {
         let (task, cancel, tx, waker) =
             self.alloc_task(TaskKind::Verify, TaskKind::Verify.default_label());
         let id = task.id;
-        let clean_pw = clean_opt(password);
+        let skip_auto = Arc::clone(&task.skip_auto_password);
+        let plan = self.take_password_plan(password);
         let clean_enc = clean_encoding(encoding);
 
         thread::spawn(move || {
-            let mut last_sent: Option<Instant> = None;
-            let mut on_progress = |p: Progress| -> bool {
-                if cancel.load(Ordering::Relaxed) {
-                    return false;
-                }
-                if last_sent.is_none_or(|t| t.elapsed() >= PROGRESS_INTERVAL) {
-                    last_sent = Some(Instant::now());
-                    send_and_wake(&tx, &waker, TaskEvent::Progress { id, progress: p });
-                }
-                true
-            };
+            let outcome = run_with_candidates(id, plan, &cancel, &skip_auto, &tx, &waker, |pw| {
+                let mut last_sent: Option<Instant> = None;
+                let mut on_progress = |p: Progress| -> bool {
+                    if cancel.load(Ordering::Relaxed) {
+                        return false;
+                    }
+                    if last_sent.is_none_or(|t| t.elapsed() >= PROGRESS_INTERVAL) {
+                        last_sent = Some(Instant::now());
+                        send_and_wake(&tx, &waker, TaskEvent::Progress { id, progress: p });
+                    }
+                    true
+                };
+                core_test(
+                    &archive,
+                    &ListOptions {
+                        password: pw,
+                        encoding: clean_enc.clone(),
+                    },
+                    Some(&mut on_progress),
+                )
+            });
 
-            let event = match core_test(
-                &archive,
-                &ListOptions {
-                    password: clean_pw,
-                    encoding: clean_enc,
+            let event = match outcome {
+                CandidateRunOutcome::Ok(report, matched) => {
+                    send_matched(&tx, &waker, id, matched);
+                    TaskEvent::Verified { id, report }
+                }
+                CandidateRunOutcome::PasswordExhausted {
+                    bad_password,
+                    tried_count,
+                } => TaskEvent::PasswordExhausted {
+                    id,
+                    kind: TaskKind::Verify,
+                    bad_password,
+                    tried_count,
                 },
-                Some(&mut on_progress),
-            ) {
-                Ok(report) => TaskEvent::Verified { id, report },
-                Err(err) => map_task_error(id, TaskKind::Verify, err),
+                CandidateRunOutcome::Err(err) => map_task_error(id, TaskKind::Verify, err),
             };
             send_and_wake(&tx, &waker, event);
         });
@@ -605,39 +924,56 @@ impl TaskRunner {
         let (task, cancel, tx, waker) =
             self.alloc_task(TaskKind::Add, TaskKind::Add.default_label());
         let id = task.id;
+        let skip_auto = Arc::clone(&task.skip_auto_password);
+        let plan = self.take_password_plan(password);
 
         thread::spawn(move || {
-            let opts = CreateOptions {
-                format,
-                level: Level::Default,
-                password: clean_opt(password),
-                split_size: None,
-            };
-            let mut last_sent: Option<Instant> = None;
-            let mut on_progress = |p: Progress| -> bool {
-                if cancel.load(Ordering::Relaxed) {
-                    return false;
+            let outcome = run_with_candidates(id, plan, &cancel, &skip_auto, &tx, &waker, |pw| {
+                let opts = CreateOptions {
+                    format,
+                    level: Level::Default,
+                    password: pw,
+                    split_size: None,
+                };
+                let mut last_sent: Option<Instant> = None;
+                let mut on_progress = |p: Progress| -> bool {
+                    if cancel.load(Ordering::Relaxed) {
+                        return false;
+                    }
+                    if last_sent.is_none_or(|t| t.elapsed() >= PROGRESS_INTERVAL) {
+                        last_sent = Some(Instant::now());
+                        send_and_wake(&tx, &waker, TaskEvent::Progress { id, progress: p });
+                    }
+                    true
+                };
+                core_add(&archive, &inputs, &opts, Some(&mut on_progress))
+            });
+            let event = match outcome {
+                CandidateRunOutcome::Ok(rep, matched) => {
+                    send_matched(&tx, &waker, id, matched);
+                    TaskEvent::Modified {
+                        id,
+                        summary: format!(
+                            "Added {} {} to archive",
+                            rep.entries_added,
+                            if rep.entries_added == 1 {
+                                "entry"
+                            } else {
+                                "entries"
+                            }
+                        ),
+                    }
                 }
-                if last_sent.is_none_or(|t| t.elapsed() >= PROGRESS_INTERVAL) {
-                    last_sent = Some(Instant::now());
-                    send_and_wake(&tx, &waker, TaskEvent::Progress { id, progress: p });
-                }
-                true
-            };
-            let event = match core_add(&archive, &inputs, &opts, Some(&mut on_progress)) {
-                Ok(rep) => TaskEvent::Modified {
+                CandidateRunOutcome::PasswordExhausted {
+                    bad_password,
+                    tried_count,
+                } => TaskEvent::PasswordExhausted {
                     id,
-                    summary: format!(
-                        "Added {} {} to archive",
-                        rep.entries_added,
-                        if rep.entries_added == 1 {
-                            "entry"
-                        } else {
-                            "entries"
-                        }
-                    ),
+                    kind: TaskKind::Add,
+                    bad_password,
+                    tried_count,
                 },
-                Err(err) => map_task_error(id, TaskKind::Add, err),
+                CandidateRunOutcome::Err(err) => map_task_error(id, TaskKind::Add, err),
             };
             send_and_wake(&tx, &waker, event);
         });
@@ -654,42 +990,62 @@ impl TaskRunner {
         let (task, cancel, tx, waker) =
             self.alloc_task(TaskKind::Remove, TaskKind::Remove.default_label());
         let id = task.id;
+        let skip_auto = Arc::clone(&task.skip_auto_password);
+        let plan = self.take_password_plan(password);
 
         thread::spawn(move || {
-            let opts = RemoveOptions {
-                password: clean_opt(password),
-                include: entries,
-                match_mode: MatchMode::Exact,
-                level: Level::Default,
-            };
-            let mut last_sent: Option<Instant> = None;
-            let mut on_progress = |p: Progress| -> bool {
-                if cancel.load(Ordering::Relaxed) {
-                    return false;
+            let outcome = run_with_candidates(id, plan, &cancel, &skip_auto, &tx, &waker, |pw| {
+                let opts = RemoveOptions {
+                    password: pw,
+                    include: entries.clone(),
+                    match_mode: MatchMode::Exact,
+                    level: Level::Default,
+                };
+                let mut last_sent: Option<Instant> = None;
+                let mut on_progress = |p: Progress| -> bool {
+                    if cancel.load(Ordering::Relaxed) {
+                        return false;
+                    }
+                    if last_sent.is_none_or(|t| t.elapsed() >= PROGRESS_INTERVAL) {
+                        last_sent = Some(Instant::now());
+                        send_and_wake(&tx, &waker, TaskEvent::Progress { id, progress: p });
+                    }
+                    true
+                };
+                core_remove(&archive, &opts, Some(&mut on_progress))
+            });
+            let event = match outcome {
+                CandidateRunOutcome::Ok(
+                    RemoveReport {
+                        entries_removed,
+                        entries_remaining,
+                        ..
+                    },
+                    matched,
+                ) => {
+                    send_matched(&tx, &waker, id, matched);
+                    TaskEvent::Modified {
+                        id,
+                        summary: format!(
+                            "Removed {entries_removed} {} ({entries_remaining} remaining)",
+                            if entries_removed == 1 {
+                                "entry"
+                            } else {
+                                "entries"
+                            }
+                        ),
+                    }
                 }
-                if last_sent.is_none_or(|t| t.elapsed() >= PROGRESS_INTERVAL) {
-                    last_sent = Some(Instant::now());
-                    send_and_wake(&tx, &waker, TaskEvent::Progress { id, progress: p });
-                }
-                true
-            };
-            let event = match core_remove(&archive, &opts, Some(&mut on_progress)) {
-                Ok(RemoveReport {
-                    entries_removed,
-                    entries_remaining,
-                    ..
-                }) => TaskEvent::Modified {
+                CandidateRunOutcome::PasswordExhausted {
+                    bad_password,
+                    tried_count,
+                } => TaskEvent::PasswordExhausted {
                     id,
-                    summary: format!(
-                        "Removed {entries_removed} {} ({entries_remaining} remaining)",
-                        if entries_removed == 1 {
-                            "entry"
-                        } else {
-                            "entries"
-                        }
-                    ),
+                    kind: TaskKind::Remove,
+                    bad_password,
+                    tried_count,
                 },
-                Err(err) => map_task_error(id, TaskKind::Remove, err),
+                CandidateRunOutcome::Err(err) => map_task_error(id, TaskKind::Remove, err),
             };
             send_and_wake(&tx, &waker, event);
         });
@@ -707,29 +1063,46 @@ impl TaskRunner {
         let (task, cancel, tx, waker) =
             self.alloc_task(TaskKind::Rename, TaskKind::Rename.default_label());
         let id = task.id;
+        let skip_auto = Arc::clone(&task.skip_auto_password);
+        let plan = self.take_password_plan(password);
 
         thread::spawn(move || {
-            let opts = RenameOptions {
-                password: clean_opt(password),
-                level: Level::Default,
-            };
-            let mut last_sent: Option<Instant> = None;
-            let mut on_progress = |p: Progress| -> bool {
-                if cancel.load(Ordering::Relaxed) {
-                    return false;
+            let outcome = run_with_candidates(id, plan, &cancel, &skip_auto, &tx, &waker, |pw| {
+                let opts = RenameOptions {
+                    password: pw,
+                    level: Level::Default,
+                };
+                let mut last_sent: Option<Instant> = None;
+                let mut on_progress = |p: Progress| -> bool {
+                    if cancel.load(Ordering::Relaxed) {
+                        return false;
+                    }
+                    if last_sent.is_none_or(|t| t.elapsed() >= PROGRESS_INTERVAL) {
+                        last_sent = Some(Instant::now());
+                        send_and_wake(&tx, &waker, TaskEvent::Progress { id, progress: p });
+                    }
+                    true
+                };
+                core_rename(&archive, &from, &to, &opts, Some(&mut on_progress))
+            });
+            let event = match outcome {
+                CandidateRunOutcome::Ok(RenameReport { from, to, .. }, matched) => {
+                    send_matched(&tx, &waker, id, matched);
+                    TaskEvent::Modified {
+                        id,
+                        summary: format!("Renamed '{from}' → '{to}'"),
+                    }
                 }
-                if last_sent.is_none_or(|t| t.elapsed() >= PROGRESS_INTERVAL) {
-                    last_sent = Some(Instant::now());
-                    send_and_wake(&tx, &waker, TaskEvent::Progress { id, progress: p });
-                }
-                true
-            };
-            let event = match core_rename(&archive, &from, &to, &opts, Some(&mut on_progress)) {
-                Ok(RenameReport { from, to, .. }) => TaskEvent::Modified {
+                CandidateRunOutcome::PasswordExhausted {
+                    bad_password,
+                    tried_count,
+                } => TaskEvent::PasswordExhausted {
                     id,
-                    summary: format!("Renamed '{from}' → '{to}'"),
+                    kind: TaskKind::Rename,
+                    bad_password,
+                    tried_count,
                 },
-                Err(err) => map_task_error(id, TaskKind::Rename, err),
+                CandidateRunOutcome::Err(err) => map_task_error(id, TaskKind::Rename, err),
             };
             send_and_wake(&tx, &waker, event);
         });
@@ -748,31 +1121,48 @@ impl TaskRunner {
         let (task, cancel, tx, waker) =
             self.alloc_task(TaskKind::Convert, TaskKind::Convert.default_label());
         let id = task.id;
+        let skip_auto = Arc::clone(&task.skip_auto_password);
+        let plan = self.take_password_plan(read_password);
 
         thread::spawn(move || {
-            let opts = ConvertOptions {
-                read_password: clean_opt(read_password),
-                create: CreateOptions {
-                    format,
-                    level,
-                    password: None,
-                    split_size: None,
+            let outcome = run_with_candidates(id, plan, &cancel, &skip_auto, &tx, &waker, |pw| {
+                let opts = ConvertOptions {
+                    read_password: pw,
+                    create: CreateOptions {
+                        format,
+                        level,
+                        password: None,
+                        split_size: None,
+                    },
+                };
+                let mut last_sent: Option<Instant> = None;
+                let mut on_progress = |p: Progress| -> bool {
+                    if cancel.load(Ordering::Relaxed) {
+                        return false;
+                    }
+                    if last_sent.is_none_or(|t| t.elapsed() >= PROGRESS_INTERVAL) {
+                        last_sent = Some(Instant::now());
+                        send_and_wake(&tx, &waker, TaskEvent::Progress { id, progress: p });
+                    }
+                    true
+                };
+                core_convert(&source, &output, &opts, Some(&mut on_progress))
+            });
+            let event = match outcome {
+                CandidateRunOutcome::Ok(report, matched) => {
+                    send_matched(&tx, &waker, id, matched);
+                    TaskEvent::Converted { id, report }
+                }
+                CandidateRunOutcome::PasswordExhausted {
+                    bad_password,
+                    tried_count,
+                } => TaskEvent::PasswordExhausted {
+                    id,
+                    kind: TaskKind::Convert,
+                    bad_password,
+                    tried_count,
                 },
-            };
-            let mut last_sent: Option<Instant> = None;
-            let mut on_progress = |p: Progress| -> bool {
-                if cancel.load(Ordering::Relaxed) {
-                    return false;
-                }
-                if last_sent.is_none_or(|t| t.elapsed() >= PROGRESS_INTERVAL) {
-                    last_sent = Some(Instant::now());
-                    send_and_wake(&tx, &waker, TaskEvent::Progress { id, progress: p });
-                }
-                true
-            };
-            let event = match core_convert(&source, &output, &opts, Some(&mut on_progress)) {
-                Ok(report) => TaskEvent::Converted { id, report },
-                Err(err) => map_task_error(id, TaskKind::Convert, err),
+                CandidateRunOutcome::Err(err) => map_task_error(id, TaskKind::Convert, err),
             };
             send_and_wake(&tx, &waker, event);
         });
@@ -790,27 +1180,44 @@ impl TaskRunner {
         let (task, cancel, tx, waker) =
             self.alloc_task(TaskKind::Grep, format!("Searching \"{pattern}\"…"));
         let id = task.id;
+        let skip_auto = Arc::clone(&task.skip_auto_password);
+        let plan = self.take_password_plan(password);
 
         thread::spawn(move || {
-            let opts = GrepOptions {
-                password: clean_opt(password),
-                case_insensitive,
-                ..GrepOptions::default()
-            };
-            let mut last_sent: Option<Instant> = None;
-            let mut on_progress = |p: Progress| -> bool {
-                if cancel.load(Ordering::Relaxed) {
-                    return false;
+            let outcome = run_with_candidates(id, plan, &cancel, &skip_auto, &tx, &waker, |pw| {
+                let opts = GrepOptions {
+                    password: pw,
+                    case_insensitive,
+                    ..GrepOptions::default()
+                };
+                let mut last_sent: Option<Instant> = None;
+                let mut on_progress = |p: Progress| -> bool {
+                    if cancel.load(Ordering::Relaxed) {
+                        return false;
+                    }
+                    if last_sent.is_none_or(|t| t.elapsed() >= PROGRESS_INTERVAL) {
+                        last_sent = Some(Instant::now());
+                        send_and_wake(&tx, &waker, TaskEvent::Progress { id, progress: p });
+                    }
+                    true
+                };
+                core_grep(&archive, &pattern, &opts, Some(&mut on_progress))
+            });
+            let event = match outcome {
+                CandidateRunOutcome::Ok(report, matched) => {
+                    send_matched(&tx, &waker, id, matched);
+                    TaskEvent::Grepped { id, report }
                 }
-                if last_sent.is_none_or(|t| t.elapsed() >= PROGRESS_INTERVAL) {
-                    last_sent = Some(Instant::now());
-                    send_and_wake(&tx, &waker, TaskEvent::Progress { id, progress: p });
-                }
-                true
-            };
-            let event = match core_grep(&archive, &pattern, &opts, Some(&mut on_progress)) {
-                Ok(report) => TaskEvent::Grepped { id, report },
-                Err(err) => map_task_error(id, TaskKind::Grep, err),
+                CandidateRunOutcome::PasswordExhausted {
+                    bad_password,
+                    tried_count,
+                } => TaskEvent::PasswordExhausted {
+                    id,
+                    kind: TaskKind::Grep,
+                    bad_password,
+                    tried_count,
+                },
+                CandidateRunOutcome::Err(err) => map_task_error(id, TaskKind::Grep, err),
             };
             send_and_wake(&tx, &waker, event);
         });
@@ -871,28 +1278,45 @@ impl TaskRunner {
             format!("Computing {} checksums…", algorithm.label().to_uppercase()),
         );
         let id = task.id;
+        let skip_auto = Arc::clone(&task.skip_auto_password);
+        let plan = self.take_password_plan(password);
 
         thread::spawn(move || {
-            let opts = HashOptions {
-                password: clean_opt(password),
-                algorithm,
-                include: Vec::new(),
-                match_mode: MatchMode::Auto,
-            };
-            let mut last_sent: Option<Instant> = None;
-            let mut on_progress = |p: Progress| -> bool {
-                if cancel.load(Ordering::Relaxed) {
-                    return false;
+            let outcome = run_with_candidates(id, plan, &cancel, &skip_auto, &tx, &waker, |pw| {
+                let opts = HashOptions {
+                    password: pw,
+                    algorithm,
+                    include: Vec::new(),
+                    match_mode: MatchMode::Auto,
+                };
+                let mut last_sent: Option<Instant> = None;
+                let mut on_progress = |p: Progress| -> bool {
+                    if cancel.load(Ordering::Relaxed) {
+                        return false;
+                    }
+                    if last_sent.is_none_or(|t| t.elapsed() >= PROGRESS_INTERVAL) {
+                        last_sent = Some(Instant::now());
+                        send_and_wake(&tx, &waker, TaskEvent::Progress { id, progress: p });
+                    }
+                    true
+                };
+                core_hash(&archive, &opts, Some(&mut on_progress))
+            });
+            let event = match outcome {
+                CandidateRunOutcome::Ok(report, matched) => {
+                    send_matched(&tx, &waker, id, matched);
+                    TaskEvent::Hashed { id, report }
                 }
-                if last_sent.is_none_or(|t| t.elapsed() >= PROGRESS_INTERVAL) {
-                    last_sent = Some(Instant::now());
-                    send_and_wake(&tx, &waker, TaskEvent::Progress { id, progress: p });
-                }
-                true
-            };
-            let event = match core_hash(&archive, &opts, Some(&mut on_progress)) {
-                Ok(report) => TaskEvent::Hashed { id, report },
-                Err(err) => map_task_error(id, TaskKind::Hash, err),
+                CandidateRunOutcome::PasswordExhausted {
+                    bad_password,
+                    tried_count,
+                } => TaskEvent::PasswordExhausted {
+                    id,
+                    kind: TaskKind::Hash,
+                    bad_password,
+                    tried_count,
+                },
+                CandidateRunOutcome::Err(err) => map_task_error(id, TaskKind::Hash, err),
             };
             send_and_wake(&tx, &waker, event);
         });
@@ -911,54 +1335,76 @@ impl TaskRunner {
         let kind = TaskKind::OpenFile;
         let (task, cancel, tx, waker) = self.alloc_task(kind, kind.default_label());
         let id = task.id;
+        let skip_auto = Arc::clone(&task.skip_auto_password);
+        let plan = self.take_password_plan(password);
         #[cfg(test)]
         let mock = self.mock_open.clone();
         thread::spawn(move || {
-            let mut last_sent: Option<Instant> = None;
-            let mut progress = |p| {
-                if cancel.load(Ordering::Relaxed) {
-                    return false;
-                }
-                if last_sent.is_none_or(|t| t.elapsed() >= PROGRESS_INTERVAL) {
-                    last_sent = Some(Instant::now());
-                    send_and_wake(&tx, &waker, TaskEvent::Progress { id, progress: p });
-                }
-                true
-            };
-            #[cfg(test)]
-            let dir = match &mock {
-                Some((root, _)) => crate::external::prepare_in(root, size),
-                None => crate::external::prepare(size),
-            };
-            #[cfg(not(test))]
-            let dir = crate::external::prepare(size);
-            let result = dir
-                .and_then(|dir| {
+            let outcome = run_with_candidates(id, plan, &cancel, &skip_auto, &tx, &waker, |pw| {
+                let mut last_sent: Option<Instant> = None;
+                let mut progress = |p| {
+                    if cancel.load(Ordering::Relaxed) {
+                        return false;
+                    }
+                    if last_sent.is_none_or(|t| t.elapsed() >= PROGRESS_INTERVAL) {
+                        last_sent = Some(Instant::now());
+                        send_and_wake(&tx, &waker, TaskEvent::Progress { id, progress: p });
+                    }
+                    true
+                };
+                #[cfg(test)]
+                let dir = match &mock {
+                    Some((root, _)) => crate::external::prepare_in(root, size),
+                    None => crate::external::prepare(size),
+                };
+                #[cfg(not(test))]
+                let dir = crate::external::prepare(size);
+                dir.and_then(|dir| {
                     NestedTempDir::extract_in(
                         dir,
                         &archive,
                         &entry,
-                        password,
-                        encoding,
+                        pw,
+                        encoding.clone(),
                         Some(&mut progress),
                     )
                 })
-                .and_then(|session| {
-                    if cancel.load(Ordering::Relaxed) {
-                        return Err(Error::Cancelled);
+            });
+            let event = match outcome {
+                CandidateRunOutcome::Ok(session, matched) => {
+                    send_matched(&tx, &waker, id, matched);
+                    let open_res = if cancel.load(Ordering::Relaxed) {
+                        Err(Error::Cancelled)
+                    } else {
+                        #[cfg(test)]
+                        if let Some((_, mtx)) = mock {
+                            crate::external::dispatch(session, |path| {
+                                mtx.send(path.to_owned()).unwrap();
+                                Ok(())
+                            })
+                        } else {
+                            crate::external::dispatch(session, crate::platform::open_document)
+                        }
+                        #[cfg(not(test))]
+                        {
+                            crate::external::dispatch(session, crate::platform::open_document)
+                        }
+                    };
+                    match open_res {
+                        Ok(()) => TaskEvent::FileOpened { id },
+                        Err(error) => map_task_error(id, kind, error),
                     }
-                    #[cfg(test)]
-                    if let Some((_, tx)) = mock {
-                        return crate::external::dispatch(session, |path| {
-                            tx.send(path.to_owned()).unwrap();
-                            Ok(())
-                        });
-                    }
-                    crate::external::dispatch(session, crate::platform::open_document)
-                });
-            let event = match result {
-                Ok(()) => TaskEvent::FileOpened { id },
-                Err(error) => map_task_error(id, kind, error),
+                }
+                CandidateRunOutcome::PasswordExhausted {
+                    bad_password,
+                    tried_count,
+                } => TaskEvent::PasswordExhausted {
+                    id,
+                    kind,
+                    bad_password,
+                    tried_count,
+                },
+                CandidateRunOutcome::Err(error) => map_task_error(id, kind, error),
             };
             send_and_wake(&tx, &waker, event);
         });
@@ -979,33 +1425,51 @@ impl TaskRunner {
             TaskKind::StageDragOut.default_label(),
         );
         let id = task.id;
+        let skip_auto = Arc::clone(&task.skip_auto_password);
+        let plan = self.take_password_plan(password);
+        let clean_enc = clean_encoding(encoding);
         let signature = entries.clone();
 
         thread::spawn(move || {
-            let mut last_sent: Option<Instant> = None;
-            let mut on_progress = |p: Progress| -> bool {
-                if cancel.load(Ordering::Relaxed) {
-                    return false;
+            let outcome = run_with_candidates(id, plan, &cancel, &skip_auto, &tx, &waker, |pw| {
+                let mut last_sent: Option<Instant> = None;
+                let mut on_progress = |p: Progress| -> bool {
+                    if cancel.load(Ordering::Relaxed) {
+                        return false;
+                    }
+                    if last_sent.is_none_or(|t| t.elapsed() >= PROGRESS_INTERVAL) {
+                        last_sent = Some(Instant::now());
+                        send_and_wake(&tx, &waker, TaskEvent::Progress { id, progress: p });
+                    }
+                    true
+                };
+                StagedDragDir::extract_entries(
+                    &archive,
+                    &entries,
+                    pw,
+                    clean_enc.clone(),
+                    Some(&mut on_progress),
+                )
+            });
+            let event = match outcome {
+                CandidateRunOutcome::Ok(staged, matched) => {
+                    send_matched(&tx, &waker, id, matched);
+                    TaskEvent::DragStaged {
+                        id,
+                        staged,
+                        signature,
+                    }
                 }
-                if last_sent.is_none_or(|t| t.elapsed() >= PROGRESS_INTERVAL) {
-                    last_sent = Some(Instant::now());
-                    send_and_wake(&tx, &waker, TaskEvent::Progress { id, progress: p });
-                }
-                true
-            };
-            let event = match StagedDragDir::extract_entries(
-                &archive,
-                &entries,
-                clean_opt(password),
-                clean_encoding(encoding),
-                Some(&mut on_progress),
-            ) {
-                Ok(staged) => TaskEvent::DragStaged {
+                CandidateRunOutcome::PasswordExhausted {
+                    bad_password,
+                    tried_count,
+                } => TaskEvent::PasswordExhausted {
                     id,
-                    staged,
-                    signature,
+                    kind: TaskKind::StageDragOut,
+                    bad_password,
+                    tried_count,
                 },
-                Err(err) => map_task_error(id, TaskKind::StageDragOut, err),
+                CandidateRunOutcome::Err(err) => map_task_error(id, TaskKind::StageDragOut, err),
             };
             send_and_wake(&tx, &waker, event);
         });
@@ -1039,6 +1503,25 @@ pub(crate) fn map_task_error(id: u64, kind: TaskKind, err: Error) -> TaskEvent {
             kind,
             error: TaskError::from_core(other),
         },
+    }
+}
+
+pub(crate) fn send_matched(
+    tx: &Sender<TaskEvent>,
+    waker: &Option<Waker>,
+    id: u64,
+    matched: Option<(Zeroizing<String>, Option<u64>)>,
+) {
+    if let Some((secret, saved_id)) = matched {
+        send_and_wake(
+            tx,
+            waker,
+            TaskEvent::PasswordMatched {
+                id,
+                secret: RedactedSecret(secret),
+                saved_id,
+            },
+        );
     }
 }
 
@@ -1431,5 +1914,164 @@ mod tests {
             }
         }
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn background_candidate_loop_matches_and_respects_skip_and_non_password_errors() {
+        let (tx, rx) = mpsc::channel();
+        let cancel = AtomicBool::new(false);
+        let skip = AtomicBool::new(false);
+        let plan = PasswordPlan {
+            try_none_first: true,
+            candidates: vec![
+                VaultCandidate {
+                    secret: Zeroizing::new("wrong-1".into()),
+                    saved_id: Some(1),
+                    label: None,
+                },
+                VaultCandidate {
+                    secret: Zeroizing::new("right-pw".into()),
+                    saved_id: Some(2),
+                    label: Some("Team".into()),
+                },
+            ],
+        };
+        let mut attempts = Vec::new();
+        let out = run_with_candidates(7, plan, &cancel, &skip, &tx, &None, |pw| {
+            attempts.push(pw.clone());
+            match pw.as_deref() {
+                None => Err(Error::PasswordRequired),
+                Some("right-pw") => Ok(42),
+                Some(_) => Err(Error::BadPassword),
+            }
+        });
+        assert_eq!(
+            attempts,
+            vec![None, Some("wrong-1".into()), Some("right-pw".into())]
+        );
+        match out {
+            CandidateRunOutcome::Ok(42, Some((secret, Some(2)))) => {
+                assert_eq!(secret.as_str(), "right-pw");
+            }
+            _ => panic!("expected Ok with matched saved_id 2"),
+        }
+
+        // Skip stops auto-trying immediately and returns PasswordExhausted.
+        let skip_now = AtomicBool::new(true);
+        let plan2 = PasswordPlan {
+            try_none_first: false,
+            candidates: vec![VaultCandidate {
+                secret: Zeroizing::new("never-tried".into()),
+                saved_id: Some(1),
+                label: None,
+            }],
+        };
+        let out2: CandidateRunOutcome<()> =
+            run_with_candidates(8, plan2, &cancel, &skip_now, &tx, &None, |_| {
+                panic!("should not attempt after skip_auto is set");
+            });
+        assert!(matches!(
+            out2,
+            CandidateRunOutcome::PasswordExhausted { tried_count: 0, .. }
+        ));
+
+        // Non-password errors abort immediately instead of trying more candidates.
+        let plan3 = PasswordPlan {
+            try_none_first: false,
+            candidates: vec![
+                VaultCandidate {
+                    secret: Zeroizing::new("a".into()),
+                    saved_id: None,
+                    label: None,
+                },
+                VaultCandidate {
+                    secret: Zeroizing::new("b".into()),
+                    saved_id: None,
+                    label: None,
+                },
+            ],
+        };
+        let mut calls = 0;
+        let out3: CandidateRunOutcome<()> =
+            run_with_candidates(9, plan3, &cancel, &skip, &tx, &None, |_| {
+                calls += 1;
+                Err(Error::ResourceLimit("zip bomb".into()))
+            });
+        assert_eq!(calls, 1);
+        assert!(matches!(
+            out3,
+            CandidateRunOutcome::Err(Error::ResourceLimit(_))
+        ));
+        drop(rx);
+    }
+
+    #[test]
+    fn extract_auto_tries_candidates_and_emits_password_matched() {
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("secret.txt");
+        fs::write(&src, b"ziplyn-secret-payload").unwrap();
+        let archive = dir.path().join("enc.zip");
+        let opts = CreateOptions {
+            format: Format::Zip,
+            level: Level::Default,
+            password: Some("MatchMe#2026".into()),
+            split_size: None,
+        };
+        ziplark_core::create(&archive, &[src], &opts, None).unwrap();
+
+        let dest = dir.path().join("out");
+        let mut runner = TaskRunner::new();
+        runner.set_password_plan(PasswordPlan {
+            try_none_first: true,
+            candidates: vec![
+                VaultCandidate {
+                    secret: Zeroizing::new("wrong-first".into()),
+                    saved_id: Some(10),
+                    label: None,
+                },
+                VaultCandidate {
+                    secret: Zeroizing::new("MatchMe#2026".into()),
+                    saved_id: Some(20),
+                    label: Some("VaultItem".into()),
+                },
+            ],
+        });
+        let _task = runner.spawn_extract(ExtractRequest {
+            archive,
+            dest: dest.clone(),
+            password: None,
+            encoding: None,
+            overwrite: true,
+            include: Vec::new(),
+            exact: false,
+            keep_broken: false,
+            smart: false,
+        });
+
+        let mut matched_id = None;
+        let mut extracted = false;
+        for _ in 0..300 {
+            for ev in runner.drain_events() {
+                match ev {
+                    TaskEvent::PasswordMatched { saved_id, .. } => matched_id = saved_id,
+                    TaskEvent::Extracted { report, .. } => {
+                        assert_eq!(report.files_written, 1);
+                        extracted = true;
+                    }
+                    other @ TaskEvent::Failed { .. } => panic!("unexpected failure: {other:?}"),
+                    _ => {}
+                }
+            }
+            if extracted {
+                break;
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert!(extracted, "expected Extracted event");
+        assert_eq!(matched_id, Some(20));
+        assert_eq!(
+            fs::read(dest.join("secret.txt")).unwrap(),
+            b"ziplyn-secret-payload"
+        );
     }
 }

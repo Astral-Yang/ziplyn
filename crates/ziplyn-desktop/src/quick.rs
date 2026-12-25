@@ -6,17 +6,23 @@ use crate::{
     platform::reveal_in_file_manager,
     preferences::Preferences,
     task::{
-        map_task_error, send_and_wake, ActiveTask, TaskEvent, TaskKind, TaskRunner,
+        map_task_error, probe_archive_password, run_with_candidates, send_and_wake, send_matched,
+        ActiveTask, CandidateRunOutcome, PasswordPlan, TaskEvent, TaskKind, TaskRunner,
         PROGRESS_INTERVAL,
     },
+    vault::{zeroize_clear, PasswordSaveMode, PasswordVault, VaultCandidate, VaultWorker},
 };
 use cpui::{App, AppControl, FileDialog, FileDialogOutcome, Ui, Window};
 use std::{
     ffi::OsString,
     path::{Path, PathBuf},
-    sync::atomic::{AtomicBool, Ordering},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc,
+    },
     time::Instant,
 };
+use zeroize::Zeroizing;
 use ziplark_core::{self as core, Error, ExtractOptions, Progress};
 
 const FILE_DLG_EXTRACT_TO: &str = "ziplyn-quick-extract-to";
@@ -83,6 +89,8 @@ pub fn run(mode: Mode, paths: Vec<PathBuf>) -> Result<(), cpui::Error> {
     let Preferences {
         lang, appearance, ..
     } = prefs;
+    let vault = PasswordVault::load_default_blocking();
+    let vault_worker = VaultWorker::new();
     let initial = paths
         .first()
         .and_then(|p| p.parent())
@@ -129,6 +137,12 @@ pub fn run(mode: Mode, paths: Vec<PathBuf>) -> Result<(), cpui::Error> {
                 ..JobOptions::default()
             },
             dialog_cancelled: false,
+            vault,
+            vault_worker,
+            pw_state: QuickPasswordState {
+                save_mode: prefs.settings.password_save_mode,
+                ..QuickPasswordState::default()
+            },
         },
     )
 }
@@ -206,6 +220,7 @@ fn extract_explicit(
     archive: &Path,
     target: &Path,
     named: bool,
+    password: Option<String>,
     cancel: &AtomicBool,
     progress: core::ProgressFn<'_>,
 ) -> core::Result<PathBuf> {
@@ -218,7 +233,11 @@ fn extract_explicit(
         .tempdir_in(target)?;
     let out = stage.path().join("contents");
     std::fs::create_dir(&out)?;
-    core::extract(archive, &ExtractOptions::new(&out), Some(progress))?;
+    let opts = ExtractOptions {
+        password,
+        ..ExtractOptions::new(&out)
+    };
+    core::extract(archive, &opts, Some(progress))?;
     let entries = std::fs::read_dir(&out)?.collect::<std::io::Result<Vec<_>>>()?;
     if entries.is_empty() {
         return Err(Error::other("No extractable content"));
@@ -307,9 +326,20 @@ fn extract_explicit(
     Ok(target.to_owned())
 }
 
+#[cfg(test)]
 fn execute(
     paths: &[PathBuf],
     mode: &Mode,
+    cancel: &AtomicBool,
+    progress: core::ProgressFn<'_>,
+) -> core::Result<PathBuf> {
+    execute_with_password(paths, mode, None, cancel, progress)
+}
+
+fn execute_with_password(
+    paths: &[PathBuf],
+    mode: &Mode,
+    password: Option<String>,
     cancel: &AtomicBool,
     progress: core::ProgressFn<'_>,
 ) -> core::Result<PathBuf> {
@@ -331,25 +361,24 @@ fn execute(
                 first,
                 source_parent,
                 matches!(mode, Mode::NamedFolder),
+                password,
                 cancel,
                 progress,
             )
         }
         Mode::Chosen { dest, named } => {
-            return extract_explicit(first, dest, *named, cancel, progress)
+            return extract_explicit(first, dest, *named, password, cancel, progress)
         }
         Mode::ExtractTo { dest: Some(dest) } => dest.as_path(),
         Mode::ExtractTo { dest: None } => return Err(Error::Cancelled),
         Mode::Compress { .. } => return Err(Error::other("Unexpected compress mode")),
         Mode::ExtractHere => source_parent,
     };
-    core::extract_smart_with_cancel(
-        first,
-        &ExtractOptions::new(target_root),
-        Some(progress),
-        cancel,
-    )
-    .map(|report| report.dest)
+    let opts = ExtractOptions {
+        password,
+        ..ExtractOptions::new(target_root)
+    };
+    core::extract_smart_with_cancel(first, &opts, Some(progress), cancel).map(|report| report.dest)
 }
 
 #[derive(Default)]
@@ -368,6 +397,22 @@ struct JobOptions {
     handled: bool,
 }
 
+#[derive(Default)]
+struct QuickPasswordState {
+    prompting: bool,
+    prompt_msg: String,
+    input: String,
+    label_input: String,
+    save_mode: PasswordSaveMode,
+    skipped_auto: bool,
+    /// Batch-local password when user selects `Once` on a multi-archive quick job.
+    /// Cleared automatically when this quick batch completes, cancels, or drops.
+    batch_once_pw: Option<Zeroizing<String>>,
+    matched_task_id: Option<u64>,
+    pending_save: Option<(Zeroizing<String>, PasswordSaveMode, Option<String>)>,
+    next_plan: Option<PasswordPlan>,
+}
+
 struct Quick {
     title: &'static str,
     lang: Lang,
@@ -382,6 +427,9 @@ struct Quick {
     cleanup_warnings: Vec<String>,
     options: JobOptions,
     dialog_cancelled: bool,
+    vault: PasswordVault,
+    vault_worker: VaultWorker,
+    pw_state: QuickPasswordState,
 }
 
 impl Quick {
@@ -509,27 +557,103 @@ impl Quick {
         };
         let (task, cancel, tx, waker) = self.runner.alloc_task(kind, self.title);
         let id = task.id;
+        let skip_auto = Arc::clone(&task.skip_auto_password);
+        let plan = self.pw_state.next_plan.take().unwrap_or_else(|| {
+            let primary = self.pw_state.batch_once_pw.as_ref().map(|z| z.as_str());
+            let candidates = self
+                .vault
+                .candidates(primary, self.options.settings.auto_try_saved_passwords);
+            PasswordPlan {
+                try_none_first: true,
+                candidates,
+            }
+        });
+        let probe_multi = plan.candidates.len() > 1;
         self.active = Some(task);
         let mode = self.mode.clone();
         let paths: Vec<_> = self.paths.get(self.index).cloned().into_iter().collect();
         std::thread::spawn(move || {
-            let mut last = None::<Instant>;
-            let result = execute(&paths, &mode, &cancel, &mut |progress| {
-                if cancel.load(Ordering::Relaxed) {
-                    return false;
+            let outcome = run_with_candidates(id, plan, &cancel, &skip_auto, &tx, &waker, |pw| {
+                if probe_multi && pw.is_some() {
+                    if let Some(first) = paths.first() {
+                        probe_archive_password(first, &pw, &None, &cancel, &skip_auto)?;
+                    }
                 }
-                if last.is_none_or(|t| t.elapsed() >= PROGRESS_INTERVAL) {
-                    last = Some(Instant::now());
-                    send_and_wake(&tx, &waker, TaskEvent::Progress { id, progress });
-                }
-                true
+                let mut last = None::<Instant>;
+                execute_with_password(&paths, &mode, pw, &cancel, &mut |progress| {
+                    if cancel.load(Ordering::Relaxed) {
+                        return false;
+                    }
+                    if last.is_none_or(|t| t.elapsed() >= PROGRESS_INTERVAL) {
+                        last = Some(Instant::now());
+                        send_and_wake(&tx, &waker, TaskEvent::Progress { id, progress });
+                    }
+                    true
+                })
             });
-            let event = match result {
-                Ok(output) => TaskEvent::QuickDone { output },
-                Err(e) => map_task_error(id, kind, e),
+            let event = match outcome {
+                CandidateRunOutcome::Ok(output, matched) => {
+                    send_matched(&tx, &waker, id, matched);
+                    TaskEvent::QuickDone { output }
+                }
+                CandidateRunOutcome::PasswordExhausted {
+                    bad_password,
+                    tried_count,
+                } => TaskEvent::PasswordExhausted {
+                    id,
+                    kind,
+                    bad_password,
+                    tried_count,
+                },
+                CandidateRunOutcome::Err(e) => map_task_error(id, kind, e),
             };
             send_and_wake(&tx, &waker, event);
         });
+    }
+
+    fn commit_pending_password(&mut self) {
+        let already_counted_task = self.pw_state.matched_task_id.take().is_some();
+        let Some((pw, mode, label)) = self.pw_state.pending_save.take() else {
+            return;
+        };
+        match mode {
+            PasswordSaveMode::Once => {
+                // Keep only inside this single Quick batch so multi-archive extraction can reuse
+                // it without leaking into `vault.last_matched` or `vault.session`.
+                if self.paths.len() > 1 {
+                    self.pw_state.batch_once_pw = Some(pw);
+                }
+            }
+            PasswordSaveMode::Session => {
+                self.vault.add_session(&pw);
+                if !already_counted_task {
+                    if let Some(id) = self.vault.record_match(&pw, None) {
+                        if let Some(path) = self.vault.vault_path() {
+                            self.vault_worker.record_usage(path.to_path_buf(), id);
+                        }
+                    }
+                }
+            }
+            PasswordSaveMode::Permanent => {
+                if self.vault.can_persist() {
+                    self.vault
+                        .apply_local_add_saved(&pw, label.clone(), !already_counted_task);
+                    if let Some(path) = self.vault.vault_path() {
+                        let _ = self.vault_worker.add_saved(
+                            path.to_path_buf(),
+                            pw,
+                            label,
+                            !already_counted_task,
+                        );
+                    }
+                } else {
+                    self.vault.add_session(&pw);
+                    if !already_counted_task {
+                        let _ = self.vault.record_match(&pw, None);
+                    }
+                }
+            }
+        }
     }
 
     fn handle_event(&mut self, event: TaskEvent) {
@@ -538,8 +662,86 @@ impl Quick {
         match event {
             TaskEvent::Progress { progress, .. } => {
                 if let Some(t) = &mut self.active {
+                    t.trying_password = None;
                     t.progress = Some(progress);
                 }
+                return;
+            }
+            TaskEvent::TryingPassword {
+                index,
+                total,
+                label,
+                ..
+            } => {
+                if let Some(t) = &mut self.active {
+                    t.trying_password = Some((index, total, label));
+                }
+                return;
+            }
+            TaskEvent::PasswordMatched {
+                id,
+                secret,
+                saved_id,
+            } => {
+                // Defer counting to `commit_pending_password` on manual submission so `use_count`
+                // increments only once and `Once` never writes `vault.last_matched`.
+                if self.pw_state.pending_save.is_some() {
+                    return;
+                }
+                if self.pw_state.matched_task_id == Some(id) {
+                    return;
+                }
+                self.pw_state.matched_task_id = Some(id);
+                if self
+                    .pw_state
+                    .batch_once_pw
+                    .as_ref()
+                    .is_some_and(|p| p.as_str() == secret.0.as_str())
+                {
+                    return;
+                }
+                if let Some(saved_entry_id) = self.vault.record_match(&secret.0, saved_id) {
+                    if let Some(path) = self.vault.vault_path() {
+                        self.vault_worker
+                            .record_usage(path.to_path_buf(), saved_entry_id);
+                    }
+                }
+                return;
+            }
+            TaskEvent::PasswordExhausted {
+                id,
+                bad_password,
+                tried_count,
+                ..
+            } => {
+                let skipped = self
+                    .active
+                    .as_ref()
+                    .is_some_and(|t| t.id == id && t.skip_auto_password.load(Ordering::Relaxed));
+                self.active = None;
+                self.pw_state.pending_save = None;
+                self.pw_state.matched_task_id = None;
+                self.pw_state.prompting = true;
+                zeroize_clear(&mut self.pw_state.input);
+                self.pw_state.label_input.clear();
+                self.pw_state.save_mode = self.options.settings.password_save_mode;
+                self.pw_state.skipped_auto = skipped;
+                self.pw_state.prompt_msg = match (bad_password, tried_count > 0, zh) {
+                    (_, true, true) => {
+                        format!("已尝试 {tried_count} 个已保存密码，均未解锁，请手动输入。")
+                    }
+                    (_, true, false) => {
+                        format!(
+                            "Tried {tried_count} saved password(s); none unlocked this archive."
+                        )
+                    }
+                    (true, false, true) => "解压密码不正确，请重新输入。".into(),
+                    (true, false, false) => "Incorrect password.".into(),
+                    (false, false, true) => "此压缩包已加密，请输入解压密码。".into(),
+                    (false, false, false) => {
+                        "This archive is encrypted — a password is required.".into()
+                    }
+                };
                 return;
             }
             TaskEvent::CreateJob {
@@ -591,6 +793,7 @@ impl Quick {
                 return;
             }
             TaskEvent::QuickDone { output } => {
+                self.commit_pending_password();
                 {
                     let dir = output_directory(&output);
                     if !self.options.outputs.contains(&dir) {
@@ -626,6 +829,7 @@ impl Quick {
             TaskEvent::Cancelled {
                 cleanup_warning, ..
             } => {
+                self.pw_state.pending_save = None;
                 cancelled = true;
                 if !self.failures.is_empty() {
                     self.output = None;
@@ -651,6 +855,7 @@ impl Quick {
                 }
             }
             TaskEvent::Failed { error, .. } => {
+                self.pw_state.pending_save = None;
                 let name = self
                     .paths
                     .get(self.index)
@@ -676,6 +881,9 @@ impl Quick {
             ));
             self.output = None;
         }
+        if self.finished.is_some() {
+            self.pw_state.batch_once_pw = None;
+        }
         self.active = None;
     }
 }
@@ -699,6 +907,25 @@ impl App for Quick {
             return;
         }
         self.runner.set_waker(app.waker());
+        self.vault_worker.set_waker(app.waker());
+        for ev in self.vault_worker.drain_events() {
+            let should_rollback = matches!(
+                &ev,
+                crate::vault::VaultEvent::Error {
+                    load_error: None,
+                    ..
+                }
+            );
+            if let Some(err) = self.vault.apply_event(ev) {
+                self.cleanup_warnings.push(err);
+                if should_rollback {
+                    if let Some(path) = self.vault.vault_path() {
+                        self.vault_worker
+                            .reload_if_changed(path.to_path_buf(), None);
+                    }
+                }
+            }
+        }
         let writer = self
             .options
             .writer
@@ -741,6 +968,7 @@ impl App for Quick {
         if self.active.is_none()
             && self.finished.is_none()
             && !self.dialog_cancelled
+            && !self.pw_state.prompting
             && !self.mode.waiting_for_dest()
         {
             self.start();
@@ -788,6 +1016,11 @@ impl App for Quick {
         let mut preferences_changed = false;
         let mut want_pick_folder = false;
         let mut reveal_path: Option<PathBuf> = None;
+        let mut submit_pw = false;
+        let mut try_saved_pw = false;
+        let mut skip_pw_archive = false;
+        let mut cancel_all_pw = false;
+        let mut skip_auto_pw = false;
 
         ui.column().fill().p(22).gap(12).children(|ui| {
             ui.row().w_fill().items_center().children(|ui| {
@@ -877,31 +1110,157 @@ impl App for Quick {
                         ui.close_window();
                     }
                 });
-            } else if let Some(t) = &mut self.active {
-                let progress = t.progress.as_ref();
-                ui.text(short_path(progress.map_or(&name, |p| &p.current_path), 48))
+            } else if self.pw_state.prompting && self.finished.is_none() {
+                ui.text(short_path(&name, 48)).muted().text_sm();
+                ui.text(&self.pw_state.prompt_msg).text_sm();
+                if self.paths.len() > 1 {
+                    ui.text(if zh {
+                        "验证成功后将自动优先用于后续压缩包。"
+                    } else {
+                        "If valid, this password will be tried first for remaining archives."
+                    })
                     .muted()
                     .text_sm();
-                let fraction = progress.and_then(fraction);
-                ui.progress(fraction).w_fill();
-                ui.text(metrics(progress, t.started_at.elapsed().as_secs_f64()))
-                    .text_sm()
-                    .tabular_nums(true);
-                ui.spacer();
-                let before = self.options.settings.auto_close_progress;
-                ui.checkbox(
-                    &mut self.options.settings.auto_close_progress,
-                    if zh {
-                        "成功后自动关闭进度窗口"
+                }
+                if ui
+                    .text_input(&mut self.pw_state.input)
+                    .password()
+                    .placeholder(self.lang.s("ph_pw_enter"))
+                    .submitted()
+                {
+                    submit_pw = true;
+                }
+                let mode_opts = [
+                    (PasswordSaveMode::Once, self.lang.s("pw_mode_once")),
+                    (PasswordSaveMode::Session, self.lang.s("pw_mode_session")),
+                    (
+                        PasswordSaveMode::Permanent,
+                        self.lang.s("pw_mode_permanent"),
+                    ),
+                ];
+                ui.select(&mut self.pw_state.save_mode, &mode_opts);
+                if self.pw_state.save_mode == PasswordSaveMode::Permanent {
+                    if self.vault.can_persist() {
+                        ui.text_input(&mut self.pw_state.label_input)
+                            .placeholder(self.lang.s("ph_pw_label"))
+                            .w_fill();
                     } else {
-                        "Close progress window on success"
-                    },
-                );
-                preferences_changed = before != self.options.settings.auto_close_progress;
-                if t.cancelling {
-                    ui.text(self.lang.s("btn_stopping")).muted();
-                } else if ui.button(self.lang.s("btn_cancel")).outline().clicked() {
-                    t.request_cancel();
+                        ui.text(if zh {
+                            "系统密钥保护不可用，将回退为仅本次会话记住。"
+                        } else {
+                            "System key protection unavailable; will keep for this session only."
+                        })
+                        .muted()
+                        .text_sm();
+                    }
+                }
+                let saved_available = self.vault.enabled_saved_len() + self.vault.session_len();
+                let show_try_saved = (!self.options.settings.auto_try_saved_passwords
+                    || self.pw_state.skipped_auto)
+                    && saved_available > 0;
+                ui.spacer();
+                ui.row().w_fill().gap(8).items_center().children(|ui| {
+                    if show_try_saved
+                        && ui
+                            .button(format!(
+                                "{} ({saved_available})",
+                                self.lang.s("btn_try_saved")
+                            ))
+                            .outline()
+                            .small()
+                            .clicked()
+                    {
+                        try_saved_pw = true;
+                    }
+                    ui.spacer();
+                    if self.paths.len() > 1
+                        && ui
+                            .button(if zh { "跳过此包" } else { "Skip" })
+                            .outline()
+                            .small()
+                            .clicked()
+                    {
+                        skip_pw_archive = true;
+                    }
+                    if ui
+                        .button(self.lang.s("btn_cancel"))
+                        .outline()
+                        .small()
+                        .clicked()
+                    {
+                        cancel_all_pw = true;
+                    }
+                    if ui
+                        .button(self.lang.s("btn_unlock"))
+                        .primary()
+                        .small()
+                        .disabled(self.pw_state.input.is_empty())
+                        .clicked()
+                    {
+                        submit_pw = true;
+                    }
+                });
+            } else if let Some(t) = &mut self.active {
+                if let Some((idx, total, ref label)) = t.trying_password {
+                    let msg = match (label.as_deref(), zh) {
+                        (Some(lbl), true) => format!("正在尝试已保存密码 ({idx}/{total}) · {lbl}"),
+                        (None, true) => format!("正在尝试已保存密码 ({idx}/{total})…"),
+                        (Some(lbl), false) => {
+                            format!("Trying saved password ({idx}/{total}) · {lbl}")
+                        }
+                        (None, false) => format!("Trying saved password ({idx}/{total})…"),
+                    };
+                    ui.text(short_path(&name, 48)).muted().text_sm();
+                    ui.progress(Some(idx as f64 / total.max(1) as f64)).w_fill();
+                    ui.text(msg).text_sm().tabular_nums(true);
+                    ui.spacer();
+                    ui.row().w_fill().gap(8).items_center().children(|ui| {
+                        if ui
+                            .button(self.lang.s("btn_manual_pw"))
+                            .outline()
+                            .small()
+                            .disabled(t.cancelling)
+                            .clicked()
+                        {
+                            skip_auto_pw = true;
+                        }
+                        if t.cancelling {
+                            ui.text(self.lang.s("btn_stopping")).muted();
+                        } else if ui
+                            .button(self.lang.s("btn_cancel"))
+                            .outline()
+                            .small()
+                            .clicked()
+                        {
+                            t.request_cancel();
+                        }
+                    });
+                } else {
+                    let progress = t.progress.as_ref();
+                    ui.text(short_path(progress.map_or(&name, |p| &p.current_path), 48))
+                        .muted()
+                        .text_sm();
+                    let fraction = progress.and_then(fraction);
+                    ui.progress(fraction).w_fill();
+                    ui.text(metrics(progress, t.started_at.elapsed().as_secs_f64()))
+                        .text_sm()
+                        .tabular_nums(true);
+                    ui.spacer();
+                    let before = self.options.settings.auto_close_progress;
+                    ui.checkbox(
+                        &mut self.options.settings.auto_close_progress,
+                        if zh {
+                            "成功后自动关闭进度窗口"
+                        } else {
+                            "Close progress window on success"
+                        },
+                    );
+                    preferences_changed = before != self.options.settings.auto_close_progress;
+                    if t.cancelling {
+                        ui.text(self.lang.s("btn_stopping")).muted();
+                    } else if ui.button(self.lang.s("btn_cancel")).outline().clicked() {
+                        t.request_cancel();
+                    }
                 }
             } else if let Some(status) = &self.finished {
                 ui.text(short_path(&name, 48)).muted().text_sm();
@@ -967,6 +1326,84 @@ impl App for Quick {
             }
         });
 
+        if skip_auto_pw {
+            if let Some(t) = &mut self.active {
+                t.request_skip_auto_password();
+            }
+        }
+        if try_saved_pw {
+            let candidates = self.vault.candidates(None, true);
+            self.pw_state.prompting = false;
+            self.pw_state.skipped_auto = false;
+            self.pw_state.pending_save = None;
+            self.pw_state.next_plan = Some(PasswordPlan {
+                try_none_first: false,
+                candidates,
+            });
+        } else if submit_pw && !self.pw_state.input.is_empty() {
+            let pw = Zeroizing::new(std::mem::take(&mut self.pw_state.input));
+            let raw_label = std::mem::take(&mut self.pw_state.label_input);
+            let label = if raw_label.trim().is_empty() {
+                None
+            } else {
+                Some(raw_label)
+            };
+            let mode = self.pw_state.save_mode;
+            self.options.settings.password_save_mode = mode;
+            self.save_options();
+            self.pw_state.prompting = false;
+            self.pw_state.skipped_auto = false;
+            self.pw_state.matched_task_id = None;
+            self.pw_state.pending_save = Some((pw.clone(), mode, label));
+            self.pw_state.next_plan = Some(PasswordPlan {
+                try_none_first: false,
+                candidates: vec![VaultCandidate {
+                    secret: pw,
+                    saved_id: None,
+                    label: None,
+                }],
+            });
+        } else if skip_pw_archive {
+            self.pw_state.prompting = false;
+            zeroize_clear(&mut self.pw_state.input);
+            self.pw_state.label_input.clear();
+            self.pw_state.pending_save = None;
+            self.pw_state.matched_task_id = None;
+            let name = self
+                .paths
+                .get(self.index)
+                .and_then(|p| p.file_name())
+                .unwrap_or_default();
+            self.failures.push(format!(
+                "{} · {}",
+                name.to_string_lossy(),
+                if zh {
+                    "已跳过（需要密码）"
+                } else {
+                    "Skipped (password required)"
+                }
+            ));
+            if self.index + 1 >= self.paths.len() {
+                self.pw_state.batch_once_pw = None;
+                self.finished = Some(format!(
+                    "{} · {}",
+                    if zh { "失败" } else { "Failed" },
+                    self.failures.len()
+                ));
+                self.output = None;
+            } else {
+                self.index += 1;
+            }
+        } else if cancel_all_pw {
+            self.pw_state.prompting = false;
+            zeroize_clear(&mut self.pw_state.input);
+            self.pw_state.label_input.clear();
+            self.pw_state.pending_save = None;
+            self.pw_state.batch_once_pw = None;
+            self.pw_state.matched_task_id = None;
+            self.dialog_cancelled = true;
+            self.finished = Some(if zh { "已取消" } else { "Cancelled" }.into());
+        }
         if confirm {
             let dest = PathBuf::from(&self.options.input);
             if self.paths.is_empty() || !dest.is_absolute() {
@@ -1447,6 +1884,9 @@ mod tests {
                 cleanup_warnings: Vec::new(),
                 options: JobOptions::default(),
                 dialog_cancelled: false,
+                vault: PasswordVault::new_memory_only(),
+                vault_worker: VaultWorker::new(),
+                pw_state: QuickPasswordState::default(),
             };
             q.handle_event(map_task_error(1, kind, Error::Cancelled));
             assert!(q.failures.is_empty());
@@ -1514,6 +1954,9 @@ mod tests {
                 cleanup_warnings: Vec::new(),
                 options: JobOptions::default(),
                 dialog_cancelled: false,
+                vault: PasswordVault::new_memory_only(),
+                vault_worker: VaultWorker::new(),
+                pw_state: QuickPasswordState::default(),
             };
             q.start();
             q.active.as_mut().unwrap().request_cancel();
@@ -1556,6 +1999,9 @@ mod tests {
                 cleanup_warnings: Vec::new(),
                 options: JobOptions::default(),
                 dialog_cancelled: false,
+                vault: PasswordVault::new_memory_only(),
+                vault_worker: VaultWorker::new(),
+                pw_state: QuickPasswordState::default(),
             }
         };
 
@@ -1718,5 +2164,106 @@ mod tests {
             );
             assert!(q4.output.is_none());
         }
+    }
+
+    #[test]
+    fn quick_batch_encrypted_archives_reuse_matched_password_and_prompt_when_unknown() {
+        let dir = tempfile::tempdir().unwrap();
+        let make_enc = |name: &str, pw: &str| {
+            let src = dir.path().join(format!("{name}.txt"));
+            fs::write(&src, format!("content-{name}")).unwrap();
+            let arc = dir.path().join(format!("{name}.zip"));
+            let opts = CreateOptions {
+                format: Format::Zip,
+                level: core::Level::Default,
+                password: Some(pw.into()),
+                split_size: None,
+            };
+            core::create(&arc, &[src], &opts, None).unwrap();
+            arc
+        };
+
+        let a1 = make_enc("batch1", "SharedPw#1");
+        let a2 = make_enc("batch2", "SharedPw#1");
+        let dest = dir.path().join("out");
+        fs::create_dir_all(&dest).unwrap();
+
+        // 1. Unknown password triggers inline prompt instead of failing.
+        let mut q = Quick {
+            title: "Quick",
+            lang: Lang::ZhCn,
+            mode: Mode::ExtractTo {
+                dest: Some(dest.clone()),
+            },
+            paths: vec![a1.clone(), a2.clone()],
+            index: 0,
+            runner: TaskRunner::new(),
+            active: None,
+            finished: None,
+            output: None,
+            failures: Vec::new(),
+            cleanup_warnings: Vec::new(),
+            options: JobOptions::default(),
+            dialog_cancelled: false,
+            vault: PasswordVault::new_memory_only(),
+            vault_worker: VaultWorker::new(),
+            pw_state: QuickPasswordState::default(),
+        };
+        q.vault.add_session("wrong-pw");
+        q.start();
+        for _ in 0..300 {
+            for ev in q.runner.drain_events() {
+                q.handle_event(ev);
+            }
+            if q.pw_state.prompting {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(q.pw_state.prompting, "expected inline password prompt");
+        assert!(q.failures.is_empty());
+
+        // 2. Supply the shared password once (Session mode) -> unlocks BOTH batch1 and batch2.
+        q.pw_state.prompting = false;
+        q.pw_state.pending_save = Some((
+            Zeroizing::new("SharedPw#1".into()),
+            PasswordSaveMode::Session,
+            None,
+        ));
+        q.pw_state.next_plan = Some(PasswordPlan {
+            try_none_first: false,
+            candidates: vec![VaultCandidate {
+                secret: Zeroizing::new("SharedPw#1".into()),
+                saved_id: None,
+                label: None,
+            }],
+        });
+        for expected_idx in [0usize, 1usize] {
+            assert_eq!(q.index, expected_idx);
+            q.start();
+            for _ in 0..300 {
+                for ev in q.runner.drain_events() {
+                    q.handle_event(ev);
+                }
+                if q.active.is_none() {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            assert!(
+                !q.pw_state.prompting,
+                "second archive must reuse matched password"
+            );
+            assert!(q.failures.is_empty(), "failures: {:?}", q.failures);
+        }
+        assert!(q.options.success);
+        assert_eq!(
+            fs::read_to_string(dest.join("batch1.txt")).unwrap(),
+            "content-batch1"
+        );
+        assert_eq!(
+            fs::read_to_string(dest.join("batch2.txt")).unwrap(),
+            "content-batch2"
+        );
     }
 }
