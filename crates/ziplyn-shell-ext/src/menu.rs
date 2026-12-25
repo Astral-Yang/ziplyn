@@ -1,0 +1,301 @@
+/// Archive extensions recognized for showing `Extract here` / `Extract to…` in the
+/// top-level menu (mirrors `ziplark_core::shell::windows::EXTENSIONS` plus split volumes).
+pub const ARCHIVE_EXTENSIONS: &[&str] = &[
+    ".zip", ".7z", ".rar", ".tar", ".gz", ".bz2", ".xz", ".zst", ".lz4", ".tgz", ".tbz2", ".txz",
+    ".tzst", ".tlz4", ".iso", ".deb", ".rpm", ".cpio", ".ar", ".cab", ".xar", ".pkg", ".jar",
+    ".apk", ".whl", ".nupkg", ".crx", ".cbz", ".cbr", ".cb7", ".cbt", ".cpgz", ".z01", ".001",
+    ".r00", ".r01", ".r02", ".r03", ".r04", ".r05", ".r06", ".r07", ".r08", ".r09",
+];
+
+/// Fast extension-based archive check (zero disk I/O, safe for Explorer STA thread).
+pub fn is_archive_path(path: &str) -> bool {
+    let lower = path.to_ascii_lowercase();
+    ARCHIVE_EXTENSIONS.iter().any(|ext| lower.ends_with(ext))
+}
+
+use serde::{Deserialize, Serialize};
+
+pub const FORMATS: &[&str] = &[
+    "zip", "7z", "tar", "tar.gz", "tar.zst", "tar.lz4", "tar.xz", "tar.bz2",
+];
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct MenuPreferences {
+    pub flat: bool,
+    pub formats: Vec<String>,
+    pub hidden: Vec<String>,
+}
+
+impl Default for MenuPreferences {
+    fn default() -> Self {
+        Self {
+            flat: false,
+            formats: vec!["zip".into()],
+            hidden: Vec::new(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MenuCommand {
+    pub action: String,
+    pub title: String,
+}
+
+/// Mirror `ziplark_core::smart_stem` without pulling `ziplark-core` into the Shell extension DLL.
+pub fn smart_menu_stem(path: &str) -> String {
+    let name = path.rsplit(['/', '\\']).next().unwrap_or("Archive");
+    let mut work = name;
+
+    // Strip `.001` .. `.9999` suffix if preceded by another dot.
+    if let Some((base, ext)) = work.rsplit_once('.') {
+        if (2..=4).contains(&ext.len())
+            && ext.chars().all(|c| c.is_ascii_digit())
+            && base.contains('.')
+        {
+            work = base;
+        }
+    }
+
+    let lower = work.to_ascii_lowercase();
+    for ext in [
+        ".tar.gz",
+        ".tar.bz2",
+        ".tar.xz",
+        ".tar.zst",
+        ".tar.lz4",
+        ".cpio.gz",
+        ".cpio.bz2",
+        ".cpio.xz",
+        ".cpio.zst",
+        ".cpio.lz4",
+    ] {
+        if lower.ends_with(ext) {
+            let stem = &work[..work.len() - ext.len()];
+            return if matches!(stem, "" | "." | "..") {
+                "Archive".into()
+            } else {
+                stem.to_string()
+            };
+        }
+    }
+
+    // Strip `.partNN.rar`
+    if let Some(head) = lower.strip_suffix(".rar") {
+        if let Some(cut) = head.rfind(".part") {
+            let digits = &head[cut + 5..];
+            if !digits.is_empty() && digits.chars().all(|c| c.is_ascii_digit()) && cut > 0 {
+                let stem = &work[..cut];
+                return if matches!(stem, "" | "." | "..") {
+                    "Archive".into()
+                } else {
+                    stem.to_string()
+                };
+            }
+        }
+    }
+
+    let stem = match work.rsplit_once('.') {
+        Some((stem, _)) => stem,
+        None => work,
+    };
+    if matches!(stem, "" | "." | "..") {
+        "Archive".into()
+    } else {
+        stem.to_string()
+    }
+}
+
+impl MenuPreferences {
+    pub fn commands(&self, paths: &[(String, bool)], zh: bool) -> Vec<MenuCommand> {
+        if paths.is_empty() {
+            return vec![];
+        }
+        let mut out = Vec::new();
+        let enabled = |key: &str| !self.hidden.iter().any(|s| s == key);
+        if paths.iter().all(|(p, dir)| !dir && is_archive_path(p)) {
+            let single = paths.len() == 1;
+            let mut add = |action: &str, cn: &str, en: &str| {
+                if enabled(action) {
+                    out.push(MenuCommand {
+                        action: action.into(),
+                        title: if zh { cn } else { en }.into(),
+                    });
+                }
+            };
+            if single {
+                add("open-archive", "使用 Ziplyn 打开", "Open with Ziplyn");
+            }
+            add("extract-here", "智能解压", "Smart extract");
+            add("extract-direct", "解压到此处", "Extract here");
+            if single {
+                let stem = smart_menu_stem(&paths[0].0).replace('&', "&&");
+                add(
+                    "extract-folder",
+                    &format!("解压到「{stem}\\」"),
+                    &format!("Extract to {stem}\\"),
+                );
+            } else {
+                add(
+                    "extract-folder",
+                    "分别解压到同名文件夹",
+                    "Extract each to its own folder",
+                );
+            }
+            add("extract-desktop", "解压到桌面", "Extract to Desktop");
+            add("extract-to", "解压到…", "Extract to…");
+        }
+        let folders = paths.len() > 1 && paths.iter().all(|p| p.1);
+        for separate in [false, true] {
+            if separate && !folders {
+                break;
+            }
+            let (key, prefix) = match (separate, folders, zh) {
+                (true, _, true) => ("compress-separate", "分别压缩为"),
+                (true, _, false) => ("compress-separate", "Compress separately to"),
+                (_, true, true) => ("compress", "合并压缩为"),
+                (_, true, false) => ("compress", "Compress together to"),
+                (_, _, true) => ("compress", "压缩为"),
+                _ => ("compress", "Compress to"),
+            };
+            if enabled(key) {
+                for (i, fmt) in self.formats.iter().enumerate() {
+                    if FORMATS.contains(&fmt.as_str()) && !self.formats[..i].contains(fmt) {
+                        out.push(MenuCommand {
+                            action: format!("{key}-{fmt}"),
+                            title: format!("{prefix} {}", fmt.to_ascii_uppercase()),
+                        });
+                    }
+                }
+            }
+            let action = format!("{key}-to");
+            if enabled(&action) {
+                out.push(MenuCommand {
+                    action,
+                    title: format!("{prefix}…"),
+                });
+            }
+        }
+        out
+    }
+}
+
+#[cfg(windows)]
+impl MenuPreferences {
+    fn key(packaged: bool) -> &'static str {
+        if packaged {
+            r"Software\Ziplyn\MSIX"
+        } else {
+            r"Software\Ziplyn\Explorer"
+        }
+    }
+    pub fn read(packaged: bool) -> std::io::Result<(Self, Option<bool>)> {
+        use winreg::{enums::HKEY_CURRENT_USER, RegKey};
+        match RegKey::predef(HKEY_CURRENT_USER)
+            .open_subkey(Self::key(packaged))
+            .and_then(|key| key.get_value::<String, _>("MenuPreferences"))
+        {
+            Ok(json) => Ok(serde_json::from_str(&json)?),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok((Self::default(), None)),
+            Err(e) => Err(e),
+        }
+    }
+    pub fn load(packaged: bool) -> std::io::Result<Self> {
+        Ok(Self::read(packaged)?.0)
+    }
+    pub fn save(&self, zh: bool, packaged: bool) -> std::io::Result<()> {
+        use std::io::{Error, ErrorKind};
+        use winreg::{enums::HKEY_CURRENT_USER, RegKey};
+        if self.flat && packaged {
+            return Err(Error::new(
+                ErrorKind::Unsupported,
+                if zh {
+                    "Windows 11 新版菜单会自动合并同一应用的命令，MSIX 不支持平铺。"
+                } else {
+                    "Windows 11 groups commands by app. Flat menus are unavailable for MSIX."
+                },
+            ));
+        }
+        if self
+            .formats
+            .iter()
+            .enumerate()
+            .any(|(i, f)| !FORMATS.contains(&f.as_str()) || self.formats[..i].contains(f))
+        {
+            return Err(Error::new(
+                ErrorKind::InvalidInput,
+                "Invalid or duplicate compression format",
+            ));
+        }
+        let key = RegKey::predef(HKEY_CURRENT_USER)
+            .create_subkey(Self::key(packaged))?
+            .0;
+        let name = "MenuPreferences";
+        let old = match key.get_raw_value(name) {
+            Ok(value) => Some(value),
+            Err(e) if e.kind() == ErrorKind::NotFound => None,
+            Err(e) => return Err(e),
+        };
+        let json = serde_json::to_string(&(self, Some(zh)))?;
+        key.set_value(name, &json)?;
+        if key.get_value::<String, _>(name).as_ref().ok() != Some(&json) {
+            if let Some(value) = old {
+                key.set_raw_value(name, &value)?;
+            } else {
+                key.delete_value(name)?;
+            }
+            return Err(Error::other("Could not verify Explorer menu settings"));
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn selection_rules_and_visibility() {
+        let mut prefs = MenuPreferences {
+            formats: vec!["7z".into(), "zip".into(), "7z".into(), "rar".into()],
+            ..Default::default()
+        };
+        let archive = (r"C:\Sample.tar.gz".into(), false);
+        let folder = ("fake.zip".into(), true);
+        let file = ("demo.txt".into(), false);
+        let one = prefs.commands(std::slice::from_ref(&archive), true);
+        assert_eq!(one[3].title, r"解压到「Sample\」");
+        assert_eq!(one.len(), 9);
+        let many = prefs.commands(&[archive.clone(), archive.clone()], false);
+        assert_eq!(many.len(), 8);
+        assert_eq!(many[0].action, "extract-here");
+        let mixed = prefs.commands(&[archive, file.clone()], true);
+        assert_eq!(mixed.len(), 3);
+        assert_eq!(mixed[0].action, "compress-7z");
+        let dirs = prefs.commands(&[folder.clone(), folder.clone()], true);
+        assert_eq!(dirs.len(), 6);
+        assert_eq!(dirs[5].action, "compress-separate-to");
+        assert_eq!(
+            prefs.commands(&[folder.clone(), folder, file.clone()], true),
+            mixed
+        );
+        prefs.formats.clear();
+        assert_eq!(prefs.commands(std::slice::from_ref(&file), false).len(), 1);
+        prefs.hidden.push("compress-to".into());
+        assert!(prefs.commands(&[file], false).is_empty());
+    }
+
+    #[test]
+    fn menu_stem_matches_core_smart_stem_rules() {
+        assert_eq!(smart_menu_stem(r"C:\movie.part01.rar"), "movie");
+        assert_eq!(smart_menu_stem(r"C:\split.7z.001"), "split");
+        assert_eq!(smart_menu_stem(r"C:\backup.cpio.gz"), "backup");
+        assert_eq!(smart_menu_stem(r"C:\backup.tar.zst"), "backup");
+        assert_eq!(smart_menu_stem(r"C:\.zip"), "Archive");
+        let prefs = MenuPreferences::default();
+        let one = prefs.commands(&[(r"C:\movie.part01.rar".into(), false)], true);
+        assert_eq!(one[3].title, r"解压到「movie\」");
+        let dot = prefs.commands(&[(r"C:\.zip".into(), false)], true);
+        assert_eq!(dot[3].title, r"解压到「Archive\」");
+    }
+}

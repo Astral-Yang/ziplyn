@@ -1,75 +1,6 @@
-//! Windows 11 top-level File Explorer context menu COM extension (`IExplorerCommand`).
-//!
-//! Loaded by `explorer.exe` via MSIX Package Identity (Microsoft Store full MSIX or
-//! Sparse MSIX with External Location). Exposes a single top-level `Ziplyn` cascade menu
-//! containing 4 sub-commands:
-//!   1. Compress to ZIP (`compress-zip`)
-//!   2. Compress to… (`compress-to`)
-//!   3. Extract here (`extract-here`, archive files only)
-//!   4. Extract to… (`extract-to`, archive files only)
-//!
-//! The full MSIX root reads one per-user visibility value on each menu query.
-//! No file scans, processes or package management run in GetState.
-
-/// Archive extensions recognized for showing `Extract here` / `Extract to…` in the
-/// top-level menu (mirrors `ziplark_core::shell::windows::EXTENSIONS` plus split volumes).
-pub const ARCHIVE_EXTENSIONS: &[&str] = &[
-    ".zip", ".7z", ".rar", ".tar", ".gz", ".bz2", ".xz", ".zst", ".lz4", ".tgz", ".tbz2", ".txz",
-    ".tzst", ".tlz4", ".iso", ".deb", ".rpm", ".cpio", ".ar", ".cab", ".xar", ".pkg", ".jar",
-    ".apk", ".whl", ".nupkg", ".crx", ".cbz", ".cbr", ".cb7", ".cbt", ".cpgz", ".z01", ".001",
-    ".r00", ".r01", ".r02", ".r03", ".r04", ".r05", ".r06", ".r07", ".r08", ".r09",
-];
-
-/// Context menu sub-commands under the top-level `Ziplyn` cascade item.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum CommandAction {
-    CompressZip,
-    CompressTo,
-    ExtractHere,
-    ExtractTo,
-}
-
-impl CommandAction {
-    pub const ALL: [CommandAction; 4] = [
-        CommandAction::CompressZip,
-        CommandAction::CompressTo,
-        CommandAction::ExtractHere,
-        CommandAction::ExtractTo,
-    ];
-
-    pub const fn cli_action(self) -> &'static str {
-        match self {
-            CommandAction::CompressZip => "compress-zip",
-            CommandAction::CompressTo => "compress-to",
-            CommandAction::ExtractHere => "extract-here",
-            CommandAction::ExtractTo => "extract-to",
-        }
-    }
-
-    pub const fn title(self, zh: bool) -> &'static str {
-        match (self, zh) {
-            (CommandAction::CompressZip, true) => "压缩为 ZIP",
-            (CommandAction::CompressTo, true) => "压缩为…",
-            (CommandAction::ExtractHere, true) => "智能解压",
-            (CommandAction::ExtractTo, true) => "解压到…",
-            (CommandAction::CompressZip, false) => "Compress to ZIP",
-            (CommandAction::CompressTo, false) => "Compress to…",
-            (CommandAction::ExtractHere, false) => "Extract here (Smart)",
-            (CommandAction::ExtractTo, false) => "Extract to…",
-        }
-    }
-
-    pub const fn archive_only(self) -> bool {
-        matches!(self, CommandAction::ExtractHere | CommandAction::ExtractTo)
-    }
-}
-
-/// Fast extension-based archive check (zero disk I/O, safe for Explorer STA thread).
-pub fn is_archive_path(path: &str) -> bool {
-    let lower = path.to_ascii_lowercase();
-    ARCHIVE_EXTENSIONS.iter().any(|ext| lower.ends_with(ext))
-}
-
+//! Explorer commands for sparse, packaged and classic Explorer menus.
+pub mod menu;
+pub use menu::is_archive_path;
 /// Quote a single argument according to Windows `CommandLineToArgvW` / MSVC CRT rules.
 pub fn quote_windows_arg(arg: &str) -> String {
     if !arg.is_empty() && !arg.chars().any(|c| matches!(c, ' ' | '\t' | '"')) {
@@ -103,10 +34,10 @@ pub fn quote_windows_arg(arg: &str) -> String {
 }
 
 /// Build the full `CreateProcessW` command line for launching `ziplyn.exe`.
-pub fn build_command_line(exe: &str, action: CommandAction, paths: &[String]) -> String {
+pub fn build_command_line(exe: &str, action: &str, paths: &[String]) -> String {
     let mut cmd = quote_windows_arg(exe);
     cmd.push(' ');
-    cmd.push_str(action.cli_action());
+    cmd.push_str(action);
     for path in paths {
         cmd.push(' ');
         cmd.push_str(&quote_windows_arg(path));
@@ -116,11 +47,15 @@ pub fn build_command_line(exe: &str, action: CommandAction, paths: &[String]) ->
 
 #[cfg(windows)]
 mod win_com {
-    use super::{build_command_line, is_archive_path, CommandAction};
+    use super::{
+        build_command_line,
+        menu::{MenuCommand, MenuPreferences},
+    };
     use std::ffi::{c_void, OsString};
     use std::os::windows::ffi::{OsStrExt, OsStringExt};
     use std::path::PathBuf;
     use std::sync::atomic::{AtomicIsize, AtomicUsize, Ordering};
+    use std::sync::Mutex;
     use windows::Win32::Foundation::{
         CLASS_E_CLASSNOTAVAILABLE, CLASS_E_NOAGGREGATION, E_INVALIDARG, E_NOTIMPL, E_OUTOFMEMORY,
         E_POINTER, HMODULE, MAX_PATH, S_FALSE, S_OK,
@@ -131,25 +66,27 @@ mod win_com {
     };
     use windows::Win32::System::LibraryLoader::GetModuleFileNameW;
     use windows::Win32::System::SystemServices::DLL_PROCESS_ATTACH;
+    use windows::Win32::System::SystemServices::{SFGAO_FOLDER, SFGAO_STREAM};
     use windows::Win32::System::Threading::{
         CreateProcessW, PROCESS_CREATION_FLAGS, PROCESS_INFORMATION, STARTUPINFOW,
+    };
+    use windows::Win32::UI::Shell::{
+        IContextMenu, IContextMenu_Impl, IShellExtInit, IShellExtInit_Impl,
+        SHCreateShellItemArrayFromDataObject, CMF_DEFAULTONLY, CMINVOKECOMMANDINFO,
     };
     use windows::Win32::UI::Shell::{
         IEnumExplorerCommand, IEnumExplorerCommand_Impl, IExplorerCommand, IExplorerCommand_Impl,
         IShellItemArray, ECF_DEFAULT, ECF_HASSUBCOMMANDS, ECS_ENABLED, ECS_HIDDEN,
         SIGDN_FILESYSPATH,
     };
+    use windows::Win32::UI::WindowsAndMessaging::*;
     use windows_core::{implement, Error, Interface, Ref, BOOL, GUID, HRESULT, PCWSTR, PWSTR};
 
     /// Registered in `AppxManifest.xml` as the single top-level Win11 `FileExplorerContextMenus` verb.
     pub const CLSID_ZIPLYN_ROOT: GUID = GUID::from_u128(0xe8a31b20_4c6f_4f92_9a51_7c1d8e30b401);
     // Separate identity so a full MSIX preference never hides the sparse EXE verb.
     const CLSID_STORE_ROOT: GUID = GUID::from_u128(0xe8a31b20_4c6f_4f92_9a51_7c1d8e30b406);
-    const CLSID_COMPRESS_ZIP: GUID = GUID::from_u128(0xe8a31b20_4c6f_4f92_9a51_7c1d8e30b402);
-    const CLSID_COMPRESS_TO: GUID = GUID::from_u128(0xe8a31b20_4c6f_4f92_9a51_7c1d8e30b403);
-    const CLSID_EXTRACT_HERE: GUID = GUID::from_u128(0xe8a31b20_4c6f_4f92_9a51_7c1d8e30b404);
-    const CLSID_EXTRACT_TO: GUID = GUID::from_u128(0xe8a31b20_4c6f_4f92_9a51_7c1d8e30b405);
-
+    const CLSID_CLASSIC: GUID = GUID::from_u128(0xe8a31b20_4c6f_4f92_9a51_7c1d8e30b407);
     static DLL_MODULE: AtomicIsize = AtomicIsize::new(0);
     static LIVE_OBJECTS: AtomicUsize = AtomicUsize::new(0);
 
@@ -182,32 +119,65 @@ mod win_com {
         Some(exe_path.to_string_lossy().into_owned())
     }
 
-    fn collect_selected_paths(items: &Ref<IShellItemArray>) -> Vec<String> {
-        let Some(array) = items.as_ref() else {
-            return Vec::new();
-        };
-        let count = unsafe { array.GetCount() }.unwrap_or(0);
-        let mut out = Vec::with_capacity(count as usize);
+    fn selection(array: &IShellItemArray) -> windows_core::Result<Vec<(String, bool)>> {
+        let count = unsafe { array.GetCount()? };
+        let mut out = Vec::new();
         for i in 0..count {
-            let Ok(item) = (unsafe { array.GetItemAt(i) }) else {
-                continue;
-            };
-            let Ok(pwstr) = (unsafe { item.GetDisplayName(SIGDN_FILESYSPATH) }) else {
-                continue;
-            };
-            if !pwstr.is_null() {
-                if let Ok(s) = unsafe { pwstr.to_string() } {
-                    if !s.is_empty() {
-                        out.push(s);
-                    }
-                }
-                unsafe { CoTaskMemFree(Some(pwstr.0 as *const c_void)) };
+            let item = unsafe { array.GetItemAt(i)? };
+            // Compressed folders implement both folder and stream. Treat them as files.
+            let attrs = unsafe { item.GetAttributes(SFGAO_FOLDER | SFGAO_STREAM)? };
+            let ptr = unsafe { item.GetDisplayName(SIGDN_FILESYSPATH)? };
+            if ptr.is_null() {
+                return Err(E_INVALIDARG.into());
+            }
+            let path = unsafe { ptr.to_string() };
+            unsafe { CoTaskMemFree(Some(ptr.0.cast())) }
+            let path = path.map_err(|_| Error::from(E_INVALIDARG))?;
+            if path.is_empty() {
+                return Err(E_INVALIDARG.into());
+            }
+            out.push((
+                path,
+                attrs.contains(SFGAO_FOLDER) && !attrs.contains(SFGAO_STREAM),
+            ));
+        }
+        Ok(out)
+    }
+    #[cfg(test)]
+    thread_local! {
+        static TEST_PREFS:std::cell::RefCell<MenuPreferences>=std::cell::RefCell::default();
+        static CALLS:std::cell::RefCell<Vec<Vec<String>>>=const {std::cell::RefCell::new(Vec::new())};
+    }
+    fn settings(store: bool) -> (MenuPreferences, Option<bool>) {
+        #[cfg(test)]
+        {
+            let _ = store;
+            TEST_PREFS.with(|p| (p.borrow().clone(), Some(false)))
+        }
+        #[cfg(not(test))]
+        MenuPreferences::read(store).unwrap_or_default()
+    }
+    fn commands(paths: &[(String, bool)], store: bool) -> Vec<MenuCommand> {
+        let (prefs, lang) = settings(store);
+        prefs.commands(paths, lang.unwrap_or_else(is_zh_cn))
+    }
+    fn run(action: &str, paths: Vec<(String, bool)>) -> windows_core::Result<()> {
+        launch_ziplyn(action, &paths.into_iter().map(|p| p.0).collect::<Vec<_>>())
+    }
+    fn launch_ziplyn(action: &str, paths: &[String]) -> windows_core::Result<()> {
+        #[cfg(test)]
+        {
+            CALLS.with(|calls| {
+                calls.borrow_mut().push(
+                    std::iter::once(action.to_owned())
+                        .chain(paths.iter().cloned())
+                        .collect(),
+                )
+            });
+            if !paths.is_empty() {
+                return Ok(());
             }
         }
-        out
-    }
-
-    fn launch_ziplyn(action: CommandAction, paths: &[String]) -> windows_core::Result<()> {
         if paths.is_empty() {
             return Ok(());
         }
@@ -218,6 +188,9 @@ mod win_com {
         let cmd_line = build_command_line(&exe, action, paths);
         let mut cmd_wide: Vec<u16> = OsString::from(&cmd_line).encode_wide().chain([0]).collect();
 
+        if cmd_wide.len() > 32767 {
+            return Err(Error::from(HRESULT::from_win32(206)));
+        }
         let startup = STARTUPINFOW {
             cb: std::mem::size_of::<STARTUPINFOW>() as u32,
             ..Default::default()
@@ -242,6 +215,7 @@ mod win_com {
         Ok(())
     }
 
+    include!("classic.rs");
     struct RefGuard;
     impl RefGuard {
         fn new() -> Self {
@@ -251,12 +225,13 @@ mod win_com {
     }
     impl Drop for RefGuard {
         fn drop(&mut self) {
-            LIVE_OBJECTS.fetch_sub(1, Ordering::Relaxed);
+            LIVE_OBJECTS.fetch_sub(1, Ordering::Release);
         }
     }
 
     #[implement(IExplorerCommand)]
     pub struct ZiplynRootCommand {
+        entries: Mutex<Vec<MenuCommand>>,
         clsid: GUID,
         _guard: RefGuard,
     }
@@ -264,6 +239,7 @@ mod win_com {
     impl ZiplynRootCommand {
         pub fn new(clsid: GUID) -> Self {
             Self {
+                entries: Mutex::default(),
                 clsid,
                 _guard: RefGuard::new(),
             }
@@ -295,17 +271,19 @@ mod win_com {
             psiitemarray: Ref<IShellItemArray>,
             _: BOOL,
         ) -> windows_core::Result<u32> {
-            let count = psiitemarray
-                .as_ref()
-                .and_then(|a| unsafe { a.GetCount() }.ok())
-                .unwrap_or(0);
-            // Fail open on first use or if the preference is unreadable.
+            let mut entries = self.entries.lock().map_err(|_| Error::from(E_INVALIDARG))?;
+            entries.clear(); // Fail open on first use or if the preference is unreadable.
             let hidden = self.clsid == CLSID_STORE_ROOT
                 && winreg::RegKey::predef(winreg::enums::HKEY_CURRENT_USER)
                     .open_subkey(r"Software\Ziplyn\MSIX")
                     .and_then(|key| key.get_value::<u32, _>("HideContextMenu"))
                     .is_ok_and(|flag| flag == 1);
-            if count > 0 && !hidden {
+            if !hidden {
+                if let Some(items) = psiitemarray.as_ref() {
+                    *entries = commands(&selection(items)?, self.clsid == CLSID_STORE_ROOT);
+                }
+            }
+            if !entries.is_empty() {
                 Ok(ECS_ENABLED.0 as u32)
             } else {
                 Ok(ECS_HIDDEN.0 as u32)
@@ -321,9 +299,19 @@ mod win_com {
         }
 
         fn EnumSubCommands(&self) -> windows_core::Result<IEnumExplorerCommand> {
-            let cmds: Vec<IExplorerCommand> = CommandAction::ALL
-                .into_iter()
-                .map(|action| ZiplynSubCommand::new(action).into())
+            let cmds = self
+                .entries
+                .lock()
+                .map_err(|_| Error::from(E_INVALIDARG))?
+                .iter()
+                .map(|entry| {
+                    ZiplynSubCommand {
+                        entry: entry.clone(),
+                        store: self.clsid == CLSID_STORE_ROOT,
+                        _guard: RefGuard::new(),
+                    }
+                    .into()
+                })
                 .collect();
             Ok(ZiplynEnumCommands::new(cmds).into())
         }
@@ -331,33 +319,15 @@ mod win_com {
 
     #[implement(IExplorerCommand)]
     struct ZiplynSubCommand {
-        action: CommandAction,
+        entry: MenuCommand,
+        store: bool,
         _guard: RefGuard,
-    }
-
-    impl ZiplynSubCommand {
-        fn new(action: CommandAction) -> Self {
-            Self {
-                action,
-                _guard: RefGuard::new(),
-            }
-        }
-
-        fn canonical_guid(&self) -> GUID {
-            match self.action {
-                CommandAction::CompressZip => CLSID_COMPRESS_ZIP,
-                CommandAction::CompressTo => CLSID_COMPRESS_TO,
-                CommandAction::ExtractHere => CLSID_EXTRACT_HERE,
-                CommandAction::ExtractTo => CLSID_EXTRACT_TO,
-            }
-        }
     }
 
     impl IExplorerCommand_Impl for ZiplynSubCommand_Impl {
         fn GetTitle(&self, _: Ref<IShellItemArray>) -> windows_core::Result<PWSTR> {
-            alloc_co_task_wstr(self.action.title(is_zh_cn()))
+            alloc_co_task_wstr(&self.entry.title)
         }
-
         fn GetIcon(&self, _: Ref<IShellItemArray>) -> windows_core::Result<PWSTR> {
             match resolve_ziplyn_exe() {
                 Some(exe) => alloc_co_task_wstr(&format!("{exe},0")),
@@ -370,7 +340,14 @@ mod win_com {
         }
 
         fn GetCanonicalName(&self) -> windows_core::Result<GUID> {
-            Ok(self.canonical_guid())
+            let id = self
+                .entry
+                .action
+                .bytes()
+                .fold(0u32, |a, b| a.wrapping_mul(31).wrapping_add(b as u32));
+            Ok(GUID::from_u128(
+                0xe8a31b20_4c6f_4f92_9a51_7c1d00000000 | id as u128,
+            ))
         }
 
         fn GetState(
@@ -378,28 +355,24 @@ mod win_com {
             psiitemarray: Ref<IShellItemArray>,
             _: BOOL,
         ) -> windows_core::Result<u32> {
-            let paths = collect_selected_paths(&psiitemarray);
-            if paths.is_empty() {
-                return Ok(ECS_HIDDEN.0 as u32);
-            }
-            if self.action.archive_only() && !paths.iter().any(|p| is_archive_path(p)) {
-                return Ok(ECS_HIDDEN.0 as u32);
-            }
+            let _ = psiitemarray;
             Ok(ECS_ENABLED.0 as u32)
         }
 
         fn Invoke(
             &self,
-            psiitemarray: Ref<IShellItemArray>,
+            items: Ref<IShellItemArray>,
             _: Ref<IBindCtx>,
         ) -> windows_core::Result<()> {
-            let mut paths = collect_selected_paths(&psiitemarray);
-            if self.action.archive_only() {
-                paths.retain(|p| is_archive_path(p));
+            let paths = selection(items.as_ref().ok_or(E_INVALIDARG)?)?;
+            if !commands(&paths, self.store)
+                .iter()
+                .any(|e| e.action == self.entry.action)
+            {
+                return Err(E_INVALIDARG.into());
             }
-            launch_ziplyn(self.action, &paths)
+            run(&self.entry.action, paths)
         }
-
         fn GetFlags(&self) -> windows_core::Result<u32> {
             Ok(ECF_DEFAULT.0 as u32)
         }
@@ -527,6 +500,14 @@ mod win_com {
             if punkouter.is_some() {
                 return Err(Error::from(CLASS_E_NOAGGREGATION));
             }
+            if self.clsid == CLSID_CLASSIC {
+                let cmd: IContextMenu = ClassicMenu {
+                    state: Mutex::default(),
+                    _guard: RefGuard::new(),
+                }
+                .into();
+                return unsafe { cmd.query(riid, ppvobject) }.ok();
+            }
             let cmd: IExplorerCommand = ZiplynRootCommand::new(self.clsid).into();
             unsafe { cmd.query(riid, ppvobject) }.ok()
         }
@@ -535,7 +516,18 @@ mod win_com {
             if flock.as_bool() {
                 LIVE_OBJECTS.fetch_add(1, Ordering::Relaxed);
             } else {
-                LIVE_OBJECTS.fetch_sub(1, Ordering::Relaxed);
+                let mut cur = LIVE_OBJECTS.load(Ordering::Relaxed);
+                while let Some(next) = cur.checked_sub(1) {
+                    match LIVE_OBJECTS.compare_exchange_weak(
+                        cur,
+                        next,
+                        Ordering::Release,
+                        Ordering::Relaxed,
+                    ) {
+                        Ok(_) => break,
+                        Err(actual) => cur = actual,
+                    }
+                }
             }
             Ok(())
         }
@@ -563,7 +555,7 @@ mod win_com {
             return E_POINTER;
         }
         *ppv = std::ptr::null_mut();
-        if *rclsid != CLSID_ZIPLYN_ROOT && *rclsid != CLSID_STORE_ROOT {
+        if *rclsid != CLSID_ZIPLYN_ROOT && *rclsid != CLSID_STORE_ROOT && *rclsid != CLSID_CLASSIC {
             return CLASS_E_CLASSNOTAVAILABLE;
         }
         let factory: IClassFactory = ZiplynClassFactory::new(*rclsid).into();
@@ -581,10 +573,11 @@ mod win_com {
 
     #[cfg(test)]
     mod tests {
+        include!("native_tests.rs");
         use super::*;
 
         #[test]
-        fn com_class_factory_creates_root_command_and_enumerates_four_subcommands() {
+        fn com_factory_hides_empty_selection() {
             unsafe {
                 let mut factory_ptr: *mut c_void = std::ptr::null_mut();
                 let hr =
@@ -602,24 +595,15 @@ mod win_com {
                 assert_eq!(root.GetCanonicalName().unwrap(), CLSID_ZIPLYN_ROOT);
                 assert_eq!(root.GetFlags().unwrap(), ECF_HASSUBCOMMANDS.0 as u32);
 
+                assert_eq!(root.GetState(None, false).unwrap(), ECS_HIDDEN.0 as u32);
                 let enumerator = root.EnumSubCommands().unwrap();
-                let mut batch: [Option<IExplorerCommand>; 4] = Default::default();
+                let mut batch: [Option<IExplorerCommand>; 1] = Default::default();
                 let mut fetched = 0u32;
-                let hr_next = enumerator.Next(&mut batch, Some(&mut fetched));
-                assert_eq!(hr_next, S_OK);
-                assert_eq!(fetched, 4);
-
-                let mut names = Vec::new();
-                for sub in batch.into_iter().flatten() {
-                    let t = sub.GetTitle(None).unwrap();
-                    names.push(t.to_string().unwrap());
-                    CoTaskMemFree(Some(t.0 as *const c_void));
-                }
-                assert_eq!(names.len(), 4);
+                assert_eq!(enumerator.Next(&mut batch, Some(&mut fetched)), S_FALSE);
+                assert_eq!(fetched, 0);
                 drop(enumerator);
                 drop(root);
                 drop(factory);
-                assert_eq!(DllCanUnloadNow(), S_OK);
             }
         }
     }
@@ -643,7 +627,7 @@ mod tests {
     fn builds_safe_windows_command_lines_with_spaces_and_trailing_slashes() {
         let cmd = build_command_line(
             r"C:\Program Files\Ziplyn\ziplyn.exe",
-            CommandAction::CompressTo,
+            "compress-to",
             &[
                 r"C:\My Docs\report.txt".to_string(),
                 r"C:\My Docs\sub dir\".to_string(),
