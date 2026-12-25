@@ -30,8 +30,10 @@ pub(crate) struct Integration {
     pub category: usize,
     #[cfg(any(windows, test))]
     pub menu: crate::menu::MenuPreferences,
-    #[cfg(any(windows, test))]
+    #[cfg(windows)]
     pub saved_menu: crate::menu::MenuPreferences,
+    #[cfg(windows)]
+    pub pending_menu: Option<crate::menu::MenuPreferences>,
     #[cfg(any(windows, test))]
     pub preview: usize,
     #[cfg(any(windows, target_os = "macos", target_os = "linux"))]
@@ -65,6 +67,8 @@ pub(crate) struct WorkerResult {
     menu: Option<crate::menu::MenuPreferences>,
     #[cfg(windows)]
     applied_menu: Option<crate::menu::MenuPreferences>,
+    #[cfg(windows)]
+    failed_menu_apply: bool,
 }
 
 impl Integration {
@@ -87,6 +91,11 @@ impl Integration {
 
     pub fn start(&mut self, action: Action, lang: Lang, waker: Option<cpui::Waker>) {
         if self.pending.is_some() {
+            #[cfg(windows)]
+            if let Action::ApplyMenu(prefs) = action {
+                self.pending_menu = Some(prefs);
+                return;
+            }
             self.refresh_pending |= matches!(action, Action::Query);
             return;
         }
@@ -138,6 +147,8 @@ impl Integration {
                         };
                         if op.is_ok() {
                             result.applied_menu = Some(prefs);
+                        } else {
+                            result.failed_menu_apply = true;
                         }
                         op
                     }
@@ -242,13 +253,19 @@ impl Integration {
                     // system consent dialog must not immediately erase its report.
                     if self.error.is_some() {
                         self.refresh_pending = false;
+                        #[cfg(windows)]
+                        {
+                            self.pending_menu = None;
+                        }
                     }
                     #[cfg(windows)]
                     {
                         self.packaged = result.packaged;
                         if let Some(prefs) = result.menu {
-                            if self.menu == self.saved_menu
-                                || result.applied_menu.as_ref() == Some(&self.menu)
+                            if self.pending_menu.is_none()
+                                && (self.menu == self.saved_menu
+                                    || result.applied_menu.as_ref() == Some(&self.menu)
+                                    || (self.error.is_some() && result.failed_menu_apply))
                             {
                                 self.menu = prefs.clone();
                             }
@@ -452,6 +469,47 @@ mod tests {
         );
         assert_eq!(state.menu, state.saved_menu);
         assert!(state.error.is_none());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn pending_menu_prevents_stale_overwrite_and_failed_apply_menu_rolls_back() {
+        let mut state = Integration::default();
+        let initial = state.menu.clone();
+        let mut edited = initial.clone();
+        edited.formats.push("7z".into());
+
+        // User toggles 7z on, then quickly back off while the first ApplyMenu is in flight.
+        state.menu = initial.clone();
+        state.pending_menu = Some(initial.clone());
+        deliver(
+            &mut state,
+            WorkerResult {
+                menu: Some(edited.clone()),
+                applied_menu: Some(edited.clone()),
+                ..Default::default()
+            },
+        );
+        // Stale in-flight response must not overwrite user's reverted selection.
+        assert_eq!(state.menu, initial);
+        assert_eq!(state.saved_menu, edited);
+
+        // ApplyMenu fails and rolls registry back to `initial` -> menu syncs back, error stays.
+        state.pending_menu = None;
+        state.menu = edited;
+        state.saved_menu = initial.clone();
+        deliver(
+            &mut state,
+            WorkerResult {
+                menu: Some(initial.clone()),
+                failed_menu_apply: true,
+                error: Some("registry write failed".into()),
+                ..Default::default()
+            },
+        );
+        assert_eq!(state.menu, initial);
+        assert_eq!(state.saved_menu, initial);
+        assert_eq!(state.error.as_deref(), Some("registry write failed"));
     }
 
     #[cfg(windows)]
