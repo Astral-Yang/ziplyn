@@ -3,6 +3,30 @@
 All notable changes to Ziplyn (forked from **Ziplark v0.7.0**, powered by `ziplark-core`) are documented here.
 This project adheres to [Semantic Versioning](https://semver.org).
 
+## [Unreleased]
+
+### Added
+- **On-Demand All-Users Windows NSIS Installer & Scope Isolation** (`0ef9254`): Added an installation scope step (`Only for me` / `For all users`) to the Windows NSIS installer while keeping personal installs unelevated by default. All-users setup elevates on demand to install into `Program Files\Ziplyn` (classic context menu without Sparse MSIX), checks machine registration ownership to avoid hijacking conflicting copies, preserves existing scope and directory across upgrades, supports silent `/S` with `/CurrentUser` or `/AllUsers`, isolates per-user menu preferences and visibility toggles, and adds lifecycle/diagnostic tests (`scripts/test-nsis.py`).
+- **Windows Explorer Menu Diagnostics** (`0ef9254`): Added read-only registry and policy diagnostics (`menu_diagnostics`) across the Settings UI and CLI (`ziplark shell status`) to surface `HKCU`/`HKLM` registration conflicts, incomplete entries, UAC-disabled / `EnforceShellExtensionSecurity` / `Blocked` warnings, and user-profile DLL warnings in `HKLM`.
+- **Pending Shell-Extension DLL Reload Detection & Restart Explorer** (`4fcc23e`): Detects when a whitelisted `ziplyn_shell_ext*.old` backup file created during an NSIS upgrade is newer than the current session's `explorer.exe` start time (or system boot time fallback), shows a reload banner with a confirmation dialog in Settings, safely restarts current-session Explorer (relying on Winlogon auto-restart before spawning explicitly, cleaning up unlocked `.old` backups best-effort), and tracks restart state independently from menu saves.
+
+### Fixed
+- **NTFS `ChangeTime` Reload Detection** (`4fcc23e`): Read NTFS `FILE_BASIC_INFO.change_time` via `CreateFileW(FILE_READ_ATTRIBUTES)` + `GetFileInformationByHandleEx` (falling back to `modified()` when unavailable) instead of `mtime`, since same-volume NTFS renames during NSIS upgrades preserve the old DLL's `LastWriteTime` and previously prevented reload hints from triggering.
+- **NSIS Upgrade `/REBOOTOK` Scope & Reboot Prompt** (`4fcc23e`): Restricted `Delete /REBOOTOK` for locked `.old` DLL backups in `packaging/windows/ziplyn.nsi` to `AllUsers` installs and immediately cleared `RebootFlag` (`SetRebootFlag false`) so per-user upgrades do not set spurious error flags and all-users upgrades do not force a reboot wizard page.
+- **Explorer Restart Race & Pending UI State** (`4fcc23e`): Skipped `ERROR_INVALID_PARAMETER` (`87`) when an `explorer.exe` exits between snapshot enumeration and `OpenProcess`, treated `TerminateProcess` failures with `WAIT_OBJECT_0` as already exited, replaced `shell_is_running()` with `shell_has_restarted(old_pids)` so lingering old PIDs cannot falsely report recovery, and included `pending_restart_explorer` in `is_restarting_explorer()` so queued restarts immediately reflect **Restarting…**.
+
+### 中文说明
+
+#### 新增
+- **Windows NSIS 按需全用户安装与作用域隔离**（`0ef9254`）：在 Windows NSIS 安装器中加入安装范围选择（**仅为我安装** / **为所有用户安装**），个人安装默认不提权；全用户安装按需提权至 `Program Files\Ziplyn`（注册经典右键菜单，不含 Sparse MSIX），升级时保留既有作用域与目录，校验机器级注册归属避免覆盖冲突副本，支持 `/S` 静默参数搭配 `/CurrentUser` 或 `/AllUsers`，各用户可独立隐藏菜单与配置偏好，并新增 `scripts/test-nsis.py` 生命周期与诊断测试。
+- **Windows 资源管理器菜单诊断**（`0ef9254`）：在设置界面与 CLI（`ziplark shell status`）新增只读注册表与策略诊断（`menu_diagnostics`），报告 `HKCU`/`HKLM` 注册冲突、残缺项、UAC 关闭 / `EnforceShellExtensionSecurity` / `Blocked` 警告以及 `HKLM` 指向用户目录 DLL 的风险。
+- **右键菜单扩展 DLL 更新检测与重启资源管理器**（`4fcc23e`）：通过比较白名单 `ziplyn_shell_ext*.old` 备份文件与当前会话 `explorer.exe` 启动时间（回退至系统启动时间）检测待加载的新版扩展，在设置页展示提示与二次确认对话框，安全重启当前会话资源管理器（优先等待 Winlogon 自动拉起，尽力清理未占用的 `.old` 备份），并将重启状态与菜单保存状态独立追踪。
+
+#### 修复
+- **NTFS `ChangeTime` 更新检测**（`4fcc23e`）：改用 `CreateFileW(FILE_READ_ATTRIBUTES)` + `GetFileInformationByHandleEx` 读取 `FILE_BASIC_INFO.change_time`（不可用时回退 `modified()`），修复 NSIS 升级同卷 `Rename` 保留旧 DLL `LastWriteTime` 导致更新提示恒不触发的问题。
+- **NSIS 升级 `/REBOOTOK` 作用域与重启向导副作用**（`4fcc23e`）：将 `packaging/windows/ziplyn.nsi` 中锁定 `.old` 备份的 `Delete /REBOOTOK` 限制在 `AllUsers` 安装，并立即执行 `SetRebootFlag false`，避免个人非提权安装产生错误标志以及安装结束页强迫用户重启电脑。
+- **重启资源管理器竞态与排队按钮状态**（`4fcc23e`）：`OpenProcess` 遇到 `ERROR_INVALID_PARAMETER`（`87`）时直接跳过，`TerminateProcess` 失败但 `WaitForSingleObject == WAIT_OBJECT_0` 时视为已退出；将 `shell_is_running()` 替换为 `shell_has_restarted(old_pids)` 以防未退完的旧 PID 误判 Shell 已恢复；`is_restarting_explorer()` 纳入 `pending_restart_explorer`，使排队中的重启操作下一帧立即显示“正在重启…”。
+
 ## [1.1.1] — 2026-12
 
 ### Added
