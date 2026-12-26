@@ -51,6 +51,8 @@ pub const DLG_SALVAGE: &str = "ziplyn-dlg-salvage";
 pub const DLG_REMOVE: &str = "ziplyn-dlg-remove";
 pub const DLG_ADD_DROPPED: &str = "ziplyn-dlg-add-dropped";
 pub const DLG_ASSOC_HINT: &str = "ziplyn-dlg-assoc-hint";
+#[cfg(windows)]
+pub const DLG_RESTART_EXPLORER: &str = "ziplyn-dlg-restart-explorer";
 
 pub fn any_modal_open(ui: &Ui<'_>) -> bool {
     [
@@ -68,6 +70,8 @@ pub fn any_modal_open(ui: &Ui<'_>) -> bool {
         DLG_REMOVE,
         DLG_ADD_DROPPED,
         DLG_ASSOC_HINT,
+        #[cfg(windows)]
+        DLG_RESTART_EXPLORER,
         create::PROGRESS_DIALOG,
     ]
     .into_iter()

@@ -19,6 +19,8 @@ pub(crate) enum Action {
     ApplyAssociations(Vec<&'static str>),
     #[cfg(windows)]
     OpenSystemDefaults,
+    #[cfg(windows)]
+    RestartExplorer,
 }
 
 #[cfg(any(windows, target_os = "macos", target_os = "linux"))]
@@ -38,11 +40,44 @@ pub(crate) enum AssocNotice {
     Failed(String),
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum PendingOp {
+    Query,
+    #[cfg(windows)]
+    ApplyMenu,
+    Install,
+    Remove,
+    #[cfg(any(windows, target_os = "macos", target_os = "linux"))]
+    ApplyAssociations,
+    #[cfg(windows)]
+    OpenSystemDefaults,
+    #[cfg(windows)]
+    RestartExplorer,
+}
+
+impl Action {
+    fn op(&self) -> PendingOp {
+        match self {
+            Self::Query => PendingOp::Query,
+            #[cfg(windows)]
+            Self::ApplyMenu(_) => PendingOp::ApplyMenu,
+            Self::Install => PendingOp::Install,
+            Self::Remove => PendingOp::Remove,
+            #[cfg(any(windows, target_os = "macos", target_os = "linux"))]
+            Self::ApplyAssociations(_) => PendingOp::ApplyAssociations,
+            #[cfg(windows)]
+            Self::OpenSystemDefaults => PendingOp::OpenSystemDefaults,
+            #[cfg(windows)]
+            Self::RestartExplorer => PendingOp::RestartExplorer,
+        }
+    }
+}
+
 #[derive(Default)]
 pub(crate) struct Integration {
     pub status: Option<ShellStatus>,
     pub pending: Option<Receiver<WorkerResult>>,
-    pub pending_is_menu: bool,
+    pub pending_op: Option<PendingOp>,
     pub error: Option<String>,
     pub focused: bool,
     pub category: usize,
@@ -52,6 +87,12 @@ pub(crate) struct Integration {
     pub saved_menu: crate::menu::MenuPreferences,
     #[cfg(windows)]
     pub pending_menu: Option<crate::menu::MenuPreferences>,
+    #[cfg(windows)]
+    pub pending_restart_explorer: bool,
+    #[cfg(windows)]
+    pub restart_explorer_notice: Option<std::result::Result<(), String>>,
+    #[cfg(windows)]
+    pub last_restarted_old_change_time: Option<std::time::SystemTime>,
     #[cfg(any(windows, test))]
     pub preview: usize,
     #[cfg(any(windows, target_os = "macos", target_os = "linux"))]
@@ -92,6 +133,8 @@ pub(crate) struct WorkerResult {
     #[cfg(windows)]
     diagnostics: shell::windows::MenuDiagnostics,
     #[cfg(windows)]
+    restart_result: Option<std::result::Result<(), String>>,
+    #[cfg(windows)]
     menu: Option<crate::menu::MenuPreferences>,
     #[cfg(windows)]
     applied_menu: Option<crate::menu::MenuPreferences>,
@@ -104,6 +147,22 @@ pub(crate) struct WorkerResult {
 }
 
 impl Integration {
+    pub fn is_saving_menu(&self) -> bool {
+        #[cfg(windows)]
+        {
+            self.pending_op == Some(PendingOp::ApplyMenu)
+        }
+        #[cfg(not(windows))]
+        {
+            false
+        }
+    }
+
+    #[cfg(windows)]
+    pub fn is_restarting_explorer(&self) -> bool {
+        self.pending_op == Some(PendingOp::RestartExplorer) || self.pending_restart_explorer
+    }
+
     #[cfg(windows)]
     pub fn registered(&self, ext: &str) -> bool {
         self.registered.contains(ext)
@@ -128,22 +187,22 @@ impl Integration {
     pub fn start(&mut self, action: Action, lang: Lang, waker: Option<cpui::Waker>) {
         if self.pending.is_some() {
             #[cfg(windows)]
-            if let Action::ApplyMenu(prefs) = action {
-                self.pending_menu = Some(prefs);
-                return;
+            match action {
+                Action::ApplyMenu(prefs) => {
+                    self.pending_menu = Some(prefs);
+                    return;
+                }
+                Action::RestartExplorer => {
+                    self.pending_restart_explorer = true;
+                    return;
+                }
+                _ => {}
             }
             self.refresh_pending |= matches!(action, Action::Query);
             return;
         }
         self.refresh_pending = false;
-        #[cfg(windows)]
-        {
-            self.pending_is_menu = matches!(action, Action::ApplyMenu(_));
-        }
-        #[cfg(not(windows))]
-        {
-            self.pending_is_menu = false;
-        }
+        self.pending_op = Some(action.op());
         let (tx, rx) = mpsc::channel();
         self.pending = Some(rx);
         self.error = None;
@@ -232,6 +291,18 @@ impl Integration {
                     }
                     #[cfg(windows)]
                     Action::OpenSystemDefaults => open_defaults(),
+                    #[cfg(windows)]
+                    Action::RestartExplorer => match shell::windows::restart_explorer() {
+                        Ok(()) => {
+                            result.restart_result = Some(Ok(()));
+                            Ok(())
+                        }
+                        Err(e) => {
+                            let msg = e.to_string();
+                            result.restart_result = Some(Err(msg));
+                            Err(e)
+                        }
+                    },
                 };
                 #[cfg(any(windows, target_os = "macos", target_os = "linux"))]
                 {
@@ -300,7 +371,7 @@ impl Integration {
             match rx.try_recv() {
                 Ok(result) => {
                     self.pending = None;
-                    self.pending_is_menu = false;
+                    self.pending_op = None;
                     self.status = result.status;
                     self.error = result.error;
                     // An Apply already queried the platform. A focus event from a
@@ -321,7 +392,25 @@ impl Integration {
                     #[cfg(windows)]
                     {
                         self.packaged = result.packaged;
+                        if let Some(restart) = result.restart_result {
+                            if restart.is_ok() {
+                                self.last_restarted_old_change_time = self
+                                    .diagnostics
+                                    .latest_old_change_time
+                                    .or(result.diagnostics.latest_old_change_time)
+                                    .or_else(|| Some(std::time::SystemTime::now()));
+                            }
+                            self.restart_explorer_notice = Some(restart);
+                        }
                         self.diagnostics = result.diagnostics;
+                        if let (Some(seen), Some(current)) = (
+                            self.last_restarted_old_change_time,
+                            self.diagnostics.latest_old_change_time,
+                        ) {
+                            if current <= seen {
+                                self.diagnostics.pending_dll_reload = false;
+                            }
+                        }
                         if let Some(prefs) = result.menu {
                             if self.pending_menu.is_none()
                                 && (self.menu == self.saved_menu
@@ -410,7 +499,7 @@ impl Integration {
                 }
                 Err(mpsc::TryRecvError::Disconnected) => {
                     self.pending = None;
-                    self.pending_is_menu = false;
+                    self.pending_op = None;
                     self.error = Some("Integration worker stopped".into());
                 }
                 Err(mpsc::TryRecvError::Empty) => {}
@@ -656,6 +745,78 @@ mod tests {
         // Editing selection clears the stale apply report.
         state.edit_selection().insert(".zip");
         assert!(state.last_assoc_report.is_none());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn restart_explorer_queues_when_busy_tracks_op_and_rearms_for_newer_backup() {
+        use std::time::{Duration, UNIX_EPOCH};
+
+        let mut state = Integration::default();
+        let t1 = UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+        let t2 = t1 + Duration::from_secs(60);
+        state.diagnostics.pending_dll_reload = true;
+        state.diagnostics.latest_old_change_time = Some(t1);
+
+        // Simulate an in-flight ApplyMenu: RestartExplorer must queue instead of dropping.
+        let (tx, rx) = mpsc::channel();
+        state.pending = Some(rx);
+        state.pending_op = Some(PendingOp::ApplyMenu);
+        assert!(state.is_saving_menu());
+        assert!(!state.is_restarting_explorer());
+
+        state.start(Action::RestartExplorer, Lang::En, None);
+        assert!(state.pending_restart_explorer);
+        assert!(state.is_restarting_explorer());
+
+        tx.send(WorkerResult::default()).unwrap();
+        state.update();
+        assert!(state.pending.is_none());
+        assert!(!state.is_saving_menu());
+        assert!(state.is_restarting_explorer());
+        assert!(state.pending_restart_explorer);
+
+        // PendingOp::RestartExplorer is mutually exclusive with ApplyMenu.
+        state.pending_restart_explorer = false;
+        let (_tx2, rx2) = mpsc::channel();
+        state.pending = Some(rx2);
+        state.pending_op = Some(PendingOp::RestartExplorer);
+        assert!(state.is_restarting_explorer());
+        assert!(!state.is_saving_menu());
+        drop(_tx2);
+        state.pending = None;
+        state.pending_op = None;
+
+        // Same `.old` change_time stays suppressed after restart; a newer `.old` re-arms warning.
+        state.diagnostics.latest_old_change_time = Some(t1);
+        deliver(
+            &mut state,
+            WorkerResult {
+                restart_result: Some(Ok(())),
+                diagnostics: shell::windows::MenuDiagnostics {
+                    pending_dll_reload: true,
+                    latest_old_change_time: Some(t1),
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+        );
+        assert_eq!(state.restart_explorer_notice.take(), Some(Ok(())));
+        assert!(state.restart_explorer_notice.is_none());
+        assert!(!state.diagnostics.pending_dll_reload);
+
+        deliver(
+            &mut state,
+            WorkerResult {
+                diagnostics: shell::windows::MenuDiagnostics {
+                    pending_dll_reload: true,
+                    latest_old_change_time: Some(t2),
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+        );
+        assert!(state.diagnostics.pending_dll_reload);
     }
 
     #[cfg(windows)]

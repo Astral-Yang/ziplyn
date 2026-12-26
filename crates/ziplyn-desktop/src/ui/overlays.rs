@@ -6,6 +6,8 @@ use crate::format::fmt_bytes;
 use crate::i18n::Lang;
 #[cfg(any(windows, target_os = "macos", target_os = "linux"))]
 use crate::ui::DLG_ASSOC_HINT;
+#[cfg(windows)]
+use crate::ui::DLG_RESTART_EXPLORER;
 use crate::ui::{
     DLG_ADD_DROPPED, DLG_CLEAR_SAVED, DLG_DIFF, DLG_GREP, DLG_HASH, DLG_OVERWRITE, DLG_PASSWORD,
     DLG_REMOVE, DLG_RENAME, DLG_SALVAGE, DLG_VAULT, SHEET_SETTINGS,
@@ -20,8 +22,16 @@ const HASH_ALGO_OPTIONS: [(HashAlgorithm, &str); 3] = [
 ];
 
 #[cfg(windows)]
-fn menu_diagnostics(ui: &mut Ui<'_>, d: &ziplark_core::shell::windows::MenuDiagnostics, zh: bool) {
+fn menu_diagnostics(
+    ui: &mut Ui<'_>,
+    d: &ziplark_core::shell::windows::MenuDiagnostics,
+    zh: bool,
+    show_reload_hint: bool,
+    busy: bool,
+    restarting: bool,
+) -> bool {
     use ziplark_core::shell::windows::{MenuWarning::*, Registration};
+    let mut want_restart = false;
     let mut note = |cn: &str, en: &str| {
         ui.text(if zh { cn } else { en }).text_sm();
     };
@@ -53,6 +63,52 @@ fn menu_diagnostics(ui: &mut Ui<'_>, d: &ziplark_core::shell::windows::MenuDiagn
             Unknown => note("部分经典菜单配置无法读取，未能完成检查。", "Some classic menu settings could not be checked."),
         }
     }
+    if show_reload_hint && d.pending_dll_reload {
+        let t = ui.theme();
+        ui.column()
+            .w_fill()
+            .p(10)
+            .gap(8)
+            .rounded(8)
+            .border(1, t.border)
+            .bg(t.surface)
+            .children(|ui| {
+                ui.row().w_fill().gap(8).items_start().children(|ui| {
+                    ui.icon(IconName::Alert).size(15);
+                    ui.column().w_fill().gap(2).children(|ui| {
+                        ui.text(if zh {
+                            "检测到右键菜单扩展已更新，重启资源管理器后新功能才会生效。"
+                        } else {
+                            "Explorer extension was updated. Restart Explorer to load the new version."
+                        })
+                        .text_sm();
+                    });
+                });
+                ui.row().children(|ui| {
+                    let btn_label = if restarting {
+                        if zh {
+                            "正在重启…"
+                        } else {
+                            "Restarting…"
+                        }
+                    } else if zh {
+                        "重启资源管理器"
+                    } else {
+                        "Restart Explorer"
+                    };
+                    if ui
+                        .button(btn_label)
+                        .outline()
+                        .small()
+                        .disabled(busy || restarting)
+                        .clicked()
+                    {
+                        want_restart = true;
+                    }
+                });
+            });
+    }
+    want_restart
 }
 
 pub fn render_overlays(app: &mut ZiplynApp, ui: &mut Ui<'_>) {
@@ -227,9 +283,9 @@ fn render_menu_editor(
     state: &mut crate::integration::Integration,
     ui: &mut Ui<'_>,
     zh: bool,
-    busy: bool,
 ) -> bool {
     let text = |cn, en| if zh { cn } else { en };
+    let saving = state.is_saving_menu();
     let menu = &mut state.menu;
     let t = ui.theme();
     let mut changed = false;
@@ -529,7 +585,7 @@ fn render_menu_editor(
             *menu = Default::default();
             changed = true;
         }
-        ui.text(if busy {
+        ui.text(if saving {
             text("正在保存…", "Saving…")
         } else {
             text("修改即时生效", "Applies immediately")
@@ -783,7 +839,9 @@ fn render_settings_sheet(app: &mut ZiplynApp, ui: &mut Ui<'_>) {
     let mut want_system_defaults = false;
     let zh = app.lang == Lang::ZhCn;
     let busy = app.integration.pending.is_some();
-    let shell_busy = busy && !app.integration.pending_is_menu;
+    let shell_busy = busy && !app.integration.is_saving_menu();
+    #[cfg(windows)]
+    let restarting_explorer = app.integration.is_restarting_explorer();
     let lbl_settings = app.t("dlg_settings");
     let lbl_appearance = app.t("lbl_appearance");
     let lbl_language = app.t("lbl_language");
@@ -801,6 +859,8 @@ fn render_settings_sheet(app: &mut ZiplynApp, ui: &mut Ui<'_>) {
 
     let mut want_install_shell = false;
     let mut want_uninstall_shell = false;
+    #[cfg(windows)]
+    let mut want_restart_explorer = false;
     let mut want_close = false;
 
     ui.sheet(SHEET_SETTINGS)
@@ -1006,12 +1066,29 @@ fn render_settings_sheet(app: &mut ZiplynApp, ui: &mut Ui<'_>) {
                                             }
                                         }
                                         #[cfg(windows)]
-                                        menu_diagnostics(ui, &app.integration.diagnostics, zh);
+                                        {
+                                            let show_reload_hint = !managed
+                                                || app
+                                                    .integration
+                                                    .status
+                                                    .as_ref()
+                                                    .is_some_and(|s| s.installed);
+                                            if menu_diagnostics(
+                                                ui,
+                                                &app.integration.diagnostics,
+                                                zh,
+                                                show_reload_hint,
+                                                busy,
+                                                restarting_explorer,
+                                            ) {
+                                                want_restart_explorer = true;
+                                            }
+                                        }
                                     });
 
                             #[cfg(windows)]
                             if app.integration.status.is_some() {
-                                apply_menu = render_menu_editor(&mut app.integration, ui, zh, busy);
+                                apply_menu = render_menu_editor(&mut app.integration, ui, zh);
                             }
                         }
                         _ => {
@@ -1053,6 +1130,10 @@ fn render_settings_sheet(app: &mut ZiplynApp, ui: &mut Ui<'_>) {
     }
     if want_uninstall_shell {
         app.integration_action(Action::Remove);
+    }
+    #[cfg(windows)]
+    if want_restart_explorer {
+        ui.open_dialog(DLG_RESTART_EXPLORER);
     }
     #[cfg(any(windows, target_os = "macos", target_os = "linux"))]
     if want_apply_assoc {
@@ -2690,6 +2771,32 @@ fn render_alert_dialogs(app: &mut ZiplynApp, ui: &mut Ui<'_>) {
         app.vault_clear_saved_async();
     }
 
+    #[cfg(windows)]
+    if ui
+        .alert_dialog(
+            DLG_RESTART_EXPLORER,
+            if zh {
+                "重启资源管理器"
+            } else {
+                "Restart Explorer"
+            },
+        )
+        .description(if zh {
+            "这会关闭并重新启动 Windows 资源管理器，以加载新版右键菜单扩展。任务栏会短暂闪屏，已打开的文件夹窗口会被关闭，正在进行的文件复制或移动操作可能会被中断。"
+        } else {
+            "This restarts Windows Explorer to load the updated context menu extension. The taskbar will flash briefly, open folder windows will close, and active file copy or move operations may be interrupted."
+        })
+        .confirm(if zh {
+            "重启资源管理器"
+        } else {
+            "Restart Explorer"
+        })
+        .danger()
+        .confirmed()
+    {
+        app.integration_action(crate::integration::Action::RestartExplorer);
+    }
+
     // 4. Add dropped files into open modifiable archive
     let drop_count = app.add_dropped_paths.len();
     let drop_msg = if zh {
@@ -2779,7 +2886,7 @@ mod association_tests {
         impl cpui::App for Editor {
             fn ui(&mut self, ui: &mut Ui<'_>) {
                 ui.column().w_fill().children(|ui| {
-                    if render_menu_editor(&mut self.state, ui, true, false) {
+                    if render_menu_editor(&mut self.state, ui, true) {
                         self.applies += 1;
                     }
                 });
@@ -3003,5 +3110,93 @@ mod association_tests {
         app2.pending_select_entry = Some("old.txt".into());
         app2.open_archive_path(std::path::PathBuf::from("nonexistent-other.zip"));
         assert!(app2.pending_select_entry.is_none());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn pending_dll_reload_shows_hint_and_opens_restart_confirmation_dialog() {
+        struct SettingsHost {
+            app: ZiplynApp,
+            opened_once: bool,
+            dialog_opened: bool,
+        }
+        impl cpui::App for SettingsHost {
+            fn ui(&mut self, ui: &mut Ui<'_>) {
+                ui.set_locale(cpui::Locale::zh_cn());
+                if !self.opened_once {
+                    self.opened_once = true;
+                    ui.open_dialog(SHEET_SETTINGS);
+                }
+                render_overlays(&mut self.app, ui);
+                self.dialog_opened = ui.is_dialog_open(DLG_RESTART_EXPLORER);
+            }
+        }
+
+        let mut app = ZiplynApp::default();
+        app.lang = Lang::ZhCn;
+        app.integration.category = 3;
+        app.integration.status = Some(ziplark_core::shell::ShellStatus {
+            supported: true,
+            installed: true,
+            platform: "Windows Explorer",
+            details: vec![("Ziplyn (IContextMenu)".into(), true)],
+        });
+        let mut h = Harness::with(
+            cpui_test::Setup::new().size(900, 900),
+            SettingsHost {
+                app,
+                opened_once: false,
+                dialog_opened: false,
+            },
+        );
+        h.frame();
+        assert!(h.find(Role::Button, "重启资源管理器").is_none());
+
+        // Pending reload card appears on CurrentUser install.
+        h.app.app.integration.diagnostics.pending_dll_reload = true;
+        h.frame();
+        assert!(h
+            .find(
+                Role::Label,
+                "检测到右键菜单扩展已更新，重启资源管理器后新功能才会生效。"
+            )
+            .is_some());
+        assert!(h.find(Role::Button, "重启资源管理器").is_some());
+
+        // AllUsers managed switch turned off suppresses the reload card.
+        h.app.app.integration.diagnostics.machine_install = true;
+        h.app.app.integration.status.as_mut().unwrap().installed = false;
+        h.frame();
+        assert!(h.find(Role::Button, "重启资源管理器").is_none());
+        h.app.app.integration.status.as_mut().unwrap().installed = true;
+        h.app.app.integration.diagnostics.machine_install = false;
+        h.frame();
+
+        // While restarting Explorer, button shows "正在重启…" and menu editor does NOT show "正在保存…".
+        let (_tx, rx) = std::sync::mpsc::channel();
+        h.app.app.integration.pending = Some(rx);
+        h.app.app.integration.pending_op = Some(crate::integration::PendingOp::RestartExplorer);
+        h.frame();
+        assert!(h.find(Role::Button, "正在重启…").is_some());
+        assert!(h.find(Role::Label, "正在保存…").is_none());
+        h.app.app.integration.pending = None;
+        h.app.app.integration.pending_op = None;
+        drop(_tx);
+        h.frame();
+
+        // Clicking opens confirmation dialog with danger copy; cancelling closes it.
+        h.click(Role::Button, "重启资源管理器");
+        h.frame();
+        assert!(h.app.dialog_opened);
+        assert!(
+            h.find(
+                Role::Label,
+                "这会关闭并重新启动 Windows 资源管理器，以加载新版右键菜单扩展。任务栏会短暂闪屏，已打开的文件夹窗口会被关闭，正在进行的文件复制或移动操作可能会被中断。"
+            )
+            .is_some()
+        );
+        h.click(Role::Button, "取消");
+        h.frame();
+        assert!(!h.app.dialog_opened);
     }
 }

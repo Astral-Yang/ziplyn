@@ -135,6 +135,11 @@ Section "Ziplyn"
   StrCmp $0 0 restore_dll
   ${If} $2 != ""
     Delete "$2"
+    ${If} $Scope == "AllUsers"
+      IfFileExists "$2" 0 +3
+        Delete /REBOOTOK "$2"
+        SetRebootFlag false
+    ${EndIf}
   ${EndIf}
 !ifdef SPARSE_MSIX_PATH
   ${If} $Scope == "CurrentUser"

@@ -13,7 +13,8 @@ use winreg::{
 #[path = "shell_windows_diagnostics.rs"]
 mod diagnostics;
 pub use diagnostics::{
-    is_machine_install, menu_diagnostics, MenuDiagnostics, MenuWarning, Registration,
+    is_machine_install, menu_diagnostics, restart_explorer, MenuDiagnostics, MenuWarning,
+    Registration,
 };
 
 // Only archive extensions, not every ZIP-based document the detector can inspect.

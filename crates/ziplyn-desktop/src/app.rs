@@ -2078,11 +2078,36 @@ impl ZiplynApp {
     pub(crate) fn process_task_events(&mut self) {
         self.integration.update();
         #[cfg(windows)]
+        if let Some(notice) = self.integration.restart_explorer_notice.take() {
+            match notice {
+                Ok(()) => {
+                    let msg = if self.lang == Lang::ZhCn {
+                        "已重启资源管理器，新版右键菜单已生效"
+                    } else {
+                        "Explorer restarted. The updated context menu is now active."
+                    };
+                    self.push_toast(ToastKind::Success, msg, None);
+                }
+                Err(err) => {
+                    let msg = if self.lang == Lang::ZhCn {
+                        format!("未能自动重启资源管理器（{err}）。请打开任务管理器，右键「Windows 资源管理器」选择「重新启动」。")
+                    } else {
+                        format!("Could not restart Explorer ({err}). Open Task Manager, right-click Windows Explorer, and choose Restart.")
+                    };
+                    self.integration.error = Some(msg.clone());
+                    self.push_toast(ToastKind::Error, msg, None);
+                }
+            }
+        }
+        #[cfg(windows)]
         if self.integration.pending.is_none() {
             if let Some(queued) = self.integration.pending_menu.take() {
                 if queued != self.integration.saved_menu {
                     self.integration_action(crate::integration::Action::ApplyMenu(queued));
                 }
+            } else if self.integration.pending_restart_explorer {
+                self.integration.pending_restart_explorer = false;
+                self.integration_action(crate::integration::Action::RestartExplorer);
             }
         }
         if self.integration.refresh_pending && self.integration.pending.is_none() {
