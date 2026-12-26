@@ -45,6 +45,7 @@ impl fmt::Debug for RedactedSecret {
 #[derive(Debug, Clone, Default)]
 pub struct PasswordPlan {
     pub try_none_first: bool,
+    pub is_auto_try: bool,
     pub candidates: Vec<VaultCandidate>,
 }
 
@@ -101,6 +102,7 @@ where
     let started = Instant::now();
     let mut last_notice: Option<Instant> = None;
     let total = plan.candidates.len();
+    let reported_tried = |tried: usize| if plan.is_auto_try { tried } else { 0 };
     let mut tried = 0usize;
     let mut saw_bad = false;
 
@@ -111,10 +113,11 @@ where
         if skip_auto.load(Ordering::Relaxed) {
             return CandidateRunOutcome::PasswordExhausted {
                 bad_password: saw_bad,
-                tried_count: tried,
+                tried_count: reported_tried(tried),
             };
         }
-        if started.elapsed() >= TRY_PASSWORD_SHOW_DELAY
+        if plan.is_auto_try
+            && started.elapsed() >= TRY_PASSWORD_SHOW_DELAY
             && last_notice.is_none_or(|t| t.elapsed() >= PROGRESS_INTERVAL)
         {
             last_notice = Some(Instant::now());
@@ -145,7 +148,7 @@ where
 
     CandidateRunOutcome::PasswordExhausted {
         bad_password: saw_bad,
-        tried_count: tried,
+        tried_count: reported_tried(tried),
     }
 }
 
@@ -511,6 +514,10 @@ impl TaskRunner {
         self.pending_password_plan = Some(plan);
     }
 
+    pub(crate) fn next_task_id(&self) -> u64 {
+        self.next_id
+    }
+
     pub fn set_waker(&mut self, waker: Waker) {
         self.waker = Some(waker);
     }
@@ -558,6 +565,7 @@ impl TaskRunner {
         match clean_opt(explicit) {
             Some(pw) => PasswordPlan {
                 try_none_first: false,
+                is_auto_try: false,
                 candidates: vec![VaultCandidate {
                     secret: Zeroizing::new(pw),
                     saved_id: None,
@@ -1299,6 +1307,7 @@ impl TaskRunner {
                 } else {
                     Vec::new()
                 };
+                let right_is_auto_try = plan.is_auto_try && !right_candidates.is_empty();
                 match run_with_candidates(id, plan, &cancel, &skip_auto, &tx, &waker, |pw| {
                     probe_archive_password(&left, &pw, &None, &cancel, &skip_auto)?;
                     Ok(pw)
@@ -1315,6 +1324,7 @@ impl TaskRunner {
                         );
                         let right_plan = PasswordPlan {
                             try_none_first: true,
+                            is_auto_try: right_is_auto_try,
                             candidates: right_candidates,
                         };
                         match run_with_candidates(
@@ -2053,6 +2063,7 @@ mod tests {
         let skip = AtomicBool::new(false);
         let plan = PasswordPlan {
             try_none_first: true,
+            is_auto_try: true,
             candidates: vec![
                 VaultCandidate {
                     secret: Zeroizing::new("wrong-1".into()),
@@ -2090,6 +2101,7 @@ mod tests {
         let skip_now = AtomicBool::new(true);
         let plan2 = PasswordPlan {
             try_none_first: false,
+            is_auto_try: true,
             candidates: vec![VaultCandidate {
                 secret: Zeroizing::new("never-tried".into()),
                 saved_id: Some(1),
@@ -2108,6 +2120,7 @@ mod tests {
         // Non-password errors abort immediately instead of trying more candidates.
         let plan3 = PasswordPlan {
             try_none_first: false,
+            is_auto_try: true,
             candidates: vec![
                 VaultCandidate {
                     secret: Zeroizing::new("a".into()),
@@ -2153,6 +2166,7 @@ mod tests {
         let mut runner = TaskRunner::new();
         runner.set_password_plan(PasswordPlan {
             try_none_first: true,
+            is_auto_try: true,
             candidates: vec![
                 VaultCandidate {
                     secret: Zeroizing::new("wrong-first".into()),

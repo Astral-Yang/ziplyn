@@ -1005,3 +1005,88 @@ fn single_click_selects_and_inline_previews_silently_without_binary_hex() {
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn password_dialog_pick_saved_selects_fills_and_unlocks() {
+    use cpui_test::Setup;
+    let dir = make_temp_dir("pw_pick_fill");
+    let src = dir.join("secret.txt");
+    fs::write(&src, b"top secret").unwrap();
+    let archive = dir.join("enc.zip");
+    ziplark_core::create(
+        &archive,
+        &[src],
+        &ziplark_core::CreateOptions {
+            format: Format::Zip,
+            level: ziplark_core::Level::Store,
+            password: Some("pw123456".to_string()),
+            split_size: None,
+        },
+        None,
+    )
+    .unwrap();
+
+    let mut vault = ziplyn_desktop::vault::PasswordVault::new_memory_only();
+    vault.apply_local_add_saved("wrong-pw", Some("WrongEntry".into()), false);
+    vault.apply_local_add_saved("pw123456", Some("RightEntry".into()), false);
+    let right_id = vault
+        .saved_entries()
+        .iter()
+        .find(|e| e.label.as_deref() == Some("RightEntry"))
+        .unwrap()
+        .id;
+    vault.apply_local_set_enabled(right_id, false);
+
+    let mut app = ZiplynApp::new(None);
+    app.set_lang(Lang::ZhCn);
+    app.set_persistent_vault(vault);
+    let mut h = Harness::with(Setup::new().size(1200, 740), app);
+    h.app.open_archive_path(archive);
+    pump_until(&mut h, |a| a.has_archive() && !a.is_busy());
+    h.click(Role::Button, "智能解压");
+    for _ in 0..400 {
+        h.frame();
+        if h.find(Role::Button, "解锁").is_some() {
+            break;
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
+
+    let pick = h
+        .all(Role::ComboBox)
+        .into_iter()
+        .find(|e| e.node.value().is_some_and(|v| v.contains("已保存")))
+        .expect("pick saved combobox");
+    let b = pick.node.bounds().unwrap();
+    h.click_at((((b.x0 + b.x1) * 0.5) as f32, ((b.y0 + b.y1) * 0.5) as f32));
+    for _ in 0..8 {
+        h.frame();
+        thread::sleep(Duration::from_millis(10));
+    }
+    let right_opt = h
+        .all(Role::ListBoxOption)
+        .into_iter()
+        .find(|e| e.name().is_some_and(|n| n.contains("RightEntry")))
+        .expect("RightEntry option");
+    let ob = right_opt.node.bounds().unwrap();
+    h.click_at((
+        ((ob.x0 + ob.x1) * 0.5) as f32,
+        ((ob.y0 + ob.y1) * 0.5) as f32,
+    ));
+    h.frame();
+
+    // Dropdown retains selection, masked input is filled, and Unlock becomes enabled.
+    assert!(h.find(Role::Button, "解锁").is_some());
+    assert!(h
+        .all(Role::ComboBox)
+        .into_iter()
+        .any(|e| e.node.value().is_some_and(|v| v.contains("RightEntry"))));
+    assert!(h
+        .find(Role::Label, "已从密码本选择，点击解锁直接尝试。")
+        .is_some());
+
+    h.click(Role::Button, "解锁");
+    pump_until(&mut h, |a| !a.is_busy());
+    assert!(h.find(Role::Button, "解锁").is_none());
+    let _ = fs::remove_dir_all(&dir);
+}

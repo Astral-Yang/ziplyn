@@ -68,6 +68,35 @@ pub const MAX_SAVED_ENTRIES: usize = 200;
 pub const MAX_PASSWORD_CHARS: usize = 1024;
 pub const MAX_LABEL_CHARS: usize = 64;
 
+/// Build localized dropdown options for selecting a saved vault entry inside password prompts.
+pub fn saved_picker_options(
+    entries: &[SavedPasswordEntry],
+    placeholder: &str,
+    zh: bool,
+) -> Vec<(Option<u64>, String)> {
+    if entries.is_empty() {
+        return Vec::new();
+    }
+    let mut options = Vec::with_capacity(entries.len() + 1);
+    options.push((None, placeholder.to_string()));
+    for e in entries {
+        let dots = "•".repeat(e.secret.chars().count().clamp(6, 10));
+        let disabled_tag = if e.enabled {
+            ""
+        } else if zh {
+            " (已停用)"
+        } else {
+            " (disabled)"
+        };
+        let text = match e.label.as_deref() {
+            Some(lbl) if !lbl.is_empty() => format!("{lbl} ({dots}){disabled_tag}"),
+            _ => format!("#{} · {dots}{disabled_tag}", e.id),
+        };
+        options.push((Some(e.id), text));
+    }
+    options
+}
+
 /// Scrub a `String`'s heap buffer before clearing its length.
 pub fn zeroize_clear(s: &mut String) {
     s.zeroize();

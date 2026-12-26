@@ -530,9 +530,12 @@ pub struct ZiplynApp {
     pub(crate) password_input: String,
     pub(crate) password_label_input: String,
     pub(crate) password_save_mode: PasswordSaveMode,
+    pub(crate) password_selected_saved_id: Option<u64>,
     pub(crate) password_last_tried_count: usize,
     pub(crate) password_skipped_auto: bool,
     pub(crate) need_open_password_dialog: bool,
+    task_started_during_vault_init: Option<u64>,
+    pending_vault_retry: Option<(PasswordRetry, bool)>,
 
     pub(crate) overwrite_prompt_msg: String,
     pub(crate) overwrite_retry: Option<ExtractRequest>,
@@ -547,6 +550,15 @@ pub struct ZiplynApp {
 
     pub(crate) add_dropped_paths: Vec<PathBuf>,
     pub(crate) need_open_add_dropped_dialog: bool,
+}
+
+impl Drop for ZiplynApp {
+    fn drop(&mut self) {
+        zeroize_clear(&mut self.password_input);
+        zeroize_clear(&mut self.vault_input);
+        zeroize_clear(&mut self.create.password);
+        zeroize_clear(&mut self.create.password_repeat);
+    }
 }
 
 impl Default for ZiplynApp {
@@ -638,9 +650,12 @@ impl ZiplynApp {
             password_input: String::new(),
             password_label_input: String::new(),
             password_save_mode: PasswordSaveMode::Session,
+            password_selected_saved_id: None,
             password_last_tried_count: 0,
             password_skipped_auto: false,
             need_open_password_dialog: false,
+            task_started_during_vault_init: None,
+            pending_vault_retry: None,
             overwrite_prompt_msg: String::new(),
             overwrite_retry: None,
             need_open_overwrite_dialog: false,
@@ -679,6 +694,7 @@ impl ZiplynApp {
     }
 
     pub fn open_create_with_paths(&mut self, paths: impl IntoIterator<Item = PathBuf>) {
+        self.pending_vault_retry = None;
         self.mode = WorkspaceMode::Create;
         self.create.add_paths(paths);
     }
@@ -734,6 +750,20 @@ impl ZiplynApp {
 
     pub fn step_background(&mut self) {
         self.poll_vault_events();
+        if self.mode != WorkspaceMode::Browse {
+            self.pending_vault_retry = None;
+        }
+        if !self.vault.is_initializing() && self.active_task.is_none() {
+            if let Some((retry, bad_password)) = self.pending_vault_retry.take() {
+                if self.preferences.auto_try_saved_passwords
+                    && !self.vault.candidates(None, true).is_empty()
+                {
+                    self.dispatch_password_retry_with_vault(retry);
+                } else {
+                    self.open_password_prompt(retry, bad_password, 0, false);
+                }
+            }
+        }
         if let Some(output) = self.create.pending_output.take() {
             self.start_create(output);
         }
@@ -898,19 +928,39 @@ impl ZiplynApp {
         self.matched_task_id = None;
     }
 
+    fn clear_active_task(&mut self, id: u64) {
+        if self.active_task.as_ref().is_some_and(|t| t.id == id) {
+            self.active_task = None;
+        }
+        if self.task_started_during_vault_init == Some(id) {
+            self.task_started_during_vault_init = None;
+        }
+    }
+
     fn prepare_password_plan(&mut self, explicit: Option<&str>, force_saved: bool) {
         self.request_vault_reload_if_changed();
+        self.pending_vault_retry = None;
+        self.task_started_during_vault_init = if self.vault.is_initializing() {
+            Some(self.runner.next_task_id())
+        } else {
+            None
+        };
         let include_saved = force_saved || self.preferences.auto_try_saved_passwords;
         let candidates = self.vault.candidates(explicit, include_saved);
+        let is_auto_try = force_saved || explicit.is_none() || candidates.len() > 1;
         self.runner.set_password_plan(crate::task::PasswordPlan {
             try_none_first: explicit.is_none() && !force_saved,
+            is_auto_try,
             candidates,
         });
     }
 
     fn prepare_exact_password_plan(&mut self, pw: &str, saved_id: Option<u64>) {
+        self.pending_vault_retry = None;
+        self.task_started_during_vault_init = None;
         self.runner.set_password_plan(crate::task::PasswordPlan {
             try_none_first: false,
+            is_auto_try: false,
             candidates: vec![crate::vault::VaultCandidate {
                 secret: Zeroizing::new(pw.to_string()),
                 saved_id,
@@ -1037,6 +1087,7 @@ impl ZiplynApp {
         zeroize_clear(&mut self.password_input);
         self.password_label_input.clear();
         self.password_save_mode = self.preferences.password_save_mode;
+        self.password_selected_saved_id = None;
         self.password_last_tried_count = tried_count;
         self.password_skipped_auto = skipped_auto;
         self.force_saved_for_current_retry = false;
@@ -1123,8 +1174,11 @@ impl ZiplynApp {
                         .collect();
                     self.last_retry_context = Some(retry.clone());
                     if self.active_task.is_none() && !candidates.is_empty() {
+                        self.pending_vault_retry = None;
+                        self.task_started_during_vault_init = None;
                         self.runner.set_password_plan(crate::task::PasswordPlan {
                             try_none_first: false,
+                            is_auto_try: true,
                             candidates,
                         });
                         self.active_task = Some(self.runner.spawn_stage_drag_out(
@@ -1503,6 +1557,7 @@ impl ZiplynApp {
     }
 
     pub fn stage_create_paths(&mut self, paths: impl IntoIterator<Item = PathBuf>) {
+        self.pending_vault_retry = None;
         self.mode = WorkspaceMode::Create;
         self.create.add_paths(paths);
     }
@@ -1515,6 +1570,7 @@ impl ZiplynApp {
     pub fn open_archive_path(&mut self, path: PathBuf) {
         self.archive_stack.clear();
         self.vault_tried_current.clear();
+        self.pending_vault_retry = None;
         self.mode = WorkspaceMode::Browse;
         self.start_open(path, None, None);
     }
@@ -1608,6 +1664,8 @@ impl ZiplynApp {
     pub fn close_archive(&mut self) {
         self.archive = None;
         self.archive_stack.clear();
+        self.pending_vault_retry = None;
+        self.task_started_during_vault_init = None;
         self.search_query.clear();
         self.clear_inline_preview();
         self.drag_stage = None;
@@ -1825,6 +1883,8 @@ impl ZiplynApp {
         if self.active_task.is_some() || self.create.inputs.is_empty() {
             return;
         }
+        self.pending_vault_retry = None;
+        self.task_started_during_vault_init = None;
         if !self.create.passwords_match() {
             self.push_toast(ToastKind::Error, self.t("pw_mismatch"), None);
             return;
@@ -2010,11 +2070,24 @@ impl ZiplynApp {
                         && t.skip_auto_password
                             .load(std::sync::atomic::Ordering::Relaxed)
                 });
-                if self.active_task.as_ref().is_some_and(|t| t.id == id) {
-                    self.active_task = None;
-                }
+                let started_during_init = self.task_started_during_vault_init == Some(id);
+                self.clear_active_task(id);
                 self.clear_pending_save_password();
                 if let Some(retry) = self.last_retry_context.clone() {
+                    if started_during_init
+                        && tried_count == 0
+                        && !skipped
+                        && self.preferences.auto_try_saved_passwords
+                    {
+                        if self.vault.is_initializing() {
+                            self.pending_vault_retry = Some((retry, bad_password));
+                            return;
+                        }
+                        if !self.vault.candidates(None, true).is_empty() {
+                            self.dispatch_password_retry_with_vault(retry);
+                            return;
+                        }
+                    }
                     self.open_password_prompt(retry, bad_password, tried_count, skipped);
                 } else {
                     let err = if bad_password {
@@ -2035,9 +2108,7 @@ impl ZiplynApp {
                 nested_session,
                 nested_label,
             } => {
-                if self.active_task.as_ref().is_some_and(|t| t.id == id) {
-                    self.active_task = None;
-                }
+                self.clear_active_task(id);
                 self.commit_pending_save_password();
                 self.clear_inline_preview();
                 self.drag_stage = None;
@@ -2085,9 +2156,7 @@ impl ZiplynApp {
                 }
             }
             TaskEvent::Extracted { id, report } => {
-                if self.active_task.as_ref().is_some_and(|t| t.id == id) {
-                    self.active_task = None;
-                }
+                self.clear_active_task(id);
                 self.commit_pending_save_password();
                 self.last_output_path = Some(report.dest.clone());
                 if self.preferences.open_after_extract
@@ -2161,9 +2230,7 @@ impl ZiplynApp {
                 });
             }
             TaskEvent::Verified { id, report } => {
-                if self.active_task.as_ref().is_some_and(|t| t.id == id) {
-                    self.active_task = None;
-                }
+                self.clear_active_task(id);
                 self.commit_pending_save_password();
                 let zh = self.lang == Lang::ZhCn;
                 if report.ok {
@@ -2219,9 +2286,7 @@ impl ZiplynApp {
                 }
             }
             TaskEvent::Created { id, report: batch } => {
-                if self.active_task.as_ref().is_some_and(|t| t.id == id) {
-                    self.active_task = None;
-                }
+                self.clear_active_task(id);
                 self.create.pending_conflict = None;
                 self.create.current_job = None;
                 self.create.show_progress =
@@ -2311,9 +2376,7 @@ impl ZiplynApp {
                 });
             }
             TaskEvent::Modified { id, summary } => {
-                if self.active_task.as_ref().is_some_and(|t| t.id == id) {
-                    self.active_task = None;
-                }
+                self.clear_active_task(id);
                 self.commit_pending_save_password();
                 self.push_toast(ToastKind::Success, summary, None);
                 // Reload archive listing so tree reflects the mutation.
@@ -2325,9 +2388,7 @@ impl ZiplynApp {
                 }
             }
             TaskEvent::Converted { id, report } => {
-                if self.active_task.as_ref().is_some_and(|t| t.id == id) {
-                    self.active_task = None;
-                }
+                self.clear_active_task(id);
                 self.commit_pending_save_password();
                 self.last_output_path = Some(report.output.clone());
                 let zh = self.lang == Lang::ZhCn;
@@ -2366,9 +2427,7 @@ impl ZiplynApp {
                 });
             }
             TaskEvent::Grepped { id, report } => {
-                if self.active_task.as_ref().is_some_and(|t| t.id == id) {
-                    self.active_task = None;
-                }
+                self.clear_active_task(id);
                 self.commit_pending_save_password();
                 self.grep_report = Some(report);
                 self.need_open_grep_dialog = true;
@@ -2397,25 +2456,19 @@ impl ZiplynApp {
                 }
             }
             TaskEvent::Diffed { id, report } => {
-                if self.active_task.as_ref().is_some_and(|t| t.id == id) {
-                    self.active_task = None;
-                }
+                self.clear_active_task(id);
                 self.commit_pending_save_password();
                 self.diff_report = Some(*report);
                 self.need_open_diff_dialog = true;
             }
             TaskEvent::Hashed { id, report } => {
-                if self.active_task.as_ref().is_some_and(|t| t.id == id) {
-                    self.active_task = None;
-                }
+                self.clear_active_task(id);
                 self.commit_pending_save_password();
                 self.hash_report = Some(report);
                 self.need_open_hash_dialog = true;
             }
             TaskEvent::FileOpened { id } => {
-                if self.active_task.as_ref().is_some_and(|t| t.id == id) {
-                    self.active_task = None;
-                }
+                self.clear_active_task(id);
                 self.commit_pending_save_password();
             }
             TaskEvent::DragStaged {
@@ -2424,9 +2477,7 @@ impl ZiplynApp {
                 signature,
                 archive_folder,
             } => {
-                if self.active_task.as_ref().is_some_and(|t| t.id == id) {
-                    self.active_task = None;
-                }
+                self.clear_active_task(id);
                 self.commit_pending_save_password();
                 let count = staged.files().len();
                 let key = if archive_folder {
@@ -2455,9 +2506,7 @@ impl ZiplynApp {
                 kind,
                 cleanup_warning,
             } => {
-                if self.active_task.as_ref().is_some_and(|t| t.id == id) {
-                    self.active_task = None;
-                }
+                self.clear_active_task(id);
                 self.clear_pending_save_password();
                 let zh = self.lang == Lang::ZhCn;
                 if let Some(detail) = cleanup_warning {
@@ -2489,9 +2538,7 @@ impl ZiplynApp {
                 }
             }
             TaskEvent::Failed { id, kind, error } => {
-                if self.active_task.as_ref().is_some_and(|t| t.id == id) {
-                    self.active_task = None;
-                }
+                self.clear_active_task(id);
                 if kind == TaskKind::Create {
                     self.create.show_progress = false;
                     self.create.current_job = None;
@@ -2617,6 +2664,7 @@ impl ZiplynApp {
             return;
         };
         let secret = entry.secret.clone();
+        self.password_selected_saved_id = None;
         self.pending_save_password = None;
         self.matched_task_id = None;
         self.force_saved_for_current_retry = false;
@@ -3395,14 +3443,12 @@ mod tests {
 
     #[test]
     fn once_mode_does_not_write_last_matched_or_session() {
-        let mut app = ZiplynApp {
-            pending_save_password: Some((
-                Zeroizing::new("one-time-secret".into()),
-                PasswordSaveMode::Once,
-                None,
-            )),
-            ..ZiplynApp::default()
-        };
+        let mut app = ZiplynApp::default();
+        app.pending_save_password = Some((
+            Zeroizing::new("one-time-secret".into()),
+            PasswordSaveMode::Once,
+            None,
+        ));
         app.record_vault_match(1, "one-time-secret", None);
         app.commit_pending_save_password();
         assert!(app.vault.is_empty());
@@ -3439,13 +3485,14 @@ mod tests {
     #[test]
     fn modified_grepped_hashed_converted_diffed_commit_pending_save_password() {
         let dir = tempfile::tempdir().unwrap();
-        let make_app = || ZiplynApp {
-            pending_save_password: Some((
+        let make_app = || {
+            let mut app = ZiplynApp::default();
+            app.pending_save_password = Some((
                 Zeroizing::new("op-secret".into()),
                 PasswordSaveMode::Session,
                 None,
-            )),
-            ..ZiplynApp::default()
+            ));
+            app
         };
 
         let mut a1 = make_app();
@@ -4020,5 +4067,208 @@ mod tests {
             Some("left-secret"),
             "manual right-side unlock must not overwrite left archive password"
         );
+    }
+
+    #[test]
+    fn cold_start_open_waits_for_vault_init_before_prompting() {
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("secret.txt");
+        std::fs::write(&src, b"vault-init-race").unwrap();
+        let arc = dir.path().join("enc.7z");
+        ziplark_core::create(
+            &arc,
+            &[src],
+            &ziplark_core::CreateOptions {
+                format: Format::SevenZ,
+                level: Level::Store,
+                password: Some("init-race-pw".to_string()),
+                split_size: None,
+            },
+            None,
+        )
+        .unwrap();
+
+        let mut app = ZiplynApp::new(None);
+        app.set_lang(Lang::En);
+        app.set_persistent_vault(PasswordVault::new_initializing());
+        app.open_archive_path(arc);
+        for _ in 0..400 {
+            app.step_background();
+            if !app.is_busy() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert!(
+            !app.need_open_password_dialog,
+            "must defer prompt while vault is still initializing"
+        );
+        assert!(app.pending_vault_retry.is_some());
+
+        // Deliver vault initialization containing the matching password -> auto-unlocks.
+        let mut loaded = PasswordVault::new_memory_only();
+        loaded.apply_local_add_saved("init-race-pw", Some("SavedKey".into()), false);
+        let _ = app
+            .vault
+            .apply_event(crate::vault::VaultEvent::Initialized {
+                backend: crate::vault::VaultBackendStatus::Unavailable("mem".into()),
+                path: None,
+                saved: Some(crate::vault::SavedState {
+                    next_id: 2,
+                    entries: loaded.saved_entries().to_vec(),
+                    stamp: None,
+                }),
+                load_error: None,
+            });
+        for _ in 0..400 {
+            app.step_background();
+            if app.has_archive() && !app.is_busy() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert!(
+            app.has_archive(),
+            "archive should auto-unlock after vault init"
+        );
+        assert!(!app.need_open_password_dialog);
+        assert_eq!(
+            app.archive.as_ref().and_then(|a| a.password.as_deref()),
+            Some("init-race-pw")
+        );
+    }
+
+    #[test]
+    fn pending_vault_retry_cleared_on_create_mode_and_new_task() {
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("secret.txt");
+        std::fs::write(&src, b"pending-retry").unwrap();
+        let arc = dir.path().join("enc.7z");
+        ziplark_core::create(
+            &arc,
+            std::slice::from_ref(&src),
+            &ziplark_core::CreateOptions {
+                format: Format::SevenZ,
+                level: Level::Store,
+                password: Some("init-pw".to_string()),
+                split_size: None,
+            },
+            None,
+        )
+        .unwrap();
+
+        let finish_init = |app: &mut ZiplynApp| {
+            let mut loaded = PasswordVault::new_memory_only();
+            loaded.apply_local_add_saved("init-pw", Some("Saved".into()), false);
+            let _ = app
+                .vault
+                .apply_event(crate::vault::VaultEvent::Initialized {
+                    backend: crate::vault::VaultBackendStatus::Unavailable("mem".into()),
+                    path: None,
+                    saved: Some(crate::vault::SavedState {
+                        next_id: 2,
+                        entries: loaded.saved_entries().to_vec(),
+                        stamp: None,
+                    }),
+                    load_error: None,
+                });
+        };
+
+        let trigger_pending = |app: &mut ZiplynApp| {
+            app.set_persistent_vault(PasswordVault::new_initializing());
+            app.open_archive_path(arc.clone());
+            for _ in 0..400 {
+                app.step_background();
+                if !app.is_busy() {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            assert!(app.pending_vault_retry.is_some());
+        };
+
+        // 1. Switching to Create mode clears pending_vault_retry.
+        let mut a1 = ZiplynApp::new(None);
+        trigger_pending(&mut a1);
+        a1.open_create_with_paths([src.clone()]);
+        assert!(a1.pending_vault_retry.is_none());
+        finish_init(&mut a1);
+        a1.step_background();
+        assert!(!a1.is_busy());
+        assert!(!a1.need_open_password_dialog);
+
+        // 2. stage_create_paths also clears pending_vault_retry.
+        let mut a2 = ZiplynApp::new(None);
+        trigger_pending(&mut a2);
+        a2.stage_create_paths([src.clone()]);
+        assert!(a2.pending_vault_retry.is_none());
+        finish_init(&mut a2);
+        a2.step_background();
+        assert!(!a2.is_busy());
+        assert!(!a2.need_open_password_dialog);
+
+        // 3. Direct `mode = WorkspaceMode::Create` (e.g. UI segmented switch / welcome button).
+        let mut a3 = ZiplynApp::new(None);
+        trigger_pending(&mut a3);
+        a3.mode = WorkspaceMode::Create;
+        finish_init(&mut a3);
+        a3.step_background();
+        assert!(a3.pending_vault_retry.is_none());
+        assert!(!a3.is_busy());
+        assert!(!a3.need_open_password_dialog);
+
+        // 4. Starting another password-planned task clears pending_vault_retry.
+        let mut a4 = ZiplynApp::new(None);
+        trigger_pending(&mut a4);
+        a4.prepare_exact_password_plan("other", None);
+        assert!(a4.pending_vault_retry.is_none());
+        assert!(a4.task_started_during_vault_init.is_none());
+    }
+
+    #[test]
+    fn manual_wrong_password_shows_incorrect_message_not_auto_try_count() {
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("note.txt");
+        std::fs::write(&src, b"secret").unwrap();
+        let arc = dir.path().join("enc.zip");
+        ziplark_core::create(
+            &arc,
+            &[src],
+            &ziplark_core::CreateOptions {
+                format: Format::Zip,
+                level: Level::Store,
+                password: Some("right-pw".to_string()),
+                split_size: None,
+            },
+            None,
+        )
+        .unwrap();
+
+        let settle = |app: &mut ZiplynApp| {
+            for _ in 0..400 {
+                app.step_background();
+                if !app.is_busy() {
+                    return;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            panic!("task timeout");
+        };
+
+        let mut app = ZiplynApp::new(None);
+        app.set_lang(Lang::ZhCn);
+        app.open_archive_path(arc);
+        settle(&mut app);
+        app.start_verify();
+        settle(&mut app);
+        assert!(app.need_open_password_dialog);
+        let retry = app.password_retry.take().expect("expected verify retry");
+        app.need_open_password_dialog = false;
+
+        app.dispatch_password_retry(retry, "wrong-manual-pw".to_string());
+        settle(&mut app);
+        assert!(app.need_open_password_dialog);
+        assert_eq!(app.password_prompt_msg, "解压密码不正确，请重新输入。");
+        assert!(!app.password_prompt_msg.contains("已尝试"));
     }
 }

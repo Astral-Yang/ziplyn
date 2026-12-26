@@ -113,8 +113,8 @@ pub fn run(mode: Mode, paths: Vec<PathBuf>) -> Result<(), cpui::Error> {
         (Mode::Compress { .. }, Lang::ZhCn) => "压缩进度",
     };
     let opts = window_options(format!("{title} — Ziplyn"))
-        .min_size(470, 320)
-        .size(550, 370)
+        .min_size(470, 350)
+        .size(550, 400)
         .appearance(appearance);
     cpui::run(
         opts,
@@ -139,9 +139,10 @@ pub fn run(mode: Mode, paths: Vec<PathBuf>) -> Result<(), cpui::Error> {
             dialog_cancelled: false,
             vault,
             vault_worker,
-            pw_state: QuickPasswordState {
-                save_mode: prefs.settings.password_save_mode,
-                ..QuickPasswordState::default()
+            pw_state: {
+                let mut s = QuickPasswordState::default();
+                s.save_mode = prefs.settings.password_save_mode;
+                s
             },
         },
     )
@@ -404,6 +405,7 @@ struct QuickPasswordState {
     input: String,
     label_input: String,
     save_mode: PasswordSaveMode,
+    selected_saved_id: Option<u64>,
     skipped_auto: bool,
     /// Batch-local password when user selects `Once` on a multi-archive quick job.
     /// Cleared automatically when this quick batch completes, cancels, or drops.
@@ -411,6 +413,12 @@ struct QuickPasswordState {
     matched_task_id: Option<u64>,
     pending_save: Option<(Zeroizing<String>, PasswordSaveMode, Option<String>)>,
     next_plan: Option<PasswordPlan>,
+}
+
+impl Drop for QuickPasswordState {
+    fn drop(&mut self) {
+        zeroize_clear(&mut self.input);
+    }
 }
 
 struct Quick {
@@ -513,6 +521,20 @@ impl Quick {
         ui.show_file_dialog(FILE_DLG_EXTRACT_TO, dialog);
     }
 
+    fn start_and_wake(&mut self) {
+        if self.active.is_none()
+            && self.finished.is_none()
+            && !self.dialog_cancelled
+            && !self.pw_state.prompting
+            && !self.mode.waiting_for_dest()
+        {
+            self.start();
+            if let Some(waker) = &self.runner.waker {
+                waker.wake();
+            }
+        }
+    }
+
     fn start(&mut self) {
         if let Mode::Compress { separate, format } = self.mode {
             let (task, cancel, tx, waker) = self.runner.alloc_task(TaskKind::Create, self.title);
@@ -563,8 +585,10 @@ impl Quick {
             let candidates = self
                 .vault
                 .candidates(primary, self.options.settings.auto_try_saved_passwords);
+            let is_auto_try = primary.is_none() || candidates.len() > 1;
             PasswordPlan {
                 try_none_first: true,
+                is_auto_try,
                 candidates,
             }
         });
@@ -725,6 +749,7 @@ impl Quick {
                 zeroize_clear(&mut self.pw_state.input);
                 self.pw_state.label_input.clear();
                 self.pw_state.save_mode = self.options.settings.password_save_mode;
+                self.pw_state.selected_saved_id = None;
                 self.pw_state.skipped_auto = skipped;
                 self.pw_state.prompt_msg = match (bad_password, tried_count > 0, zh) {
                     (_, true, true) => {
@@ -1112,54 +1137,109 @@ impl App for Quick {
                     }
                 });
             } else if self.pw_state.prompting && self.finished.is_none() {
-                ui.text(short_path(&name, 48)).muted().text_sm();
-                ui.text(&self.pw_state.prompt_msg).text_sm();
-                if self.paths.len() > 1 {
-                    ui.text(if zh {
-                        "验证成功后将自动优先用于后续压缩包。"
-                    } else {
-                        "If valid, this password will be tried first for remaining archives."
-                    })
-                    .muted()
-                    .text_sm();
-                }
-                if ui
-                    .text_input(&mut self.pw_state.input)
-                    .password()
-                    .placeholder(self.lang.s("ph_pw_enter"))
-                    .submitted()
-                {
-                    submit_pw = true;
-                }
-                let mode_opts = [
-                    (PasswordSaveMode::Once, self.lang.s("pw_mode_once")),
-                    (PasswordSaveMode::Session, self.lang.s("pw_mode_session")),
-                    (
-                        PasswordSaveMode::Permanent,
-                        self.lang.s("pw_mode_permanent"),
-                    ),
-                ];
-                ui.select(&mut self.pw_state.save_mode, &mode_opts);
-                if self.pw_state.save_mode == PasswordSaveMode::Permanent {
-                    if self.vault.can_persist() {
-                        ui.text_input(&mut self.pw_state.label_input)
-                            .placeholder(self.lang.s("ph_pw_label"))
-                            .w_fill();
-                    } else {
-                        ui.text(if zh {
-                            "系统密钥保护不可用，将回退为仅本次会话记住。"
+                ui.scroll().fill().children(|ui| {
+                    ui.column().w_fill().pr(8).gap(8).children(|ui| {
+                        ui.text(short_path(&name, 48)).muted().text_sm();
+                        ui.text(&self.pw_state.prompt_msg).text_sm();
+                        if self.paths.len() > 1 {
+                            ui.text(if zh {
+                                "验证成功后将自动优先用于后续压缩包。"
+                            } else {
+                                "If valid, this password will be tried first for remaining archives."
+                            })
+                            .muted()
+                            .text_sm();
+                        }
+                        if self
+                            .pw_state
+                            .selected_saved_id
+                            .is_some_and(|id| !self.vault.saved_entries().iter().any(|e| e.id == id))
+                        {
+                            self.pw_state.selected_saved_id = None;
+                            zeroize_clear(&mut self.pw_state.input);
+                        }
+                        let pick_saved_options = crate::vault::saved_picker_options(
+                            self.vault.saved_entries(),
+                            self.lang.s("pw_pick_saved"),
+                            zh,
+                        );
+                        let pw_resp = ui
+                            .text_input(&mut self.pw_state.input)
+                            .password()
+                            .placeholder(self.lang.s("ph_pw_enter"))
+                            .w_fill()
+                            .response();
+                        if pw_resp.changed() {
+                            if let Some(id) = self.pw_state.selected_saved_id {
+                                let matches = self.vault.saved_entries().iter().any(|e| {
+                                    e.id == id && e.secret.as_str() == self.pw_state.input.as_str()
+                                });
+                                if !matches {
+                                    self.pw_state.selected_saved_id = None;
+                                }
+                            }
+                        }
+                        if pw_resp.submitted() {
+                            submit_pw = true;
+                        }
+                        if !pick_saved_options.is_empty() {
+                            ui.key("quick-pw-pick-saved", |ui| {
+                                let mut selected = self.pw_state.selected_saved_id;
+                                let opts_ref: Vec<(Option<u64>, &str)> = pick_saved_options
+                                    .iter()
+                                    .map(|(k, v)| (*k, v.as_str()))
+                                    .collect();
+                                if ui.select(&mut selected, &opts_ref).w_fill().changed() {
+                                    self.pw_state.selected_saved_id = selected;
+                                    zeroize_clear(&mut self.pw_state.input);
+                                    if let Some(id) = selected {
+                                        if let Some(entry) =
+                                            self.vault.saved_entries().iter().find(|e| e.id == id)
+                                        {
+                                            self.pw_state.input.push_str(entry.secret.as_str());
+                                        } else {
+                                            self.pw_state.selected_saved_id = None;
+                                        }
+                                    }
+                                }
+                            });
+                        }
+                        if self.pw_state.selected_saved_id.is_some() {
+                            ui.text(self.lang.s("pw_using_saved")).muted().text_sm();
                         } else {
-                            "System key protection unavailable; will keep for this session only."
-                        })
-                        .muted()
-                        .text_sm();
-                    }
-                }
+                            let mode_opts = [
+                                (PasswordSaveMode::Once, self.lang.s("pw_mode_once")),
+                                (PasswordSaveMode::Session, self.lang.s("pw_mode_session")),
+                                (
+                                    PasswordSaveMode::Permanent,
+                                    self.lang.s("pw_mode_permanent"),
+                                ),
+                            ];
+                            ui.key("quick-pw-save-mode", |ui| {
+                                ui.select(&mut self.pw_state.save_mode, &mode_opts);
+                            });
+                            if self.pw_state.save_mode == PasswordSaveMode::Permanent {
+                                if self.vault.can_persist() {
+                                    ui.text_input(&mut self.pw_state.label_input)
+                                        .placeholder(self.lang.s("ph_pw_label"))
+                                        .w_fill();
+                                } else {
+                                    ui.text(if zh {
+                                        "系统密钥保护不可用，将回退为仅本次会话记住。"
+                                    } else {
+                                        "System key protection unavailable; will keep for this session only."
+                                    })
+                                    .muted()
+                                    .text_sm();
+                                }
+                            }
+                        }
+                    });
+                });
                 let saved_available = self.vault.enabled_saved_len() + self.vault.session_len();
                 let show_try_saved = (!self.options.settings.auto_try_saved_passwords
                     || self.pw_state.skipped_auto)
                     && saved_available > 0;
-                ui.spacer();
                 ui.row().w_fill().gap(8).items_center().children(|ui| {
                     if show_try_saved
                         && ui
@@ -1324,6 +1404,14 @@ impl App for Quick {
                         ui.close_window();
                     }
                 });
+            } else {
+                ui.text(if zh {
+                    "正在准备…"
+                } else {
+                    "Preparing…"
+                })
+                .muted()
+                .text_sm();
             }
         });
 
@@ -1334,40 +1422,72 @@ impl App for Quick {
         }
         if try_saved_pw {
             let candidates = self.vault.candidates(None, true);
-            self.pw_state.prompting = false;
-            self.pw_state.skipped_auto = false;
-            self.pw_state.pending_save = None;
-            self.pw_state.next_plan = Some(PasswordPlan {
-                try_none_first: false,
-                candidates,
-            });
+            if !candidates.is_empty() {
+                self.pw_state.prompting = false;
+                self.pw_state.skipped_auto = false;
+                self.pw_state.selected_saved_id = None;
+                zeroize_clear(&mut self.pw_state.input);
+                self.pw_state.label_input.clear();
+                self.pw_state.pending_save = None;
+                self.pw_state.next_plan = Some(PasswordPlan {
+                    try_none_first: false,
+                    is_auto_try: true,
+                    candidates,
+                });
+                self.start_and_wake();
+            }
         } else if submit_pw && !self.pw_state.input.is_empty() {
-            let pw = Zeroizing::new(std::mem::take(&mut self.pw_state.input));
-            let raw_label = std::mem::take(&mut self.pw_state.label_input);
-            let label = if raw_label.trim().is_empty() {
-                None
-            } else {
-                Some(raw_label)
-            };
-            let mode = self.pw_state.save_mode;
-            self.options.settings.password_save_mode = mode;
-            self.save_options();
+            let selected_saved = self.pw_state.selected_saved_id.take().and_then(|id| {
+                self.vault
+                    .saved_entries()
+                    .iter()
+                    .find(|e| e.id == id && e.secret.as_str() == self.pw_state.input.as_str())
+                    .map(|e| (id, e.secret.clone(), e.label.clone()))
+            });
             self.pw_state.prompting = false;
             self.pw_state.skipped_auto = false;
             self.pw_state.matched_task_id = None;
-            self.pw_state.pending_save = Some((pw.clone(), mode, label));
-            self.pw_state.next_plan = Some(PasswordPlan {
-                try_none_first: false,
-                candidates: vec![VaultCandidate {
-                    secret: pw,
-                    saved_id: None,
-                    label: None,
-                }],
-            });
+            if let Some((saved_id, pw, label)) = selected_saved {
+                zeroize_clear(&mut self.pw_state.input);
+                self.pw_state.label_input.clear();
+                self.pw_state.pending_save = None;
+                self.pw_state.next_plan = Some(PasswordPlan {
+                    try_none_first: false,
+                    is_auto_try: false,
+                    candidates: vec![VaultCandidate {
+                        secret: pw,
+                        saved_id: Some(saved_id),
+                        label,
+                    }],
+                });
+            } else {
+                let pw = Zeroizing::new(std::mem::take(&mut self.pw_state.input));
+                let raw_label = std::mem::take(&mut self.pw_state.label_input);
+                let label = if raw_label.trim().is_empty() {
+                    None
+                } else {
+                    Some(raw_label)
+                };
+                let mode = self.pw_state.save_mode;
+                self.options.settings.password_save_mode = mode;
+                self.save_options();
+                self.pw_state.pending_save = Some((pw.clone(), mode, label));
+                self.pw_state.next_plan = Some(PasswordPlan {
+                    try_none_first: false,
+                    is_auto_try: false,
+                    candidates: vec![VaultCandidate {
+                        secret: pw,
+                        saved_id: None,
+                        label: None,
+                    }],
+                });
+            }
+            self.start_and_wake();
         } else if skip_pw_archive {
             self.pw_state.prompting = false;
             zeroize_clear(&mut self.pw_state.input);
             self.pw_state.label_input.clear();
+            self.pw_state.selected_saved_id = None;
             self.pw_state.pending_save = None;
             self.pw_state.matched_task_id = None;
             let name = self
@@ -1394,11 +1514,13 @@ impl App for Quick {
                 self.output = None;
             } else {
                 self.index += 1;
+                self.start_and_wake();
             }
         } else if cancel_all_pw {
             self.pw_state.prompting = false;
             zeroize_clear(&mut self.pw_state.input);
             self.pw_state.label_input.clear();
+            self.pw_state.selected_saved_id = None;
             self.pw_state.pending_save = None;
             self.pw_state.batch_once_pw = None;
             self.pw_state.matched_task_id = None;
@@ -2233,6 +2355,7 @@ mod tests {
         ));
         q.pw_state.next_plan = Some(PasswordPlan {
             try_none_first: false,
+            is_auto_try: false,
             candidates: vec![VaultCandidate {
                 secret: Zeroizing::new("SharedPw#1".into()),
                 saved_id: None,
@@ -2266,5 +2389,292 @@ mod tests {
             fs::read_to_string(dest.join("batch2.txt")).unwrap(),
             "content-batch2"
         );
+    }
+
+    #[test]
+    fn quick_password_prompt_shows_saved_picker_fills_and_starts_without_blank_hang() {
+        use cpui_test::{Harness, Role, Setup};
+
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("secret.txt");
+        fs::write(&src, b"smart-extract-secret").unwrap();
+        let arc = dir.path().join("enc.zip");
+        core::create(
+            &arc,
+            &[src],
+            &CreateOptions {
+                format: Format::Zip,
+                level: core::Level::Store,
+                password: Some("RightPw#9".into()),
+                split_size: None,
+            },
+            None,
+        )
+        .unwrap();
+
+        let mut vault = PasswordVault::new_memory_only();
+        vault.apply_local_add_saved("WrongPw#1", Some("Wrong".into()), false);
+        vault.apply_local_add_saved("RightPw#9", Some("Right".into()), false);
+        let right_id = vault
+            .saved_entries()
+            .iter()
+            .find(|e| e.label.as_deref() == Some("Right"))
+            .unwrap()
+            .id;
+        // Disable Right for auto-try so the prompt opens with both entries listed.
+        vault.apply_local_set_enabled(right_id, false);
+
+        let mut q = Quick {
+            title: "智能解压",
+            lang: Lang::ZhCn,
+            mode: Mode::ExtractHere,
+            paths: vec![arc.clone()],
+            index: 0,
+            runner: TaskRunner::new(),
+            active: None,
+            finished: None,
+            output: None,
+            failures: Vec::new(),
+            cleanup_warnings: Vec::new(),
+            options: JobOptions::default(),
+            dialog_cancelled: false,
+            vault,
+            vault_worker: VaultWorker::new(),
+            pw_state: QuickPasswordState::default(),
+        };
+        q.start();
+        for _ in 0..300 {
+            for ev in q.runner.drain_events() {
+                q.handle_event(ev);
+            }
+            if q.pw_state.prompting {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(q.pw_state.prompting, "expected password prompt in quick");
+
+        let mut h = Harness::with(Setup::new().size(550, 400), q);
+        h.frame();
+        // Saved password dropdown must be visible in Smart Extract.
+        let pick = h
+            .all(Role::ComboBox)
+            .into_iter()
+            .find(|e| e.node.value().is_some_and(|v| v.contains("已保存")))
+            .expect("saved password picker in quick prompt");
+        let b = pick.node.bounds().unwrap();
+        h.click_at((((b.x0 + b.x1) * 0.5) as f32, ((b.y0 + b.y1) * 0.5) as f32));
+        for _ in 0..6 {
+            h.frame();
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        let right_opt = h
+            .all(Role::ListBoxOption)
+            .into_iter()
+            .find(|e| e.name().is_some_and(|n| n.contains("Right")))
+            .expect("Right option in quick dropdown");
+        let ob = right_opt.node.bounds().unwrap();
+        h.click_at((
+            ((ob.x0 + ob.x1) * 0.5) as f32,
+            ((ob.y0 + ob.y1) * 0.5) as f32,
+        ));
+        h.frame();
+
+        // Selection stays visible, password field is filled, and prompt stays open until Unlock.
+        assert!(h.app.pw_state.prompting);
+        assert_eq!(h.app.pw_state.selected_saved_id, Some(right_id));
+        assert_eq!(h.app.pw_state.input, "RightPw#9");
+        assert!(h
+            .find(Role::Label, "已从密码本选择，点击解锁直接尝试。")
+            .is_some());
+
+        // Clicking Unlock must immediately start the worker inside `ui()` (never wait for update()).
+        h.click(Role::Button, "解锁");
+        assert!(
+            h.app.active.is_some() || h.app.finished.is_some(),
+            "quick extraction must start immediately on submit without getting stuck blank"
+        );
+        for _ in 0..300 {
+            for ev in h.app.runner.drain_events() {
+                h.app.handle_event(ev);
+            }
+            if h.app.finished.is_some() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(h.app.options.success, "failures: {:?}", h.app.failures);
+        assert_eq!(h.app.vault.saved_len(), 2, "must not duplicate saved entry");
+        assert_eq!(
+            h.app
+                .vault
+                .saved_entries()
+                .iter()
+                .find(|e| e.id == right_id)
+                .unwrap()
+                .use_count,
+            1
+        );
+        assert_eq!(
+            fs::read_to_string(dir.path().join("secret.txt")).unwrap(),
+            "smart-extract-secret"
+        );
+    }
+
+    #[test]
+    fn quick_manual_password_wrong_message_and_unlock_starts_immediately() {
+        use cpui_test::{Harness, Role, Setup};
+
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("note.txt");
+        fs::write(&src, b"manual-secret-ok").unwrap();
+        let arc = dir.path().join("enc.zip");
+        core::create(
+            &arc,
+            &[src],
+            &CreateOptions {
+                format: Format::Zip,
+                level: core::Level::Store,
+                password: Some("Correct#42".into()),
+                split_size: None,
+            },
+            None,
+        )
+        .unwrap();
+
+        let q = Quick {
+            title: "智能解压",
+            lang: Lang::ZhCn,
+            mode: Mode::ExtractHere,
+            paths: vec![arc.clone()],
+            index: 0,
+            runner: TaskRunner::new(),
+            active: None,
+            finished: None,
+            output: None,
+            failures: Vec::new(),
+            cleanup_warnings: Vec::new(),
+            options: JobOptions::default(),
+            dialog_cancelled: false,
+            vault: PasswordVault::new_memory_only(),
+            vault_worker: VaultWorker::new(),
+            pw_state: QuickPasswordState::default(),
+        };
+        let mut h = Harness::with(Setup::new().size(550, 400), q);
+        h.app.start();
+        for _ in 0..300 {
+            for ev in h.app.runner.drain_events() {
+                h.app.handle_event(ev);
+            }
+            if h.app.pw_state.prompting {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(h.app.pw_state.prompting);
+        h.frame();
+
+        // 1. Submit a wrong manual password -> immediately starts, then reports Incorrect password.
+        h.app.pw_state.input = "Wrong#00".into();
+        h.frame();
+        h.click(Role::Button, "解锁");
+        assert!(
+            h.app.active.is_some() || h.app.pw_state.prompting || h.app.finished.is_some(),
+            "manual submit must immediately start worker without blank hang"
+        );
+        for _ in 0..300 {
+            for ev in h.app.runner.drain_events() {
+                h.app.handle_event(ev);
+            }
+            if h.app.pw_state.prompting {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(h.app.pw_state.prompting);
+        assert_eq!(h.app.pw_state.prompt_msg, "解压密码不正确，请重新输入。");
+        assert!(!h.app.pw_state.prompt_msg.contains("已尝试"));
+
+        // 2. Submit the correct manual password via Enter -> immediately starts and extracts.
+        h.frame();
+        let input = h
+            .all(Role::PasswordInput)
+            .into_iter()
+            .next()
+            .expect("password input");
+        let ib = input.node.bounds().unwrap();
+        h.click_at((
+            ((ib.x0 + ib.x1) * 0.5) as f32,
+            ((ib.y0 + ib.y1) * 0.5) as f32,
+        ));
+        h.type_text("Correct#42");
+        h.key(cpui::Key::Enter);
+        assert!(
+            h.app.active.is_some() || h.app.finished.is_some(),
+            "Enter submit must immediately start worker without blank hang"
+        );
+        for _ in 0..300 {
+            for ev in h.app.runner.drain_events() {
+                h.app.handle_event(ev);
+            }
+            if h.app.finished.is_some() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(h.app.options.success, "failures: {:?}", h.app.failures);
+        assert_eq!(
+            fs::read_to_string(dir.path().join("note.txt")).unwrap(),
+            "manual-secret-ok"
+        );
+    }
+
+    #[test]
+    fn quick_password_prompt_buttons_fit_with_multi_permanent_and_comfortable_density() {
+        use cpui_test::{Harness, Role, Setup};
+
+        for (w, h_px) in [(550u32, 400u32), (470u32, 350u32)] {
+            let mut vault = PasswordVault::new_memory_only();
+            vault.apply_local_add_saved("saved-pw", Some("Assets".into()), false);
+            let mut options = JobOptions::default();
+            options.settings.density = crate::preferences::Density::Comfortable;
+            let mut pw_state = QuickPasswordState::default();
+            pw_state.prompting = true;
+            pw_state.prompt_msg = "已尝试 1 个已保存密码，均未解锁，请手动输入。".into();
+            pw_state.save_mode = PasswordSaveMode::Permanent;
+
+            let q = Quick {
+                title: "智能解压",
+                lang: Lang::ZhCn,
+                mode: Mode::ExtractHere,
+                paths: vec![PathBuf::from("a.zip"), PathBuf::from("b.zip")],
+                index: 0,
+                runner: TaskRunner::new(),
+                active: None,
+                finished: None,
+                output: None,
+                failures: Vec::new(),
+                cleanup_warnings: Vec::new(),
+                options,
+                dialog_cancelled: false,
+                vault,
+                vault_worker: VaultWorker::new(),
+                pw_state,
+            };
+            let mut h = Harness::with(Setup::new().size(w, h_px), q);
+            h.frame();
+            h.frame();
+
+            for label in ["跳过此包", "取消", "解锁"] {
+                let btn = h
+                    .find(Role::Button, label)
+                    .unwrap_or_else(|| panic!("missing button {label} at {w}x{h_px}"));
+                let b = btn.node.bounds().unwrap();
+                assert!(
+                    b.x0 >= 0.0 && b.y0 >= 0.0 && b.x1 <= f64::from(w) && b.y1 <= f64::from(h_px),
+                    "button {label} clipped at {w}x{h_px}: {b:?}"
+                );
+            }
+        }
     }
 }

@@ -1992,6 +1992,7 @@ fn render_password_dialog(app: &mut ZiplynApp, ui: &mut Ui<'_>) {
     let lbl_unlock = app.t("btn_unlock");
     let lbl_try_saved = app.t("btn_try_saved");
     let lbl_pick_saved = app.t("pw_pick_saved");
+    let lbl_using_saved = app.t("pw_using_saved");
     let ph_pw = app.t("ph_pw_enter");
     let ph_label = app.t("ph_pw_label");
 
@@ -2004,70 +2005,85 @@ fn render_password_dialog(app: &mut ZiplynApp, ui: &mut Ui<'_>) {
     let saved_available = app.vault.enabled_saved_len() + app.vault.session_len();
     let show_try_saved = (!app.preferences.auto_try_saved_passwords || app.password_skipped_auto)
         && saved_available > 0;
-    let mut pick_saved_options: Vec<(Option<u64>, String)> = Vec::new();
-    if app.vault.saved_len() > 0 {
-        pick_saved_options.push((None, lbl_pick_saved.to_string()));
-        for e in app.vault.saved_entries() {
-            let dots = "•".repeat(e.secret.chars().count().clamp(6, 10));
-            let disabled_tag = if e.enabled {
-                ""
-            } else if zh {
-                " (已停用)"
-            } else {
-                " (disabled)"
-            };
-            let text = match e.label.as_deref() {
-                Some(lbl) if !lbl.is_empty() => format!("{lbl} ({dots}){disabled_tag}"),
-                _ => format!("#{} · {dots}{disabled_tag}", e.id),
-            };
-            pick_saved_options.push((Some(e.id), text));
-        }
+    if app
+        .password_selected_saved_id
+        .is_some_and(|id| !app.vault.saved_entries().iter().any(|e| e.id == id))
+    {
+        app.password_selected_saved_id = None;
+        crate::vault::zeroize_clear(&mut app.password_input);
     }
+    let pick_saved_options =
+        crate::vault::saved_picker_options(app.vault.saved_entries(), lbl_pick_saved, zh);
 
     let mut submit_pw = false;
     let mut try_saved_clicked = false;
-    let mut picked_saved_id: Option<u64> = None;
     let mut cancel_pw = ui.dialog_dismissed(DLG_PASSWORD);
     let prompt_msg = app.password_prompt_msg.clone();
 
     ui.dialog(DLG_PASSWORD).title(lbl_title).children(|ui| {
         ui.column().w(410).gap(12).children(|ui| {
             ui.text(&prompt_msg).muted().text_sm();
-            if ui
+            let pw_resp = ui
                 .text_input(&mut app.password_input)
                 .password()
                 .placeholder(ph_pw)
                 .w_fill()
-                .submitted()
-            {
-                submit_pw = true;
-            }
-            if !pick_saved_options.is_empty() {
-                let mut selected: Option<u64> = None;
-                let opts_ref: Vec<(Option<u64>, &str)> = pick_saved_options
-                    .iter()
-                    .map(|(k, v)| (*k, v.as_str()))
-                    .collect();
-                if ui.select(&mut selected, &opts_ref).w_fill().changed() {
-                    if let Some(id) = selected {
-                        picked_saved_id = Some(id);
+                .response();
+            if pw_resp.changed() {
+                if let Some(id) = app.password_selected_saved_id {
+                    let matches = app.vault.saved_entries().iter().any(|e| {
+                        e.id == id && e.secret.as_str() == app.password_input.as_str()
+                    });
+                    if !matches {
+                        app.password_selected_saved_id = None;
                     }
                 }
             }
-            ui.select(&mut app.password_save_mode, &mode_opts);
-            if app.password_save_mode == PasswordSaveMode::Permanent {
-                if can_persist {
-                    ui.text_input(&mut app.password_label_input)
-                        .placeholder(ph_label)
-                        .w_fill();
-                } else {
-                    ui.text(if zh {
-                        "当前环境不支持系统密钥保护，将回退为仅本次会话记住。"
+            if pw_resp.submitted() {
+                submit_pw = true;
+            }
+            if !pick_saved_options.is_empty() {
+                ui.key("pw-pick-saved", |ui| {
+                    let mut selected = app.password_selected_saved_id;
+                    let opts_ref: Vec<(Option<u64>, &str)> = pick_saved_options
+                        .iter()
+                        .map(|(k, v)| (*k, v.as_str()))
+                        .collect();
+                    if ui.select(&mut selected, &opts_ref).w_fill().changed() {
+                        app.password_selected_saved_id = selected;
+                        crate::vault::zeroize_clear(&mut app.password_input);
+                        if let Some(id) = selected {
+                            if let Some(entry) =
+                                app.vault.saved_entries().iter().find(|e| e.id == id)
+                            {
+                                app.password_input.push_str(entry.secret.as_str());
+                            } else {
+                                app.password_selected_saved_id = None;
+                            }
+                        }
+                    }
+                });
+            }
+            if app.password_selected_saved_id.is_some() {
+                ui.text(lbl_using_saved).muted().text_sm();
+            } else {
+                ui.key("pw-save-mode", |ui| {
+                    ui.select(&mut app.password_save_mode, &mode_opts);
+                });
+                if app.password_save_mode == PasswordSaveMode::Permanent {
+                    if can_persist {
+                        ui.text_input(&mut app.password_label_input)
+                            .placeholder(ph_label)
+                            .w_fill();
                     } else {
-                        "System key protection is unavailable; will fall back to session memory."
-                    })
-                    .muted()
-                    .text_sm();
+                        ui.text(if zh {
+                            "当前环境不支持系统密钥保护，将回退为仅本次会话记住。"
+                        } else {
+                            "System key protection is unavailable; will fall back to session memory."
+                        })
+                        .muted()
+                        .text_sm();
+                    }
                 }
             }
             ui.row().w_fill().gap(8).items_center().children(|ui| {
@@ -2096,45 +2112,54 @@ fn render_password_dialog(app: &mut ZiplynApp, ui: &mut Ui<'_>) {
         });
     });
 
-    if let Some(saved_id) = picked_saved_id {
+    if try_saved_clicked {
         ui.close_dialog(DLG_PASSWORD);
         crate::vault::zeroize_clear(&mut app.password_input);
         app.password_label_input.clear();
-        app.password_skipped_auto = false;
-        if let Some(retry) = app.password_retry.take() {
-            app.dispatch_password_retry_saved(retry, saved_id);
-        }
-    } else if try_saved_clicked {
-        ui.close_dialog(DLG_PASSWORD);
-        crate::vault::zeroize_clear(&mut app.password_input);
-        app.password_label_input.clear();
+        app.password_selected_saved_id = None;
         app.password_skipped_auto = false;
         if let Some(retry) = app.password_retry.take() {
             app.dispatch_password_retry_with_vault(retry);
         }
     } else if submit_pw && !app.password_input.is_empty() {
+        let selected_saved = app.password_selected_saved_id.take().filter(|&id| {
+            app.vault
+                .saved_entries()
+                .iter()
+                .any(|e| e.id == id && e.secret.as_str() == app.password_input.as_str())
+        });
         ui.close_dialog(DLG_PASSWORD);
-        let pw_plain = std::mem::take(&mut app.password_input);
-        let pw_z = zeroize::Zeroizing::new(pw_plain);
-        let raw_label = std::mem::take(&mut app.password_label_input);
-        let label = if raw_label.trim().is_empty() {
-            None
+        if let Some(saved_id) = selected_saved {
+            crate::vault::zeroize_clear(&mut app.password_input);
+            app.password_label_input.clear();
+            app.password_skipped_auto = false;
+            if let Some(retry) = app.password_retry.take() {
+                app.dispatch_password_retry_saved(retry, saved_id);
+            }
         } else {
-            Some(raw_label)
-        };
-        let mode = app.password_save_mode;
-        // Persist the user's last save-mode choice for next time.
-        app.preferences.password_save_mode = mode;
-        app.pending_save_password = Some((pw_z.clone(), mode, label));
-        app.vault_tried_current.insert(pw_z.as_str().to_string());
-        app.force_saved_for_current_retry = false;
-        if let Some(retry) = app.password_retry.take() {
-            app.dispatch_password_retry(retry, pw_z.as_str().to_string());
+            let pw_plain = std::mem::take(&mut app.password_input);
+            let pw_z = zeroize::Zeroizing::new(pw_plain);
+            let raw_label = std::mem::take(&mut app.password_label_input);
+            let label = if raw_label.trim().is_empty() {
+                None
+            } else {
+                Some(raw_label)
+            };
+            let mode = app.password_save_mode;
+            // Persist the user's last save-mode choice for next time.
+            app.preferences.password_save_mode = mode;
+            app.pending_save_password = Some((pw_z.clone(), mode, label));
+            app.vault_tried_current.insert(pw_z.as_str().to_string());
+            app.force_saved_for_current_retry = false;
+            if let Some(retry) = app.password_retry.take() {
+                app.dispatch_password_retry(retry, pw_z.as_str().to_string());
+            }
         }
     } else if cancel_pw {
         ui.close_dialog(DLG_PASSWORD);
         crate::vault::zeroize_clear(&mut app.password_input);
         app.password_label_input.clear();
+        app.password_selected_saved_id = None;
         app.password_retry = None;
         app.password_skipped_auto = false;
         app.clear_pending_save_password();
