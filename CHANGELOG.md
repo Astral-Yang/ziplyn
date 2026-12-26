@@ -5,11 +5,45 @@ This project adheres to [Semantic Versioning](https://semver.org).
 
 ## [1.1.1] — 2026-12
 
+### Added
+- **Opt-In Explorer Context Menu Archive Preview** ([#11](https://github.com/Astral-Yang/ziplyn/pull/11)): Added an opt-in archive preview submenu to both Windows 11 modern (`IExplorerCommand`) and classic (`IContextMenu`) Explorer shell extensions, powered by a helper invocation (`--menu-preview`) with sanitized entry summaries and a Settings toggle (disabled by default for legacy menu configurations).
+
+### Performance
+- **Engine & Desktop Optimization (`ziplark-core`, `ziplyn-desktop`)**:
+  - Rebuilt `diff` around exact 0-based archive entry indices (eliminating path-normalization collisions and `RandomDiffSide::Zip` directory overwrites) with safe fallbacks for GNU sparse cross-format comparisons and patches, bounded streaming buffers for reversed compressed TAR archives, and a 2-way `TwoSlotReader` read-ahead cache.
+  - Added per-open-archive `ArchiveReadSession` / `ZipSession` O(1) preview reuse supporting single-trailing-slash directory entries with collision checks (`index_for_name("{entry}/")`) and zero-allocation flat-ZIP lookups.
+  - Eliminated redundant `String` cloning in parallel ZIP hashing (`hash_files_parallel`), cutting 100k ZIP hash peak memory below baseline on Linux and Windows.
+  - Compacted `TreeNode` from `128 B` to `48 B` (~36% lower 100k-entry memory) and moved oversized drag-out exports (`> 128 MiB` or `> 512` entries) to non-blocking background staging with cancellation and temp cleanup. *(Note: `TreeNode` removes 8 previously `pub` fields in favor of accessor methods on `TreeNode` / `ArchiveTree`.)*
+
 ### Fixed
 - **Quick Extract Password Prompt & Blank-Screen Hang**: Added the saved-password picker dropdown to standalone shell-job prompts (*Smart extract*, *Extract here*, *Extract to…*, etc.) with a scrollable form body so action buttons remain visible at minimum size and Comfortable density; immediately start the worker and wake the event loop when submitting a password, trying saved passwords, or skipping an archive so the progress window never freezes on a blank screen.
 - **Saved-Password Selection, Fill & Cold-Start Vault Race**: Kept the selected saved entry visible in the password dialog dropdown, filled the masked password field (enabling **Unlock** and allowing edits or one-click unlock without duplicate saving), isolated select widget IDs with `ui.key(...)`, and deferred cold-start encrypted archive prompts until asynchronous `VaultWorker` initialization finishes (clearing stale pending retries when switching to Create mode or starting another task).
 - **Accurate Manual Password Error Message & Buffer Scrubbing**: Distinguished single explicit/picked password attempts from automatic saved-password batches via `PasswordPlan::is_auto_try` so wrong manual passwords display *"Incorrect password."* instead of *"Tried 1 saved password(s)"*; zeroized sensitive password inputs on `Drop` for `ZiplynApp` and `QuickPasswordState`.
-- **ZIP Budget Test Stability**: Fixed a race in `formats::zip::tests::p0_02_c_zip_write_fail_and_remove_fail_retains_budget` where `s2.bin` could hit `ResourceLimit` before `s1.bin` reached its injected write failure.
+- **Windows Password Vault Locate File & Path Separators**: Fixed `ILCreateFromPathW could not resolve path.` when revealing the vault file on Windows by switching `default_vault_path()` and preferences path construction to separate `Path::join` calls (avoiding mixed `/`) and normalizing `/` to `\` only for Explorer PIDL resolution while leaving `ShellExecuteW` URLs untouched.
+- **Cold-Start `open-entry` Selection & Shell-Ext Lifetime**: Preserved auto-selection and inline preview when opening an archive directly to an entry on cold start or in a new window, and bound `ProcAttrList<'a>` lifetime to its handle slice via `PhantomData`.
+- **NSIS Upgrade & Test Stability** ([#12](https://github.com/Astral-Yang/ziplyn/pull/12)): Cleared stale NSIS error flags and handled locked `ziplyn_shell_ext.dll` files during upgrades; fixed the `p0_02_c_zip_write_fail_and_remove_fail_retains_budget` fault-injection race, stabilized the Windows NTFS cancel test with larger fixtures, and gated `legacy_menu_json_defaults_preview_archive_to_false` to Windows targets so Linux/macOS CI checks pass.
+
+---
+
+### 中文说明
+
+#### 新增
+- **可选开启的 Explorer 右键菜单压缩包预览**（[#11](https://github.com/Astral-Yang/ziplyn/pull/11)）：在 Windows 11 现代菜单（`IExplorerCommand`）与经典菜单（`IContextMenu`）中支持可选开启的压缩包内容预览子菜单，通过桌面端 `--menu-preview` 辅助模式返回经净化的条目摘要，并在设置中提供开关（旧配置默认关闭）。
+
+#### 性能优化
+- **引擎与桌面端全面优化（`ziplark-core`、`ziplyn-desktop`）**：
+  - 将 `diff` 重构为严格基于真实 0 起始归档条目索引的比对（消除路径规范化冲突与 `RandomDiffSide::Zip` 目录覆盖），补充 GNU sparse 跨格式与补丁安全回退、逆序压缩 TAR 有界流式比对，以及双槽位 `TwoSlotReader` 预读缓存。
+  - 为 `ArchiveReadSession` / `ZipSession` 引入 O(1) 预览会话复用，支持以单尾斜杠目录条目开头的常规文件夹 ZIP（带同名目录冲突校验，纯文件 ZIP 零额外分配）。
+  - 消除并行 ZIP 哈希（`hash_files_parallel`）中的冗余 `String` 克隆，100k ZIP 哈希峰值内存在 Linux 与 Windows 上均低于基线。
+  - 将 `TreeNode` 从 `128 B` 压缩至 `48 B`（100k 条目内存下降约 36%），并将超阈值拖出（`> 128 MiB` 或 `> 512` 项）改为不阻塞 UI 的后台暂存（支持取消与临时目录自动清理）。*（注意：`TreeNode` 移除了 8 个原 `pub` 字段，改为通过 `TreeNode` / `ArchiveTree` 方法访问。）*
+
+#### 修复
+- **快捷解压密码弹窗与白屏卡死**：为独立外壳任务（智能解压、解压到当前目录、解压到…等）的密码提示框补上已保存密码下拉选择器并启用可滚动表单，保证最小窗口尺寸与舒适密度下操作按钮始终可见；提交密码、尝试已保存密码或跳过归档时立即启动工作线程并唤醒事件循环，避免进度窗口白屏卡住。
+- **已保存密码选中回填与冷启动密码本竞态**：保持密码对话框下拉框中已选条目可见，自动填充掩码密码框（启用**解锁**按钮，支持编辑或一键解锁且不重复保存），使用 `ui.key(...)` 隔离选择器 ID，并将冷启动加密压缩包弹窗延迟至异步 `VaultWorker` 初始化完成后触发（切换创建模式或发起新任务时清理过期重试状态）。
+- **手动输入错误密码提示与内存擦除**：通过 `PasswordPlan::is_auto_try` 区分手动/点选单次密码尝试与自动批量尝试，使手动输错密码准确显示“密码不正确”（而非“已尝试 1 个已保存密码”）；在 `ZiplynApp` 与 `QuickPasswordState` 的 `Drop` 中对敏感密码缓冲执行 `zeroize` 擦除。
+- **Windows 密码本定位文件与配置路径分隔符**：将 `default_vault_path()` 与偏好设置路径改为分段 `Path::join`（避免 Windows 路径残留混合正斜杠 `/`），并仅在 `ILCreateFromPathW` 解析 PIDL 分支将 `/` 规范化为 `\`（保留 `ShellExecuteW` 打开 URL 的原始斜杠），修复定位文件报 `ILCreateFromPathW could not resolve path.` 的问题。
+- **冷启动 `open-entry` 选中状态与外壳扩展生命周期**：修复冷启动及新窗口通过 `open-entry` 打开归档时丢失自动选中与内联预览的问题，并通过 `PhantomData` 将 `ProcAttrList<'a>` 生命周期绑定至其句柄切片。
+- **NSIS 升级与测试/CI 稳定性**（[#12](https://github.com/Astral-Yang/ziplyn/pull/12)）：清理 NSIS 残留错误标志并妥善处理升级时被占用的 `ziplyn_shell_ext.dll`；修复 `p0_02_c_zip_write_fail_and_remove_fail_retains_budget` 故障注入竞态、扩充 Windows NTFS 取消测试用例夹具以消除抖动，并将 `legacy_menu_json_defaults_preview_archive_to_false` 限制在 `#[cfg(windows)]` 以修复 Linux/macOS CI 检查。
 
 ## [1.1.0] — 2026-12
 
