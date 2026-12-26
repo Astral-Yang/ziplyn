@@ -35,11 +35,26 @@ Section "Ziplyn"
   SetOutPath "$INSTDIR"
   File "${BIN_PATH}"
 !ifdef DLL_PATH
+  Delete "$INSTDIR\ziplyn_shell_ext*.old"
+  ClearErrors
   IfFileExists "$INSTDIR\ziplyn_shell_ext.dll" 0 dll_ready
-    Delete "$INSTDIR\ziplyn_shell_ext.dll.old"
+    Delete "$INSTDIR\ziplyn_shell_ext.dll"
+    IfFileExists "$INSTDIR\ziplyn_shell_ext.dll" 0 dll_ready
     Rename "$INSTDIR\ziplyn_shell_ext.dll" "$INSTDIR\ziplyn_shell_ext.dll.old"
+    IfFileExists "$INSTDIR\ziplyn_shell_ext.dll" 0 dll_moved
+      StrCpy $1 1
+      dll_rename_loop:
+        Rename "$INSTDIR\ziplyn_shell_ext.dll" "$INSTDIR\ziplyn_shell_ext.$1.old"
+        IfFileExists "$INSTDIR\ziplyn_shell_ext.dll" 0 dll_moved_numbered
+        IntOp $1 $1 + 1
+        IntCmp $1 10 dll_rename_loop dll_rename_loop dll_ready
+      dll_moved_numbered:
+      Delete /REBOOTOK "$INSTDIR\ziplyn_shell_ext.$1.old"
+      Goto dll_ready
+    dll_moved:
     Delete /REBOOTOK "$INSTDIR\ziplyn_shell_ext.dll.old"
   dll_ready:
+  ClearErrors
   File "/oname=ziplyn_shell_ext.dll" "${DLL_PATH}"
 !endif
 !ifdef SPARSE_MSIX_PATH
@@ -53,6 +68,7 @@ Section "Ziplyn"
   CreateShortcut "$SMPROGRAMS\Ziplyn\Ziplyn.lnk" "$INSTDIR\ziplyn.exe"
   CreateShortcut "$SMPROGRAMS\Ziplyn\Uninstall Ziplyn.lnk" "$INSTDIR\Uninstall.exe"
 
+  ClearErrors
   ExecWait '"$INSTDIR\ziplyn.exe" --register' $0
   IfErrors registrationFailed
   StrCmp $0 0 registered
@@ -74,6 +90,7 @@ Section "Uninstall"
   StrCpy $1 "--unregister"
   IfSilent +2
   StrCpy $1 "--unregister-interactive"
+  ClearErrors
   ExecWait '"$INSTDIR\ziplyn.exe" $1' $0
   IfErrors failed
   StrCmp $0 0 cleaned
@@ -83,7 +100,7 @@ Section "Uninstall"
   cleaned:
   Delete "$INSTDIR\ziplyn.exe"
   Delete /REBOOTOK "$INSTDIR\ziplyn_shell_ext.dll"
-  Delete /REBOOTOK "$INSTDIR\ziplyn_shell_ext.dll.old"
+  Delete /REBOOTOK "$INSTDIR\ziplyn_shell_ext*.old"
   Delete "$INSTDIR\ZiplynShell.msix"
   Delete "$INSTDIR\LICENSE"
   Delete "$INSTDIR\NOTICE"
