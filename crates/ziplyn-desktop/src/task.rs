@@ -1891,21 +1891,18 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
         let archive = dir.join("ntfs_cancel.zip");
-        let entry_names = [
-            "dir/item_0000.txt",
-            "dir/item_0001.txt",
-            "dir/item_0002.txt",
-            "dir/item_0003.txt",
-        ];
-        // Write four 64 MiB deflated entries (~64 KiB compressed each) so parallel
-        // extraction stays mid-flight long enough on fast Windows CI runners (default
-        // ~15.6 ms timer tick) to reliably cancel while a locked file is open.
+        let entry_names: Vec<String> = (0..16).map(|i| format!("dir/item_{i:04}.txt")).collect();
+        // Write sixteen 64 MiB deflated entries (~1 MiB compressed total) so parallel
+        // extraction stays mid-flight across multiple worker rounds well beyond a
+        // Windows ~15.6 ms timer tick (`zip.rs` checks `cancel` in `on_progress` every
+        // `PARALLEL_PROGRESS_INTERVAL`), preventing all workers from finishing before
+        // aborting and falling into the final post-worker `progress()` cancel check.
         {
             let mut w = zip::ZipWriter::new(fs::File::create(&archive).unwrap());
             let opts = zip::write::SimpleFileOptions::default()
                 .compression_method(zip::CompressionMethod::Deflated);
             let data = vec![b'Z'; 64 * 1024 * 1024];
-            for name in entry_names {
+            for name in &entry_names {
                 w.start_file(name, opts).unwrap();
                 w.write_all(&data).unwrap();
             }
@@ -1975,7 +1972,7 @@ mod tests {
                         .find(|e| e.file_name().to_string_lossy().starts_with(".ziplyn-"))
                         .map(|e| e.path().join("contents"))
                     {
-                        for name in entry_names {
+                        for name in &entry_names {
                             let p = staged_root.join(name);
                             if !late_locks.iter().any(|(lp, _)| lp == &p) && p.exists() {
                                 if let Ok(h) = fs::OpenOptions::new()
