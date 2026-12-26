@@ -3,6 +3,14 @@
 All notable changes to Ziplyn (forked from **Ziplark v0.7.0**, powered by `ziplark-core`) are documented here.
 This project adheres to [Semantic Versioning](https://semver.org).
 
+## [1.1.1] — 2026-12
+
+### Fixed
+- **Quick Extract Password Prompt & Blank-Screen Hang**: Added the saved-password picker dropdown to standalone shell-job prompts (*Smart extract*, *Extract here*, *Extract to…*, etc.) with a scrollable form body so action buttons remain visible at minimum size and Comfortable density; immediately start the worker and wake the event loop when submitting a password, trying saved passwords, or skipping an archive so the progress window never freezes on a blank screen.
+- **Saved-Password Selection, Fill & Cold-Start Vault Race**: Kept the selected saved entry visible in the password dialog dropdown, filled the masked password field (enabling **Unlock** and allowing edits or one-click unlock without duplicate saving), isolated select widget IDs with `ui.key(...)`, and deferred cold-start encrypted archive prompts until asynchronous `VaultWorker` initialization finishes (clearing stale pending retries when switching to Create mode or starting another task).
+- **Accurate Manual Password Error Message & Buffer Scrubbing**: Distinguished single explicit/picked password attempts from automatic saved-password batches via `PasswordPlan::is_auto_try` so wrong manual passwords display *"Incorrect password."* instead of *"Tried 1 saved password(s)"*; zeroized sensitive password inputs on `Drop` for `ZiplynApp` and `QuickPasswordState`.
+- **ZIP Budget Test Stability**: Fixed a race in `formats::zip::tests::p0_02_c_zip_write_fail_and_remove_fail_retains_budget` where `s2.bin` could hit `ResourceLimit` before `s1.bin` reached its injected write failure.
+
 ## [1.1.0] — 2026-12
 
 ### Added

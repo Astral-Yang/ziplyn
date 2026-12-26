@@ -6,7 +6,7 @@
 !define MUI_UNICON "..\icons\icon.ico"
 
 !ifndef VERSION
-  !define VERSION "1.1.0"
+  !define VERSION "1.1.1"
 !endif
 !ifndef BIN_PATH
   !define BIN_PATH "..\..\target\x86_64-pc-windows-msvc\release\ziplyn.exe"
