@@ -925,6 +925,50 @@ pub fn list(path: impl AsRef<Path>, opts: &ListOptions) -> Result<ArchiveInfo> {
     }
 }
 
+/// Explicit per-open-archive read session that reuses parsed ZIP metadata
+/// across consecutive [`read_entry_with_session`] calls.
+///
+/// Not global and never resident across archives: callers own and drop it on
+/// archive close, switch, mutation, or preview teardown. Automatically
+/// invalidates when path, encoding, file length, modification time, or (on
+/// Unix) `(dev, ino)` changes, and opens files with `FILE_SHARE_DELETE` on
+/// Windows so external rename/delete/replace is never blocked.
+#[derive(Default)]
+pub struct ArchiveReadSession {
+    zip: Option<formats::zip::ZipSession>,
+}
+
+impl ArchiveReadSession {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn clear(&mut self) {
+        self.zip = None;
+    }
+
+    /// Read a single entry into memory, reusing parsed ZIP metadata when safe.
+    pub fn read_entry(
+        &mut self,
+        path: impl AsRef<Path>,
+        entry_path: &str,
+        opts: &ReadOptions,
+    ) -> Result<EntryContent> {
+        let path = path.as_ref();
+        let fmt = detect(path).ok_or_else(|| Error::UnsupportedFormat(Some(path.to_path_buf())))?;
+        if fmt == Format::Zip {
+            if let Some(content) =
+                formats::zip::read_entry_with_session(&mut self.zip, path, entry_path, opts)?
+            {
+                return Ok(content);
+            }
+            return formats::zip::read_entry(path, entry_path, opts);
+        }
+        self.zip = None;
+        read_entry(path, entry_path, opts)
+    }
+}
+
 /// Read a single entry's bytes from an archive into memory without writing
 /// anything to disk.
 pub fn read_entry(
@@ -1815,18 +1859,22 @@ pub fn hash(
             };
 
         match fmt {
-            Format::Zip => {
-                formats::zip::scan_files(path, &opts.password, &selector, u64::MAX, &mut hash_one)?
-            }
+            Format::Zip => formats::zip::scan_files_with_empty(
+                path,
+                &opts.password,
+                &selector,
+                u64::MAX,
+                &mut hash_one,
+            )?,
             Format::Tar
             | Format::TarGz
             | Format::TarBz2
             | Format::TarXz
             | Format::TarZst
             | Format::TarLz4 => {
-                formats::tar::scan_files(path, fmt, &selector, u64::MAX, &mut hash_one)?
+                formats::tar::scan_files_with_empty(path, fmt, &selector, u64::MAX, &mut hash_one)?
             }
-            Format::SevenZ => formats::sevenz::scan_files(
+            Format::SevenZ => formats::sevenz::scan_files_with_empty(
                 path,
                 &opts.password,
                 &selector,
@@ -1867,42 +1915,6 @@ pub fn hash(
                     )?;
                     let mut cursor = std::io::Cursor::new(&content.bytes);
                     hash_one(&entry.path, content.size, &mut cursor)?;
-                }
-            }
-        }
-    }
-
-    // Notice: `scan_files` skips 0-byte files (created for `grep`), so also
-    // include any 0-byte regular files from `list()` if we used `scan_files`.
-    if matches!(
-        fmt,
-        Format::Zip
-            | Format::SevenZ
-            | Format::Tar
-            | Format::TarGz
-            | Format::TarBz2
-            | Format::TarXz
-            | Format::TarZst
-            | Format::TarLz4
-    ) {
-        if let Ok(info) = list(
-            path,
-            &ListOptions {
-                password: opts.password.clone(),
-                encoding: None,
-            },
-        ) {
-            let seen: HashSet<String> = entries.iter().map(|e| e.path.clone()).collect();
-            for e in info.entries {
-                if !e.is_dir && e.size == 0 && selector.matches(&e.path) && !seen.contains(&e.path)
-                {
-                    let (digest, _) = compute_stream_digest(&mut std::io::empty(), algo)?;
-                    files_hashed += 1;
-                    entries.push(EntryHash {
-                        path: e.path,
-                        size: 0,
-                        digest,
-                    });
                 }
             }
         }
@@ -1982,86 +1994,182 @@ pub fn diff(
     progress: Option<ProgressFn<'_>>,
 ) -> Result<DiffReport> {
     use std::collections::BTreeMap;
+
     let left = left.as_ref();
     let right = right.as_ref();
     let mut local = noop_progress;
     let progress: ProgressFn = progress.unwrap_or(&mut local);
 
-    let left_info = list(
-        left,
-        &ListOptions {
-            password: opts.left_password.clone(),
+    let list_side = |path: &Path, pw: &Option<String>| {
+        let fmt = detect(path).ok_or_else(|| Error::UnsupportedFormat(Some(path.to_path_buf())))?;
+        let lopts = ListOptions {
+            password: pw.clone(),
             encoding: None,
-        },
-    )?;
-    let right_info = list(
-        right,
-        &ListOptions {
-            password: opts.right_password.clone(),
-            encoding: None,
-        },
-    )?;
+        };
+        if fmt == Format::Tar {
+            formats::tar::list_with_offsets(path, fmt, &lopts)
+        } else {
+            Ok((list(path, &lopts)?, None))
+        }
+    };
+
+    let (left_info, left_locs) = list_side(left, &opts.left_password)?;
+    let (right_info, right_locs) = list_side(right, &opts.right_password)?;
     let selector = opts.selector();
 
-    let mut left_map: BTreeMap<String, &ArchiveEntry> = BTreeMap::new();
-    for e in &left_info.entries {
+    // Last matching non-dir entry index wins, matching baseline `diff` and `extract --overwrite`.
+    // Tracking exact archive entry indices (`usize`) prevents path-normalization and
+    // file-vs-directory collisions during content comparison and patch generation.
+    let mut left_map: BTreeMap<&str, usize> = BTreeMap::new();
+    for (i, e) in left_info.entries.iter().enumerate() {
         if !e.is_dir && selector.matches(&e.path) {
-            left_map.insert(e.path.trim_start_matches("./").to_string(), e);
+            left_map.insert(e.path.trim_start_matches("./"), i);
         }
     }
-    let mut right_map: BTreeMap<String, &ArchiveEntry> = BTreeMap::new();
-    for e in &right_info.entries {
+    let mut right_map: BTreeMap<&str, usize> = BTreeMap::new();
+    for (i, e) in right_info.entries.iter().enumerate() {
         if !e.is_dir && selector.matches(&e.path) {
-            right_map.insert(e.path.trim_start_matches("./").to_string(), e);
+            right_map.insert(e.path.trim_start_matches("./"), i);
         }
     }
 
-    let mut all_paths: Vec<String> = left_map.keys().chain(right_map.keys()).cloned().collect();
-    all_paths.sort();
+    let mut all_paths: Vec<&str> = left_map.keys().chain(right_map.keys()).copied().collect();
+    all_paths.sort_unstable();
     all_paths.dedup();
+    let total_paths = all_paths.len() as u64;
+
+    let mut pairs: Vec<PairPlan<'_>> = Vec::new();
+    let mut pair_idx_by_all: Vec<Option<usize>> = vec![None; all_paths.len()];
+    for (idx, &p) in all_paths.iter().enumerate() {
+        if let (Some(&li), Some(&ri)) = (left_map.get(p), right_map.get(p)) {
+            let l = &left_info.entries[li];
+            let r = &right_info.entries[ri];
+            let want_patch = opts.content
+                && !is_binary_extension(p)
+                && l.size <= DIFF_PATCH_LIMIT
+                && r.size <= DIFF_PATCH_LIMIT;
+            if l.size != r.size {
+                if want_patch {
+                    pair_idx_by_all[idx] = Some(pairs.len());
+                    pairs.push(PairPlan {
+                        path: p,
+                        left_idx: li,
+                        right_idx: ri,
+                        left: l,
+                        right: r,
+                        need_cmp: false,
+                        want_patch: true,
+                        known_mod: true,
+                    });
+                }
+            } else if has_reliable_crc(l, r) {
+                if l.crc32 != r.crc32 && want_patch {
+                    pair_idx_by_all[idx] = Some(pairs.len());
+                    pairs.push(PairPlan {
+                        path: p,
+                        left_idx: li,
+                        right_idx: ri,
+                        left: l,
+                        right: r,
+                        need_cmp: false,
+                        want_patch: true,
+                        known_mod: true,
+                    });
+                }
+            } else if l.size > 0 && l.size <= DIFF_BYTE_CMP_LIMIT {
+                pair_idx_by_all[idx] = Some(pairs.len());
+                pairs.push(PairPlan {
+                    path: p,
+                    left_idx: li,
+                    right_idx: ri,
+                    left: l,
+                    right: r,
+                    need_cmp: true,
+                    want_patch,
+                    known_mod: false,
+                });
+            }
+        }
+    }
+
+    let mut results: Vec<Option<PairResult>> = (0..pairs.len()).map(|_| None).collect();
+    let mut progress_done = 0u64;
+    let l_ctar = is_compressed_tar(left_info.format);
+    let r_ctar = is_compressed_tar(right_info.format);
+    let l_rand = matches!(left_info.format, Format::Tar | Format::Zip);
+    let r_rand = matches!(right_info.format, Format::Tar | Format::Zip);
+    let fast_ran = !pairs.is_empty()
+        && ((l_ctar && r_ctar) || (l_ctar && r_rand) || (r_ctar && l_rand) || (l_rand && r_rand));
+
+    if fast_ran {
+        let mut ctx = DiffExecCtx {
+            pairs: &pairs,
+            results: &mut results,
+            total_paths,
+            progress_done: &mut progress_done,
+            progress,
+            b1: vec![0u8; 64 * 1024],
+            b2: vec![0u8; 64 * 1024],
+        };
+        if l_ctar && r_ctar {
+            diff_ctar_pair(left, left_info.format, right, right_info.format, &mut ctx)?;
+        } else if l_ctar && r_rand {
+            diff_ctar_vs_rand(
+                true,
+                left,
+                left_info.format,
+                right,
+                right_info.format,
+                right_locs.as_deref().unwrap_or(&[]),
+                &opts.right_password,
+                &mut ctx,
+            )?;
+        } else if r_ctar && l_rand {
+            diff_ctar_vs_rand(
+                false,
+                right,
+                right_info.format,
+                left,
+                left_info.format,
+                left_locs.as_deref().unwrap_or(&[]),
+                &opts.left_password,
+                &mut ctx,
+            )?;
+        } else {
+            diff_rand_pair(
+                left,
+                left_info.format,
+                left_locs.as_deref().unwrap_or(&[]),
+                &opts.left_password,
+                right,
+                right_info.format,
+                right_locs.as_deref().unwrap_or(&[]),
+                &opts.right_password,
+                &mut ctx,
+            )?;
+        }
+    }
 
     let mut added = 0u64;
     let mut removed = 0u64;
     let mut modified = 0u64;
     let mut unchanged = 0u64;
     let mut changes = Vec::new();
-    let total_paths = all_paths.len() as u64;
 
-    let read_diff_entry =
-        |arc: &Path, entry_path: &str, pw: &Option<String>, cap: u64| -> Result<Option<Vec<u8>>> {
-            match read_entry(
-                arc,
-                entry_path,
-                &ReadOptions {
-                    password: pw.clone(),
-                    offset: 0,
-                    max_bytes: cap,
-                    encoding: None,
-                },
-            ) {
-                Ok(c) => Ok(Some(c.bytes)),
-                Err(e @ (Error::PasswordRequired | Error::BadPassword)) => Err(e),
-                Err(_) => Ok(None),
-            }
-        };
+    for (idx, &p) in all_paths.iter().enumerate() {
+        let already_done = fast_ran && pair_idx_by_all[idx].is_some();
+        if !already_done {
+            emit_diff_progress(progress, p, &mut progress_done, total_paths)?;
+        }
 
-    for (idx, p) in all_paths.iter().enumerate() {
-        formats::report(
-            progress,
-            Progress {
-                current_path: p.clone(),
-                entries_done: idx as u64 + 1,
-                entries_total: total_paths,
-                bytes_done: 0,
-                bytes_total: 0,
-            },
-        )?;
-
-        match (left_map.get(p), right_map.get(p)) {
+        match (
+            left_map.get(p).map(|&i| &left_info.entries[i]),
+            right_map.get(p).map(|&i| &right_info.entries[i]),
+        ) {
             (None, Some(r)) => {
                 added += 1;
                 changes.push(DiffEntry {
-                    path: p.clone(),
+                    path: p.to_string(),
                     status: DiffStatus::Added,
                     is_dir: r.is_dir,
                     old_size: None,
@@ -2074,7 +2182,7 @@ pub fn diff(
             (Some(l), None) => {
                 removed += 1;
                 changes.push(DiffEntry {
-                    path: p.clone(),
+                    path: p.to_string(),
                     status: DiffStatus::Removed,
                     is_dir: l.is_dir,
                     old_size: Some(l.size),
@@ -2085,72 +2193,22 @@ pub fn diff(
                 });
             }
             (Some(l), Some(r)) => {
-                // Determine whether `l` and `r` differ.
-                let mut is_mod = l.size != r.size;
-                let mut left_bytes_cache: Option<Vec<u8>> = None;
-                let mut right_bytes_cache: Option<Vec<u8>> = None;
-
-                if !is_mod {
-                    let has_crc = matches!(
-                        (l.crc32, r.crc32),
-                        (Some(lc), Some(rc)) if lc != 0 || rc != 0 || l.size == 0
-                    );
-                    if has_crc {
-                        is_mod = l.crc32 != r.crc32;
-                    } else if l.size > 0 && l.size <= 16 * 1024 * 1024 {
-                        // Formats without header CRC32 (tar, RAR5 BLAKE2sp, and AE-2 AES ZIP
-                        // entries which store CRC32 = 0) compare bytes directly when sizes match.
-                        let lb =
-                            read_diff_entry(left, &l.path, &opts.left_password, 16 * 1024 * 1024)?;
-                        let rb = read_diff_entry(
-                            right,
-                            &r.path,
-                            &opts.right_password,
-                            16 * 1024 * 1024,
-                        )?;
-                        if let (Some(lb), Some(rb)) = (lb, rb) {
-                            is_mod = lb != rb;
-                            left_bytes_cache = Some(lb);
-                            right_bytes_cache = Some(rb);
-                        }
+                let (is_mod, patch) = if let Some(pi) = pair_idx_by_all[idx] {
+                    if let Some(res) = results[pi].take() {
+                        (res.is_mod, res.patch)
+                    } else {
+                        diff_fallback_pair(left, right, l, r, &pairs[pi], p, opts)?
                     }
-                }
+                } else if l.size != r.size {
+                    (true, None)
+                } else {
+                    (has_reliable_crc(l, r) && l.crc32 != r.crc32, None)
+                };
 
                 if is_mod {
                     modified += 1;
-                    let patch = if opts.content
-                        && !is_binary_extension(p)
-                        && l.size <= 4 * 1024 * 1024
-                        && r.size <= 4 * 1024 * 1024
-                    {
-                        let lb = match left_bytes_cache {
-                            Some(b) => Some(b),
-                            None => read_diff_entry(
-                                left,
-                                &l.path,
-                                &opts.left_password,
-                                4 * 1024 * 1024,
-                            )?,
-                        };
-                        let rb = match right_bytes_cache {
-                            Some(b) => Some(b),
-                            None => read_diff_entry(
-                                right,
-                                &r.path,
-                                &opts.right_password,
-                                4 * 1024 * 1024,
-                            )?,
-                        };
-                        match (lb, rb) {
-                            (Some(lb), Some(rb)) => unified_text_diff(p, &lb, &rb),
-                            _ => None,
-                        }
-                    } else {
-                        None
-                    };
-
                     changes.push(DiffEntry {
-                        path: p.clone(),
+                        path: p.to_string(),
                         status: DiffStatus::Modified,
                         is_dir: false,
                         old_size: Some(l.size),
@@ -2177,6 +2235,770 @@ pub fn diff(
         modified,
         unchanged,
         changes,
+    })
+}
+
+const DIFF_BYTE_CMP_LIMIT: u64 = 16 * 1024 * 1024;
+const DIFF_PATCH_LIMIT: u64 = 4 * 1024 * 1024;
+/// Tight memory budget for buffering out-of-order compressed TAR bodies during `diff`.
+const DIFF_STREAM_PENDING_BUDGET: usize = 2 * 1024 * 1024;
+const DIFF_STREAM_DEFERRED_BATCH: u64 = 2 * 1024 * 1024;
+
+struct PairPlan<'a> {
+    path: &'a str,
+    left_idx: usize,
+    right_idx: usize,
+    left: &'a ArchiveEntry,
+    right: &'a ArchiveEntry,
+    need_cmp: bool,
+    want_patch: bool,
+    known_mod: bool,
+}
+
+struct PairResult {
+    is_mod: bool,
+    patch: Option<String>,
+}
+
+struct DiffExecCtx<'a, 'p> {
+    pairs: &'a [PairPlan<'a>],
+    results: &'a mut [Option<PairResult>],
+    total_paths: u64,
+    progress_done: &'a mut u64,
+    progress: ProgressFn<'p>,
+    b1: Vec<u8>,
+    b2: Vec<u8>,
+}
+
+#[inline]
+fn has_reliable_crc(l: &ArchiveEntry, r: &ArchiveEntry) -> bool {
+    matches!(
+        (l.crc32, r.crc32),
+        (Some(lc), Some(rc)) if lc != 0 || rc != 0 || l.size == 0
+    )
+}
+
+fn emit_diff_progress(
+    progress: ProgressFn<'_>,
+    path: &str,
+    done: &mut u64,
+    total: u64,
+) -> Result<()> {
+    *done += 1;
+    formats::report(
+        progress,
+        Progress {
+            current_path: path.to_string(),
+            entries_done: *done,
+            entries_total: total,
+            bytes_done: 0,
+            bytes_total: 0,
+        },
+    )
+}
+
+fn eval_diff_pair(pp: &PairPlan<'_>, lb: Option<Vec<u8>>, rb: Option<Vec<u8>>) -> PairResult {
+    let is_mod = if pp.need_cmp {
+        match (&lb, &rb) {
+            (Some(a), Some(b)) => a != b,
+            _ => false,
+        }
+    } else {
+        pp.known_mod
+    };
+    let patch = if is_mod && pp.want_patch {
+        match (lb, rb) {
+            (Some(a), Some(b))
+                if a.len() as u64 <= DIFF_PATCH_LIMIT && b.len() as u64 <= DIFF_PATCH_LIMIT =>
+            {
+                unified_text_diff(pp.path, &a, &b)
+            }
+            _ => None,
+        }
+    } else {
+        None
+    };
+    PairResult { is_mod, patch }
+}
+
+fn read_diff_entry(
+    arc: &Path,
+    entry_path: &str,
+    pw: &Option<String>,
+    cap: u64,
+) -> Result<Option<Vec<u8>>> {
+    match read_entry(
+        arc,
+        entry_path,
+        &ReadOptions {
+            password: pw.clone(),
+            offset: 0,
+            max_bytes: cap,
+            encoding: None,
+        },
+    ) {
+        Ok(c) => Ok(Some(c.bytes)),
+        Err(e @ (Error::PasswordRequired | Error::BadPassword)) => Err(e),
+        Err(_) => Ok(None),
+    }
+}
+
+fn diff_fallback_pair(
+    left: &Path,
+    right: &Path,
+    l: &ArchiveEntry,
+    r: &ArchiveEntry,
+    pp: &PairPlan<'_>,
+    path: &str,
+    opts: &DiffOptions,
+) -> Result<(bool, Option<String>)> {
+    let mut is_mod = pp.known_mod;
+    let (mut lb_cache, mut rb_cache) = (None, None);
+    if pp.need_cmp {
+        let lb = read_diff_entry(left, &l.path, &opts.left_password, DIFF_BYTE_CMP_LIMIT)?;
+        let rb = read_diff_entry(right, &r.path, &opts.right_password, DIFF_BYTE_CMP_LIMIT)?;
+        if let (Some(a), Some(b)) = (lb, rb) {
+            is_mod = a != b;
+            lb_cache = Some(a);
+            rb_cache = Some(b);
+        }
+    }
+    let patch = if is_mod && pp.want_patch {
+        let lb = match lb_cache {
+            Some(b) => Some(b),
+            None => read_diff_entry(left, &l.path, &opts.left_password, DIFF_PATCH_LIMIT)?,
+        };
+        let rb = match rb_cache {
+            Some(b) => Some(b),
+            None => read_diff_entry(right, &r.path, &opts.right_password, DIFF_PATCH_LIMIT)?,
+        };
+        match (lb, rb) {
+            (Some(a), Some(b)) => unified_text_diff(path, &a, &b),
+            _ => None,
+        }
+    } else {
+        None
+    };
+    Ok((is_mod, patch))
+}
+
+fn resolve_tar_stream_pair(
+    pi: usize,
+    le: &mut dyn std::io::Read,
+    re: &mut dyn std::io::Read,
+    ctx: &mut DiffExecCtx<'_, '_>,
+) -> Result<()> {
+    let pp = &ctx.pairs[pi];
+    if pp.want_patch {
+        let lb = read_tar_entry_opt(le, pp.left.size, DIFF_PATCH_LIMIT);
+        let rb = read_tar_entry_opt(re, pp.right.size, DIFF_PATCH_LIMIT);
+        ctx.results[pi] = Some(eval_diff_pair(pp, lb, rb));
+    } else {
+        let is_mod = match stream_compare_eq(le, re, &mut ctx.b1, &mut ctx.b2) {
+            Ok(same) if pp.need_cmp => !same,
+            _ => pp.known_mod,
+        };
+        ctx.results[pi] = Some(PairResult {
+            is_mod,
+            patch: None,
+        });
+    }
+    emit_diff_progress(ctx.progress, pp.path, ctx.progress_done, ctx.total_paths)
+}
+
+/// Advance `iter` by exact 0-based archive index (matching `tar::list_inner` 1:1)
+/// with zero name decoding or normalization collisions.
+fn next_tar_at<'a>(
+    iter: &mut tar::Entries<'a, Box<dyn std::io::Read>>,
+    cur_idx: &mut usize,
+    target_idx: usize,
+) -> Result<Option<tar::Entry<'a, Box<dyn std::io::Read>>>> {
+    for item in iter.by_ref() {
+        let entry = item?;
+        let idx = *cur_idx;
+        *cur_idx += 1;
+        if idx == target_idx {
+            return Ok(Some(entry));
+        }
+        if idx > target_idx {
+            break;
+        }
+    }
+    Ok(None)
+}
+
+type TarIndexedEntry<'a> = (usize, tar::Entry<'a, Box<dyn std::io::Read>>);
+
+fn next_ordered_tar<'a>(
+    iter: &mut tar::Entries<'a, Box<dyn std::io::Read>>,
+    cur_idx: &mut usize,
+    order: &[usize],
+    pos: &mut usize,
+    entry_idx_of: impl Fn(usize) -> usize,
+) -> Result<Option<TarIndexedEntry<'a>>> {
+    if *pos >= order.len() {
+        return Ok(None);
+    }
+    let pi = order[*pos];
+    *pos += 1;
+    let target = entry_idx_of(pi);
+    Ok(next_tar_at(iter, cur_idx, target)?.map(|entry| (pi, entry)))
+}
+
+fn finish_missing_stream_pair(pi: usize, ctx: &mut DiffExecCtx<'_, '_>) -> Result<()> {
+    let pp = &ctx.pairs[pi];
+    ctx.results[pi] = Some(PairResult {
+        is_mod: pp.known_mod,
+        patch: None,
+    });
+    emit_diff_progress(ctx.progress, pp.path, ctx.progress_done, ctx.total_paths)
+}
+
+/// Compare two compressed TAR archives strictly by exact archive entry indices.
+///
+/// Exact byte-by-byte verification of two arbitrarily reversed streams with RAM
+/// payload budget `M` and no disk cache requires up to `1 + ceil(S_deferred / M)`
+/// passes (`O(S^2 / M)` worst-case decompressed bytes); peak buffered payload stays
+/// bounded by `DIFF_STREAM_PENDING_BUDGET` during pass 1 and by
+/// `max(DIFF_STREAM_DEFERRED_BATCH, single_entry_size <= DIFF_BYTE_CMP_LIMIT)`
+/// plus 64 KiB stream scratch (or `<= 2 * DIFF_PATCH_LIMIT` when building a patch)
+/// during deferred batches.
+fn diff_ctar_pair(
+    left: &Path,
+    left_fmt: Format,
+    right: &Path,
+    right_fmt: Format,
+    ctx: &mut DiffExecCtx<'_, '_>,
+) -> Result<()> {
+    use std::collections::HashMap;
+    let mut l_order: Vec<usize> = (0..ctx.pairs.len()).collect();
+    l_order.sort_unstable_by_key(|&i| ctx.pairs[i].left_idx);
+    let mut r_order: Vec<usize> = (0..ctx.pairs.len()).collect();
+    r_order.sort_unstable_by_key(|&i| ctx.pairs[i].right_idx);
+
+    let mut pending_l: HashMap<usize, Option<Vec<u8>>> = HashMap::new();
+    let mut pending_r: HashMap<usize, Option<Vec<u8>>> = HashMap::new();
+    let mut pending_bytes = 0usize;
+    let mut deferred: Vec<usize> = Vec::new();
+    let max_single_pending = (DIFF_STREAM_PENDING_BUDGET / 2) as u64;
+
+    let mut l_arc = tar::Archive::new(formats::tar::open_reader(left, left_fmt)?);
+    let mut r_arc = tar::Archive::new(formats::tar::open_reader(right, right_fmt)?);
+    let mut l_iter = l_arc.entries()?;
+    let mut r_iter = r_arc.entries()?;
+    let (mut l_idx, mut r_idx, mut l_pos, mut r_pos) = (0usize, 0usize, 0usize, 0usize);
+
+    let mut l_cur = next_ordered_tar(&mut l_iter, &mut l_idx, &l_order, &mut l_pos, |i| {
+        ctx.pairs[i].left_idx
+    })?;
+    let mut r_cur = next_ordered_tar(&mut r_iter, &mut r_idx, &r_order, &mut r_pos, |i| {
+        ctx.pairs[i].right_idx
+    })?;
+
+    while l_cur.is_some() || r_cur.is_some() {
+        if let (Some((li, _)), Some((ri, _))) = (&l_cur, &r_cur) {
+            if li == ri {
+                let (pi, mut le) = l_cur.take().unwrap();
+                let (_, mut re) = r_cur.take().unwrap();
+                resolve_tar_stream_pair(pi, &mut le, &mut re, ctx)?;
+                l_cur = next_ordered_tar(&mut l_iter, &mut l_idx, &l_order, &mut l_pos, |i| {
+                    ctx.pairs[i].left_idx
+                })?;
+                r_cur = next_ordered_tar(&mut r_iter, &mut r_idx, &r_order, &mut r_pos, |i| {
+                    ctx.pairs[i].right_idx
+                })?;
+                continue;
+            }
+        }
+        if let Some((pi, _)) = l_cur.as_ref() {
+            if let Some(rb_opt) = pending_r.remove(pi) {
+                let (pi, mut le) = l_cur.take().unwrap();
+                pending_bytes =
+                    pending_bytes.saturating_sub(rb_opt.as_ref().map_or(0, Vec::capacity));
+                if let Some(rb) = rb_opt {
+                    let mut cur = std::io::Cursor::new(rb);
+                    resolve_tar_stream_pair(pi, &mut le, &mut cur, ctx)?;
+                } else {
+                    finish_missing_stream_pair(pi, ctx)?;
+                }
+                l_cur = next_ordered_tar(&mut l_iter, &mut l_idx, &l_order, &mut l_pos, |i| {
+                    ctx.pairs[i].left_idx
+                })?;
+                continue;
+            }
+        }
+        if let Some((pi, _)) = r_cur.as_ref() {
+            if let Some(lb_opt) = pending_l.remove(pi) {
+                let (pi, mut re) = r_cur.take().unwrap();
+                pending_bytes =
+                    pending_bytes.saturating_sub(lb_opt.as_ref().map_or(0, Vec::capacity));
+                if let Some(lb) = lb_opt {
+                    let mut cur = std::io::Cursor::new(lb);
+                    resolve_tar_stream_pair(pi, &mut cur, &mut re, ctx)?;
+                } else {
+                    finish_missing_stream_pair(pi, ctx)?;
+                }
+                r_cur = next_ordered_tar(&mut r_iter, &mut r_idx, &r_order, &mut r_pos, |i| {
+                    ctx.pairs[i].right_idx
+                })?;
+                continue;
+            }
+        }
+
+        let stash_left = match (&l_cur, &r_cur) {
+            (Some((_, le)), Some((_, re))) => le.size() <= re.size(),
+            (Some(_), None) => true,
+            (None, Some(_)) => false,
+            (None, None) => break,
+        };
+        if stash_left {
+            let (pi, mut le) = l_cur.take().unwrap();
+            let sz = le.size();
+            if sz <= max_single_pending
+                && pending_bytes.saturating_add(sz as usize) <= DIFF_STREAM_PENDING_BUDGET
+            {
+                let data = read_tar_entry_opt(&mut le, sz, max_single_pending);
+                pending_bytes += data.as_ref().map_or(0, Vec::capacity);
+                pending_l.insert(pi, data);
+            } else {
+                deferred.push(pi);
+            }
+            l_cur = next_ordered_tar(&mut l_iter, &mut l_idx, &l_order, &mut l_pos, |i| {
+                ctx.pairs[i].left_idx
+            })?;
+        } else {
+            let (pi, mut re) = r_cur.take().unwrap();
+            let sz = re.size();
+            if sz <= max_single_pending
+                && pending_bytes.saturating_add(sz as usize) <= DIFF_STREAM_PENDING_BUDGET
+            {
+                let data = read_tar_entry_opt(&mut re, sz, max_single_pending);
+                pending_bytes += data.as_ref().map_or(0, Vec::capacity);
+                pending_r.insert(pi, data);
+            } else {
+                deferred.push(pi);
+            }
+            r_cur = next_ordered_tar(&mut r_iter, &mut r_idx, &r_order, &mut r_pos, |i| {
+                ctx.pairs[i].right_idx
+            })?;
+        }
+    }
+
+    // Release pass-1 buffers and stream decoders before running deferred batches.
+    drop(pending_l);
+    drop(pending_r);
+    drop(l_order);
+    drop(r_order);
+    drop(l_arc);
+    drop(r_arc);
+
+    deferred.retain(|&pi| ctx.results[pi].is_none());
+    deferred.sort_unstable_by_key(|&pi| ctx.pairs[pi].left_idx);
+    deferred.dedup();
+    let mut cursor = 0usize;
+    while cursor < deferred.len() {
+        let mut batch_bytes = 0u64;
+        let mut end = cursor;
+        while end < deferred.len() {
+            let sz = ctx.pairs[deferred[end]].left.size;
+            if end > cursor && batch_bytes.saturating_add(sz) > DIFF_STREAM_DEFERRED_BATCH {
+                break;
+            }
+            batch_bytes = batch_bytes.saturating_add(sz);
+            end += 1;
+        }
+        let batch = &deferred[cursor..end];
+        cursor = end;
+
+        let mut left_blobs: HashMap<usize, Option<Vec<u8>>> = HashMap::with_capacity(batch.len());
+        let mut la = tar::Archive::new(formats::tar::open_reader(left, left_fmt)?);
+        let mut l_it = la.entries()?;
+        let mut l_i = 0usize;
+        for &pi in batch {
+            if let Some(mut entry) = next_tar_at(&mut l_it, &mut l_i, ctx.pairs[pi].left_idx)? {
+                let sz = ctx.pairs[pi].left.size;
+                left_blobs.insert(pi, read_tar_entry_opt(&mut entry, sz, DIFF_BYTE_CMP_LIMIT));
+            }
+        }
+        drop(la);
+
+        let mut r_batch: Vec<usize> = batch.to_vec();
+        r_batch.sort_unstable_by_key(|&pi| ctx.pairs[pi].right_idx);
+        let mut ra = tar::Archive::new(formats::tar::open_reader(right, right_fmt)?);
+        let mut r_it = ra.entries()?;
+        let mut r_i = 0usize;
+        for pi in r_batch {
+            let Some(mut entry) = next_tar_at(&mut r_it, &mut r_i, ctx.pairs[pi].right_idx)? else {
+                finish_missing_stream_pair(pi, ctx)?;
+                continue;
+            };
+            let lb_opt = left_blobs.remove(&pi).flatten();
+            if let Some(lb) = lb_opt {
+                let mut cur = std::io::Cursor::new(lb);
+                resolve_tar_stream_pair(pi, &mut cur, &mut entry, ctx)?;
+            } else {
+                finish_missing_stream_pair(pi, ctx)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn diff_ctar_vs_rand(
+    stream_left: bool,
+    stream_path: &Path,
+    stream_fmt: Format,
+    rand_path: &Path,
+    rand_fmt: Format,
+    rand_locs: &[formats::tar::TarEntryLoc],
+    rand_pw: &Option<String>,
+    ctx: &mut DiffExecCtx<'_, '_>,
+) -> Result<()> {
+    let mut order: Vec<usize> = (0..ctx.pairs.len()).collect();
+    order.sort_unstable_by_key(|&i| {
+        if stream_left {
+            ctx.pairs[i].left_idx
+        } else {
+            ctx.pairs[i].right_idx
+        }
+    });
+    let mut rand_side = open_random_diff_side(rand_path, rand_fmt, rand_locs, rand_pw)?;
+    let mut sa = tar::Archive::new(formats::tar::open_reader(stream_path, stream_fmt)?);
+    let mut s_it = sa.entries()?;
+    let mut s_idx = 0usize;
+    for pi in order {
+        let pp = &ctx.pairs[pi];
+        let (stream_entry_idx, stream_size, peer_idx, peer_size) = if stream_left {
+            (pp.left_idx, pp.left.size, pp.right_idx, pp.right.size)
+        } else {
+            (pp.right_idx, pp.right.size, pp.left_idx, pp.left.size)
+        };
+        let Some(mut entry) = next_tar_at(&mut s_it, &mut s_idx, stream_entry_idx)? else {
+            finish_missing_stream_pair(pi, ctx)?;
+            continue;
+        };
+        let cap = if pp.need_cmp {
+            DIFF_BYTE_CMP_LIMIT
+        } else {
+            DIFF_PATCH_LIMIT
+        };
+        let sb = read_tar_entry_opt(&mut entry, stream_size, cap);
+        let peer_path = if stream_left {
+            &pp.right.path
+        } else {
+            &pp.left.path
+        };
+        let rb = read_rand_entry_opt(
+            &mut rand_side,
+            rand_path,
+            peer_idx,
+            peer_path,
+            peer_size,
+            rand_pw,
+            cap,
+        )?;
+        let (lb, rb) = if stream_left { (sb, rb) } else { (rb, sb) };
+        ctx.results[pi] = Some(eval_diff_pair(pp, lb, rb));
+        emit_diff_progress(ctx.progress, pp.path, ctx.progress_done, ctx.total_paths)?;
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn diff_rand_pair(
+    left: &Path,
+    left_fmt: Format,
+    left_locs: &[formats::tar::TarEntryLoc],
+    left_pw: &Option<String>,
+    right: &Path,
+    right_fmt: Format,
+    right_locs: &[formats::tar::TarEntryLoc],
+    right_pw: &Option<String>,
+    ctx: &mut DiffExecCtx<'_, '_>,
+) -> Result<()> {
+    let mut l_side = open_random_diff_side(left, left_fmt, left_locs, left_pw)?;
+    let mut r_side = open_random_diff_side(right, right_fmt, right_locs, right_pw)?;
+    let mut order: Vec<usize> = (0..ctx.pairs.len()).collect();
+    if left_fmt == Format::Tar {
+        order.sort_unstable_by_key(|&i| {
+            left_locs
+                .get(ctx.pairs[i].left_idx)
+                .map_or(u64::MAX, |loc| loc.data_offset)
+        });
+    }
+    for &i in &order {
+        let pp = &ctx.pairs[i];
+        emit_diff_progress(ctx.progress, pp.path, ctx.progress_done, ctx.total_paths)?;
+        let mut is_mod = pp.known_mod;
+        if pp.need_cmp {
+            if l_side.is_sparse(pp.left_idx) || r_side.is_sparse(pp.right_idx) {
+                let lb = read_diff_entry(left, &pp.left.path, left_pw, DIFF_BYTE_CMP_LIMIT)?;
+                let rb = read_diff_entry(right, &pp.right.path, right_pw, DIFF_BYTE_CMP_LIMIT)?;
+                ctx.results[i] = Some(eval_diff_pair(pp, lb, rb));
+                continue;
+            }
+            if let Some(eq) = compare_random_pair(
+                &mut l_side,
+                pp.left_idx,
+                pp.left.size,
+                &mut r_side,
+                pp.right_idx,
+                pp.right.size,
+                &mut ctx.b1,
+                &mut ctx.b2,
+            )? {
+                is_mod = !eq;
+            }
+        }
+        let patch = if is_mod && pp.want_patch {
+            let lb = read_rand_entry_opt(
+                &mut l_side,
+                left,
+                pp.left_idx,
+                &pp.left.path,
+                pp.left.size,
+                left_pw,
+                DIFF_PATCH_LIMIT,
+            )?;
+            let rb = read_rand_entry_opt(
+                &mut r_side,
+                right,
+                pp.right_idx,
+                &pp.right.path,
+                pp.right.size,
+                right_pw,
+                DIFF_PATCH_LIMIT,
+            )?;
+            match (lb, rb) {
+                (Some(lb), Some(rb)) => unified_text_diff(pp.path, &lb, &rb),
+                _ => None,
+            }
+        } else {
+            None
+        };
+        ctx.results[i] = Some(PairResult { is_mod, patch });
+    }
+    Ok(())
+}
+
+fn is_compressed_tar(fmt: Format) -> bool {
+    matches!(
+        fmt,
+        Format::TarGz | Format::TarBz2 | Format::TarXz | Format::TarZst | Format::TarLz4
+    )
+}
+
+/// Read a TAR entry up to `cap` bytes without `read_to_end`'s trailing EOF probe
+/// doubling exact power-of-two allocations (e.g. 512 KiB -> 1 MiB).
+fn read_tar_entry_opt(
+    entry: &mut (impl std::io::Read + ?Sized),
+    size_hint: u64,
+    cap: u64,
+) -> Option<Vec<u8>> {
+    if size_hint > cap {
+        return None;
+    }
+    let hint = size_hint as usize;
+    let mut out = vec![0u8; hint];
+    let mut filled = 0usize;
+    while filled < hint {
+        let n = entry.read(&mut out[filled..]).ok()?;
+        if n == 0 {
+            out.truncate(filled);
+            return Some(out);
+        }
+        filled += n;
+    }
+    let mut extra = [0u8; 1];
+    if entry.read(&mut extra).ok()? != 0 {
+        return None;
+    }
+    Some(out)
+}
+
+fn stream_compare_eq(
+    a: &mut (impl std::io::Read + ?Sized),
+    b: &mut (impl std::io::Read + ?Sized),
+    buf_a: &mut [u8],
+    buf_b: &mut [u8],
+) -> io::Result<bool> {
+    loop {
+        let na = a.read(buf_a)?;
+        if na == 0 {
+            let nb = b.read(&mut buf_b[..1])?;
+            return Ok(nb == 0);
+        }
+        let mut filled = 0usize;
+        while filled < na {
+            let nb = b.read(&mut buf_b[filled..na])?;
+            if nb == 0 {
+                return Ok(false);
+            }
+            filled += nb;
+        }
+        if buf_a[..na] != buf_b[..na] {
+            return Ok(false);
+        }
+    }
+}
+
+enum RandomDiffSide<'a> {
+    Tar {
+        reader: volumes::VolumeReader,
+        locs: &'a [formats::tar::TarEntryLoc],
+    },
+    Zip {
+        archive: zip::ZipArchive<formats::zip::ZipSource>,
+        pw: Option<String>,
+    },
+}
+
+fn open_random_diff_side<'a>(
+    path: &Path,
+    fmt: Format,
+    locs: &'a [formats::tar::TarEntryLoc],
+    pw: &Option<String>,
+) -> Result<RandomDiffSide<'a>> {
+    match fmt {
+        Format::Tar => Ok(RandomDiffSide::Tar {
+            reader: formats::tar::open_seek_reader(path)?,
+            locs,
+        }),
+        Format::Zip => {
+            let (_, archive) = formats::zip::open_zip_archive(path)?;
+            Ok(RandomDiffSide::Zip {
+                archive,
+                pw: pw.clone().filter(|p| !p.is_empty()),
+            })
+        }
+        _ => Err(Error::UnsupportedFormat(Some(path.to_path_buf()))),
+    }
+}
+
+fn read_rand_entry_opt(
+    side: &mut RandomDiffSide<'_>,
+    arc_path: &Path,
+    entry_idx: usize,
+    entry_path: &str,
+    entry_size: u64,
+    pw: &Option<String>,
+    cap: u64,
+) -> Result<Option<Vec<u8>>> {
+    if side.is_sparse(entry_idx) {
+        return if entry_size <= cap {
+            read_diff_entry(arc_path, entry_path, pw, cap)
+        } else {
+            Ok(None)
+        };
+    }
+    side.read_opt(entry_idx, entry_size, cap)
+}
+
+impl RandomDiffSide<'_> {
+    fn is_sparse(&self, entry_idx: usize) -> bool {
+        match self {
+            Self::Tar { locs, .. } => locs.get(entry_idx).is_some_and(|l| l.is_sparse),
+            Self::Zip { .. } => false,
+        }
+    }
+
+    fn read_opt(&mut self, entry_idx: usize, entry_size: u64, cap: u64) -> Result<Option<Vec<u8>>> {
+        use std::io::{Read as _, Seek as _, SeekFrom};
+        if entry_size > cap {
+            return Ok(None);
+        }
+        match self {
+            Self::Tar { reader, locs } => {
+                let Some(loc) = locs.get(entry_idx) else {
+                    return Ok(None);
+                };
+                if loc.is_sparse {
+                    return Ok(None);
+                }
+                if reader.seek(SeekFrom::Start(loc.data_offset)).is_err() {
+                    return Ok(None);
+                }
+                let mut limited = (reader as &mut dyn std::io::Read).take(entry_size);
+                Ok(read_tar_entry_opt(&mut limited, entry_size, cap))
+            }
+            Self::Zip { archive, pw } => {
+                let entry_res = match pw.as_deref() {
+                    Some(p) => archive.by_index_decrypt(entry_idx, p.as_bytes()),
+                    None => archive.by_index(entry_idx),
+                };
+                let mut entry = match entry_res {
+                    Ok(e) => e,
+                    Err(zip::result::ZipError::InvalidPassword) => return Err(Error::BadPassword),
+                    Err(zip::result::ZipError::UnsupportedArchive(msg))
+                        if msg.contains("Password") =>
+                    {
+                        return Err(Error::PasswordRequired)
+                    }
+                    Err(_) => return Ok(None),
+                };
+                let enc = entry.encrypted();
+                let mut out = Vec::new();
+                match (&mut entry)
+                    .take(cap.saturating_add(1))
+                    .read_to_end(&mut out)
+                {
+                    Ok(_) if out.len() as u64 <= cap => Ok(Some(out)),
+                    Ok(_) => Ok(None),
+                    Err(e) if enc && pw.is_some() && e.kind() == io::ErrorKind::InvalidData => {
+                        Err(Error::BadPassword)
+                    }
+                    Err(_) => Ok(None),
+                }
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn compare_random_pair(
+    left: &mut RandomDiffSide<'_>,
+    l_idx: usize,
+    l_size: u64,
+    right: &mut RandomDiffSide<'_>,
+    r_idx: usize,
+    r_size: u64,
+    b1: &mut [u8],
+    b2: &mut [u8],
+) -> Result<Option<bool>> {
+    use std::io::{Read as _, Seek as _, SeekFrom};
+    if let (
+        RandomDiffSide::Tar {
+            reader: lr,
+            locs: llocs,
+        },
+        RandomDiffSide::Tar {
+            reader: rr,
+            locs: rlocs,
+        },
+    ) = (&mut *left, &mut *right)
+    {
+        let (Some(ll), Some(rl)) = (llocs.get(l_idx), rlocs.get(r_idx)) else {
+            return Ok(None);
+        };
+        if lr.seek(SeekFrom::Start(ll.data_offset)).is_err()
+            || rr.seek(SeekFrom::Start(rl.data_offset)).is_err()
+        {
+            return Ok(None);
+        }
+        return Ok(stream_compare_eq(
+            &mut (lr as &mut dyn std::io::Read).take(l_size),
+            &mut (rr as &mut dyn std::io::Read).take(r_size),
+            b1,
+            b2,
+        )
+        .ok());
+    }
+    let lb = left.read_opt(l_idx, l_size, DIFF_BYTE_CMP_LIMIT)?;
+    let rb = right.read_opt(r_idx, r_size, DIFF_BYTE_CMP_LIMIT)?;
+    Ok(match (lb, rb) {
+        (Some(lb), Some(rb)) => Some(lb == rb),
+        _ => None,
     })
 }
 

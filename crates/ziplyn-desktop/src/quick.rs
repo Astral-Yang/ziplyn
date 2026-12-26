@@ -6,9 +6,9 @@ use crate::{
     platform::reveal_in_file_manager,
     preferences::Preferences,
     task::{
-        map_task_error, probe_archive_password, run_with_candidates, send_and_wake, send_matched,
-        ActiveTask, CandidateRunOutcome, PasswordPlan, TaskEvent, TaskKind, TaskRunner,
-        PROGRESS_INTERVAL,
+        make_progress_cb, map_task_error, probe_archive_password, run_with_candidates,
+        send_and_wake, send_matched, ActiveTask, CandidateRunOutcome, PasswordPlan, TaskEvent,
+        TaskKind, TaskRunner,
     },
     vault::{zeroize_clear, PasswordSaveMode, PasswordVault, VaultCandidate, VaultWorker},
 };
@@ -20,7 +20,6 @@ use std::{
         atomic::{AtomicBool, Ordering},
         Arc,
     },
-    time::Instant,
 };
 use zeroize::Zeroizing;
 use ziplark_core::{self as core, Error, ExtractOptions, Progress};
@@ -603,17 +602,8 @@ impl Quick {
                         probe_archive_password(first, &pw, &None, &cancel, &skip_auto)?;
                     }
                 }
-                let mut last = None::<Instant>;
-                execute_with_password(&paths, &mode, pw, &cancel, &mut |progress| {
-                    if cancel.load(Ordering::Relaxed) {
-                        return false;
-                    }
-                    if last.is_none_or(|t| t.elapsed() >= PROGRESS_INTERVAL) {
-                        last = Some(Instant::now());
-                        send_and_wake(&tx, &waker, TaskEvent::Progress { id, progress });
-                    }
-                    true
-                })
+                let mut on_progress = make_progress_cb(id, &cancel, &tx, &waker);
+                execute_with_password(&paths, &mode, pw, &cancel, &mut on_progress)
             });
             let event = match outcome {
                 CandidateRunOutcome::Ok(output, matched) => {

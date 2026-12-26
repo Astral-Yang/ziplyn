@@ -355,6 +355,7 @@ pub struct OpenArchive {
     pub encoding: EncodingChoice,
     pub display_name: String,
     pub nested_session: Option<NestedTempDir>,
+    pub(crate) preview_session: std::sync::Arc<std::sync::Mutex<ziplark_core::ArchiveReadSession>>,
 }
 
 /// Create-archive workspace form state.
@@ -407,8 +408,20 @@ impl CreateState {
     }
 
     pub fn add_paths(&mut self, paths: impl IntoIterator<Item = PathBuf>) {
+        let mut seen: Option<std::collections::HashSet<PathBuf>> = None;
         for p in paths {
-            if !self.inputs.contains(&p) {
+            let is_new = if let Some(set) = &mut seen {
+                set.insert(p.clone())
+            } else if self.inputs.len() >= 16 {
+                let mut set: std::collections::HashSet<PathBuf> =
+                    self.inputs.iter().cloned().collect();
+                let inserted = set.insert(p.clone());
+                seen = Some(set);
+                inserted
+            } else {
+                !self.inputs.contains(&p)
+            };
+            if is_new {
                 let is_dir = p.is_dir();
                 self.inputs.push(p);
                 self.input_is_dir.push(is_dir);
@@ -1120,12 +1133,6 @@ impl ZiplynApp {
         }
     }
 
-    pub(crate) fn drag_stage_snapshot(&self) -> Option<(DragStageKey, Vec<PathBuf>)> {
-        self.drag_stage
-            .as_ref()
-            .map(|s| (s.signature.clone(), s.dir.files().to_vec()))
-    }
-
     pub(crate) fn finish_direct_drag_out(
         &mut self,
         signature: DragStageKey,
@@ -1207,17 +1214,29 @@ impl ZiplynApp {
         }
     }
 
-    pub fn start_stage_drag_out(&mut self) {
+    pub(crate) fn start_background_drag_stage(&mut self, sig: DragStageKey) {
         if self.active_task.is_some() {
+            let zh = self.lang == Lang::ZhCn;
+            let msg = if zh {
+                "已有任务正在运行，请稍后再试。"
+            } else {
+                "Another task is in progress; please try again shortly."
+            };
+            self.push_toast(ToastKind::Info, msg, None);
             return;
         }
         let Some(arc) = &self.archive else {
             return;
         };
-        let entries = arc.tree.selected_paths();
-        if entries.is_empty() {
-            return;
-        }
+        let (archive_folder, entries) = match sig {
+            DragStageKey::ArchiveFolder => (true, Vec::new()),
+            DragStageKey::Entries(entries) => {
+                if entries.is_empty() {
+                    return;
+                }
+                (false, entries)
+            }
+        };
         let path = arc.info.path.clone();
         let password = arc.password.clone();
         let encoding = arc.encoding.as_core_param();
@@ -1225,14 +1244,34 @@ impl ZiplynApp {
         self.last_retry_context = Some(PasswordRetry::StageDragOut {
             archive: path.clone(),
             entries: entries.clone(),
-            archive_folder: false,
+            archive_folder,
             encoding: encoding.clone(),
         });
         self.prepare_password_plan(password.as_deref(), false);
-        self.active_task = Some(
-            self.runner
-                .spawn_stage_drag_out(path, entries, false, password, encoding),
-        );
+        self.active_task = Some(self.runner.spawn_stage_drag_out(
+            path,
+            entries,
+            archive_folder,
+            password,
+            encoding,
+        ));
+        let zh = self.lang == Lang::ZhCn;
+        let msg = if zh {
+            "文件较大，正在后台准备拖出（完成后请再次拖出，也可随时取消）"
+        } else {
+            "Preparing large drag-out in background — drag again when ready (or cancel)"
+        };
+        self.push_toast(ToastKind::Info, msg, None);
+    }
+
+    pub fn start_stage_drag_out(&mut self) {
+        let Some(arc) = &self.archive else {
+            return;
+        };
+        let entries = arc.tree.selected_paths();
+        if !entries.is_empty() {
+            self.start_background_drag_stage(DragStageKey::Entries(entries));
+        }
     }
 
     pub fn nested_depth(&self) -> usize {
@@ -1255,6 +1294,11 @@ impl ZiplynApp {
         if let Some(cancel) = self.inline_preview_cancel.take() {
             cancel.store(true, std::sync::atomic::Ordering::Relaxed);
         }
+        if let Some(arc) = &mut self.archive {
+            arc.preview_session = std::sync::Arc::new(std::sync::Mutex::new(
+                ziplark_core::ArchiveReadSession::new(),
+            ));
+        }
         self.pending_inline_preview = None;
         self.inline_preview_seq = self.inline_preview_seq.wrapping_add(1);
         self.inline_preview_entry = None;
@@ -1276,9 +1320,10 @@ impl ZiplynApp {
             .iter()
             .filter(|&&idx| {
                 let node = arc.tree.node(idx);
-                !node.is_dir
-                    && crate::preview::is_image_entry(&node.path)
-                    && !crate::platform::requires_consent(&node.path)
+                let path = arc.tree.path(idx);
+                !node.is_dir()
+                    && crate::preview::is_image_entry(path)
+                    && !crate::platform::requires_consent(path)
             })
             .count();
         if image_count <= 1 {
@@ -1298,8 +1343,7 @@ impl ZiplynApp {
                 .or_else(|| self.inline_preview.as_ref().map(|p| p.path.as_str()));
             let rows = arc.tree.visible_rows();
             let Some(pos) = rows.iter().position(|&idx| {
-                let node = arc.tree.node(idx);
-                Some(node.raw_path.as_str()) == current || Some(node.path.as_str()) == current
+                Some(arc.tree.raw_path(idx)) == current || Some(arc.tree.path(idx)) == current
             }) else {
                 return;
             };
@@ -1312,11 +1356,12 @@ impl ZiplynApp {
                 };
                 let idx = rows[i % rows.len()];
                 let node = arc.tree.node(idx);
-                if !node.is_dir
-                    && crate::preview::is_image_entry(&node.path)
-                    && !crate::platform::requires_consent(&node.path)
+                let path = arc.tree.path(idx);
+                if !node.is_dir()
+                    && crate::preview::is_image_entry(path)
+                    && !crate::platform::requires_consent(path)
                 {
-                    found = Some((idx, node.raw_path.clone()));
+                    found = Some((idx, arc.tree.raw_path(idx).to_string()));
                     break;
                 }
             }
@@ -1418,13 +1463,20 @@ impl ZiplynApp {
             .or_else(|| arc.password.clone());
         let encoding = arc.encoding.as_core_param();
         let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let preview_session = std::sync::Arc::clone(&arc.preview_session);
         self.inline_preview_cancel = Some(std::sync::Arc::clone(&cancel));
         self.inline_preview_in_flight = true;
         let tx = self.inline_preview_tx.clone();
         let waker = self.runner.waker.clone();
         std::thread::spawn(move || {
             let result = crate::preview::load_preview_cancellable(
-                &archive, &raw_entry, password, encoding, &cancel, true,
+                &archive,
+                &raw_entry,
+                password,
+                encoding,
+                &cancel,
+                true,
+                Some(&preview_session),
             );
             let outcome = match result {
                 Ok(data) => match data.kind {
@@ -1613,6 +1665,9 @@ impl ZiplynApp {
             encoding: EncodingChoice::Auto,
             display_name,
             nested_session: None,
+            preview_session: std::sync::Arc::new(std::sync::Mutex::new(
+                ziplark_core::ArchiveReadSession::new(),
+            )),
         });
     }
 
@@ -2158,6 +2213,9 @@ impl ZiplynApp {
                         encoding: EncodingChoice::from_core_param(encoding.as_deref()),
                         display_name: label,
                         nested_session: Some(session),
+                        preview_session: std::sync::Arc::new(std::sync::Mutex::new(
+                            ziplark_core::ArchiveReadSession::new(),
+                        )),
                     });
                 } else {
                     let display_name = info
@@ -2174,6 +2232,9 @@ impl ZiplynApp {
                         encoding: EncodingChoice::from_core_param(encoding.as_deref()),
                         display_name,
                         nested_session: None,
+                        preview_session: std::sync::Arc::new(std::sync::Mutex::new(
+                            ziplark_core::ArchiveReadSession::new(),
+                        )),
                     });
                 }
                 if let Some(entry) = self.pending_select_entry.take() {
@@ -4300,5 +4361,71 @@ mod tests {
         assert!(app.need_open_password_dialog);
         assert_eq!(app.password_prompt_msg, "解压密码不正确，请重新输入。");
         assert!(!app.password_prompt_msg.contains("已尝试"));
+    }
+
+    #[test]
+    fn create_state_add_paths_deduplicates_large_first_batch_in_order() {
+        let mut st = CreateState::default();
+        let mut batch = Vec::with_capacity(2_500);
+        for i in 0..2_000 {
+            batch.push(PathBuf::from(format!("/nonexistent/file_{i:04}.txt")));
+        }
+        for i in 0..500 {
+            batch.push(PathBuf::from(format!("/nonexistent/file_{i:04}.txt")));
+        }
+        st.add_paths(batch);
+        assert_eq!(st.inputs.len(), 2_000);
+        assert_eq!(st.inputs[0], PathBuf::from("/nonexistent/file_0000.txt"));
+        assert_eq!(
+            st.inputs[1_999],
+            PathBuf::from("/nonexistent/file_1999.txt")
+        );
+    }
+
+    #[test]
+    fn start_background_drag_stage_stages_and_cleans_up_temp_dir() {
+        use std::io::Write;
+        let dir = tempfile::tempdir().unwrap();
+        let arc = dir.path().join("big_drag.zip");
+        {
+            let mut zw = zip::ZipWriter::new(std::fs::File::create(&arc).unwrap());
+            let opts = zip::write::SimpleFileOptions::default();
+            for i in 0..3 {
+                zw.start_file(format!("f{i}.txt"), opts).unwrap();
+                zw.write_all(format!("body-{i}").as_bytes()).unwrap();
+            }
+            zw.finish().unwrap();
+        }
+        let mut app = ZiplynApp::new(None);
+        app.open_archive_path(arc);
+        let start = std::time::Instant::now();
+        while app.is_busy() && start.elapsed() < std::time::Duration::from_secs(5) {
+            app.step_background();
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+        assert!(!app.is_busy());
+
+        app.start_background_drag_stage(DragStageKey::ArchiveFolder);
+        assert!(
+            app.is_busy(),
+            "background drag stage must run asynchronously"
+        );
+        let start = std::time::Instant::now();
+        while app.is_busy() && start.elapsed() < std::time::Duration::from_secs(5) {
+            app.step_background();
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+        let temp_dir = {
+            let staged = app.drag_stage.as_ref().expect("drag_stage populated");
+            assert_eq!(staged.signature, DragStageKey::ArchiveFolder);
+            assert_eq!(staged.dir.files().len(), 1);
+            assert!(staged.dir.files()[0].join("f2.txt").is_file());
+            staged.dir.temp_dir().to_path_buf()
+        };
+        app.drag_stage = None;
+        assert!(
+            !temp_dir.exists(),
+            "dropping drag_stage must remove temporary staging directory"
+        );
     }
 }

@@ -28,6 +28,32 @@ pub const PREALLOC_MIN_BYTES: u64 = 1024 * 1024;
 /// Safety ceiling for `set_len` preallocation when no explicit extraction limits are set.
 pub const PREALLOC_MAX_UNLIMITED: u64 = 1024 * 1024 * 1024;
 
+/// RAII guard that notifies the caller thread when the last worker thread exits
+/// (including on early return or panic).
+pub(crate) struct WorkerDone<'a, F: FnOnce()> {
+    rem: &'a std::sync::atomic::AtomicUsize,
+    notify: Option<F>,
+}
+
+impl<'a, F: FnOnce()> WorkerDone<'a, F> {
+    pub(crate) fn new(rem: &'a std::sync::atomic::AtomicUsize, notify: F) -> Self {
+        Self {
+            rem,
+            notify: Some(notify),
+        }
+    }
+}
+
+impl<F: FnOnce()> Drop for WorkerDone<'_, F> {
+    fn drop(&mut self) {
+        if self.rem.fetch_sub(1, Ordering::AcqRel) == 1 {
+            if let Some(notify) = self.notify.take() {
+                notify();
+            }
+        }
+    }
+}
+
 thread_local! {
     static THREAD_OVERRIDE: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
 }

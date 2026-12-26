@@ -575,7 +575,8 @@ fn render_sidebar(app: &mut ZiplynApp, ui: &mut Ui<'_>) {
                                 })
                                 .size(ENTRY_ICON - 1);
 
-                                let name_el = ui.text(&node.name).text_size(LIST_FONT).truncate();
+                                let name_el =
+                                    ui.text(tree_ref.name(idx)).text_size(LIST_FONT).truncate();
                                 if is_active {
                                     name_el.font_medium();
                                 }
@@ -670,7 +671,7 @@ fn render_file_pane(app: &mut ZiplynApp, ui: &mut Ui<'_>) {
         crate::app::DragStageKey,
         ziplark_core::Result<crate::preview::StagedDragDir>,
     )> = None;
-    let mut drag_too_large = false;
+    let mut defer_drag_stage: Option<crate::app::DragStageKey> = None;
     let mut want_rename = false;
     let mut want_remove = false;
     let mut want_clear_sel = false;
@@ -681,26 +682,24 @@ fn render_file_pane(app: &mut ZiplynApp, ui: &mut Ui<'_>) {
     let mut set_select_all: Option<bool> = None;
     let mut activate_file: Option<String> = None;
 
-    let cached_drag_stage = app.drag_stage_snapshot();
+    let cached_drag_stage = app.drag_stage.as_ref();
 
     let Some(arc) = &mut app.archive else {
         return;
     };
 
-    let archive_path = arc.info.path.clone();
-    let archive_password = arc.password.clone();
-    let archive_encoding = arc.encoding.as_core_param();
+    let info = &arc.info;
+    let tree = &mut arc.tree;
+    let archive_path = &info.path;
+    let archive_password = &arc.password;
     let mut encoding = arc.encoding;
-    let display_name = arc.display_name.clone();
-    let scope_path = arc
-        .tree
-        .scope_dir()
-        .map(|idx| arc.tree.node(idx).path.clone());
-    let archive_total_size = arc.info.total_size;
-    let archive_entry_count = arc.info.entries.len();
-    let missing_volume = arc.info.missing_volume.clone();
-    let comment = arc.info.comment.clone();
-    let selected_count = arc.tree.selected_count();
+    let display_name = &arc.display_name;
+    let scope_dir = tree.scope_dir();
+    let archive_total_size = info.total_size;
+    let archive_entry_count = info.entries.len();
+    let missing_volume = info.missing_volume.as_deref();
+    let comment = info.comment.as_deref();
+    let selected_count = tree.selected_count();
 
     let has_inline_preview = app.inline_preview.is_some();
     ui.column().fill().overflow_hidden().children(|ui| {
@@ -725,7 +724,7 @@ fn render_file_pane(app: &mut ZiplynApp, ui: &mut Ui<'_>) {
                 }
 
                 let short_name = crate::format::short_path(
-                    &display_name,
+                    display_name,
                     if has_inline_preview { 18 } else { 36 },
                 );
                 let archive_btn = ui
@@ -737,21 +736,21 @@ fn render_file_pane(app: &mut ZiplynApp, ui: &mut Ui<'_>) {
                 if !busy
                     && ui.drag_out(&archive_btn, || {
                         let sig = crate::app::DragStageKey::ArchiveFolder;
-                        if let Some((cached_sig, files)) = &cached_drag_stage {
-                            if *cached_sig == sig {
-                                return DragOut::files(files.clone());
+                        if let Some(staged) = cached_drag_stage {
+                            if staged.signature == sig {
+                                return DragOut::files(staged.dir.files().to_vec());
                             }
                         }
                         if archive_total_size > crate::preview::MAX_SYNC_DRAG_ARCHIVE_BYTES
                             || archive_entry_count > crate::preview::MAX_SYNC_DRAG_ARCHIVE_ENTRIES
                         {
-                            drag_too_large = true;
+                            defer_drag_stage = Some(sig);
                             return DragOut::default();
                         }
                         match crate::preview::StagedDragDir::extract_archive_folder(
-                            &archive_path,
+                            archive_path,
                             archive_password.clone(),
-                            archive_encoding.clone(),
+                            encoding.as_core_param(),
                             None,
                         ) {
                             Ok(staged) => {
@@ -768,13 +767,14 @@ fn render_file_pane(app: &mut ZiplynApp, ui: &mut Ui<'_>) {
                 {
                     drag_dropped_notice = true;
                 }
-                if scope_path.is_some() {
+                if let Some(sd) = scope_dir {
                     if archive_btn.clicked() {
                         want_clear_scope = true;
                     }
-                    if let Some(sp) = &scope_path {
-                        ui.text(format!("/ {sp}")).muted().text_sm().truncate();
-                    }
+                    ui.text(format!("/ {}", tree.path(sd)))
+                        .muted()
+                        .text_sm()
+                        .truncate();
                 }
 
                 ui.spacer();
@@ -788,7 +788,7 @@ fn render_file_pane(app: &mut ZiplynApp, ui: &mut Ui<'_>) {
                     .w(if has_inline_preview { 136 } else { 180 })
                     .changed()
                 {
-                    arc.tree.set_query(&app.search_query);
+                    tree.set_query(&app.search_query);
                 }
 
                 if ui
@@ -816,7 +816,7 @@ fn render_file_pane(app: &mut ZiplynApp, ui: &mut Ui<'_>) {
         ui.separator();
 
         // 2. Conditional notices (missing volume / archive comment)
-        if let Some(missing) = &missing_volume {
+        if let Some(missing) = missing_volume {
             let missing_name = missing
                 .file_name()
                 .and_then(|s| s.to_str())
@@ -849,7 +849,7 @@ fn render_file_pane(app: &mut ZiplynApp, ui: &mut Ui<'_>) {
                 });
             ui.separator();
         }
-        if let Some(text) = &comment {
+        if let Some(text) = comment {
             ui.row().w_fill().px(12).py(6).bg(t.surface).children(|ui| {
                 ui.text(text).muted().text_sm().mono();
             });
@@ -940,8 +940,8 @@ fn render_file_pane(app: &mut ZiplynApp, ui: &mut Ui<'_>) {
         }
 
         // 4. Sortable column header bar
-        let sort_col = arc.tree.sort_column();
-        let sort_ord = arc.tree.sort_order();
+        let sort_col = tree.sort_column();
+        let sort_ord = tree.sort_order();
         let ind = |col: SortColumn| -> &'static str {
             if sort_col != col {
                 ""
@@ -952,7 +952,7 @@ fn render_file_pane(app: &mut ZiplynApp, ui: &mut Ui<'_>) {
             }
         };
 
-        let visible_len = arc.tree.visible_rows().len();
+        let visible_len = tree.visible_rows().len();
         let mut all_checked = visible_len > 0 && selected_count >= visible_len;
         let some_checked = selected_count > 0 && !all_checked;
 
@@ -1006,7 +1006,7 @@ fn render_file_pane(app: &mut ZiplynApp, ui: &mut Ui<'_>) {
         let stripe = t.background.mix(t.foreground, 0.025);
         let row_hover = t.background.mix(t.foreground, 0.06);
         let selected_bg = t.background.mix(t.accent, 0.14);
-        let tree_ref = &arc.tree;
+        let tree_ref = &*tree;
         let rows = tree_ref.visible_rows();
         let base_depth = tree_ref
             .scope_dir()
@@ -1054,10 +1054,13 @@ fn render_file_pane(app: &mut ZiplynApp, ui: &mut Ui<'_>) {
                         .hover(|s| s.bg(if is_sel { selected_bg } else { row_hover }))
                         .items_center()
                         .children_with_response(|ui| {
+                            let node_path = tree_ref.path(node_idx);
+                            let node_name = tree_ref.name(node_idx);
+                            let is_dir = node.is_dir();
                             let mut checked = is_sel;
                             if ui
                                 .checkbox(&mut checked, "")
-                                .aria_label(format!("Select {}", node.path))
+                                .aria_label(format!("Select {node_path}"))
                                 .changed()
                             {
                                 toggle_select_idx = Some(node_idx);
@@ -1067,14 +1070,14 @@ fn render_file_pane(app: &mut ZiplynApp, ui: &mut Ui<'_>) {
                                 ui.row().w(indent).h(1).children(|_| {});
                             }
 
-                            if node.is_dir && !node.children.is_empty() {
+                            if is_dir && node.has_children() {
                                 let chevron = if is_exp {
                                     IconName::ChevronDown
                                 } else {
                                     IconName::ChevronRight
                                 };
                                 if ui
-                                    .button(format!("Toggle {}", node.name))
+                                    .button(format!("Toggle {node_name}"))
                                     .icon(chevron)
                                     .ghost()
                                     .small()
@@ -1088,21 +1091,21 @@ fn render_file_pane(app: &mut ZiplynApp, ui: &mut Ui<'_>) {
                                 ui.row().w(22).h(1).children(|_| {});
                             }
 
-                            ui.icon(entry_icon(&node.name, node.is_dir, is_exp))
+                            ui.icon(entry_icon(node_name, is_dir, is_exp))
                                 .size(ENTRY_ICON);
 
-                            ui.text(&node.name).text_size(LIST_FONT).truncate();
+                            ui.text(node_name).text_size(LIST_FONT).truncate();
 
-                            if node.encrypted {
+                            if node.encrypted() {
                                 ui.icon(IconName::Lock).size(12);
                             }
 
                             ui.spacer();
 
-                            ui.text(if node.is_dir {
+                            ui.text(if is_dir {
                                 String::new()
                             } else {
-                                fmt_timestamp(node.modified)
+                                fmt_timestamp(node.modified())
                             })
                             .muted()
                             .text_size(LIST_FONT)
@@ -1110,7 +1113,7 @@ fn render_file_pane(app: &mut ZiplynApp, ui: &mut Ui<'_>) {
                             .w(136)
                             .text_align(Align::End);
 
-                            ui.text(fmt_entry_size(node.size, node.is_dir))
+                            ui.text(fmt_entry_size(node.size, is_dir))
                                 .muted()
                                 .text_size(LIST_FONT)
                                 .tabular_nums(true)
@@ -1120,22 +1123,35 @@ fn render_file_pane(app: &mut ZiplynApp, ui: &mut Ui<'_>) {
 
                     if !busy {
                         let drag_end = ui.drag_out(&row_resp, || {
+                            let drag_roots = if is_sel && selected_count > 1 {
+                                tree_ref.selected_indices()
+                            } else {
+                                vec![node_idx]
+                            };
                             let entries = if is_sel && selected_count > 1 {
                                 tree_ref.selected_paths()
                             } else {
-                                vec![node.raw_path.clone()]
+                                vec![tree_ref.raw_path(node_idx).to_string()]
                             };
                             let sig = crate::app::DragStageKey::Entries(entries.clone());
-                            if let Some((cached_sig, files)) = &cached_drag_stage {
-                                if *cached_sig == sig {
-                                    return DragOut::files(files.clone());
+                            if let Some(staged) = cached_drag_stage {
+                                if staged.signature == sig {
+                                    return DragOut::files(staged.dir.files().to_vec());
                                 }
                             }
+                            if tree_ref.exceeds_sync_limit(
+                                &drag_roots,
+                                crate::preview::MAX_SYNC_DRAG_ARCHIVE_ENTRIES,
+                                crate::preview::MAX_SYNC_DRAG_ARCHIVE_BYTES,
+                            ) {
+                                defer_drag_stage = Some(sig);
+                                return DragOut::default();
+                            }
                             match crate::preview::StagedDragDir::extract_entries(
-                                &archive_path,
+                                archive_path,
                                 &entries,
                                 archive_password.clone(),
-                                archive_encoding.clone(),
+                                encoding.as_core_param(),
                                 None,
                             ) {
                                 Ok(staged) => {
@@ -1161,10 +1177,10 @@ fn render_file_pane(app: &mut ZiplynApp, ui: &mut Ui<'_>) {
                         select_only_idx = Some(node_idx);
                     }
                     if row_resp.double_clicked() && !busy {
-                        if node.is_dir {
+                        if node.is_dir() {
                             toggle_expand_idx = Some(node_idx);
                         } else {
-                            activate_file = Some(node.raw_path.clone());
+                            activate_file = Some(tree_ref.raw_path(node_idx).to_string());
                         }
                     }
                 });
@@ -1202,7 +1218,7 @@ fn render_file_pane(app: &mut ZiplynApp, ui: &mut Ui<'_>) {
         app.drag_stage = None;
         arc.tree.single_selected().and_then(|idx| {
             let node = arc.tree.node(idx);
-            (!node.is_dir).then(|| node.raw_path.clone())
+            (!node.is_dir()).then(|| arc.tree.raw_path(idx).to_string())
         })
     } else {
         None
@@ -1217,13 +1233,8 @@ fn render_file_pane(app: &mut ZiplynApp, ui: &mut Ui<'_>) {
     if let Some((sig, res)) = direct_drag_result {
         app.finish_direct_drag_out(sig, res);
     }
-    if drag_too_large {
-        let title = if zh {
-            "压缩包过大，请使用“解压到…”导出"
-        } else {
-            "Archive too large for instant drag-out; use \"Extract to…\""
-        };
-        app.push_toast(ToastKind::Info, title, None);
+    if let Some(sig) = defer_drag_stage {
+        app.start_background_drag_stage(sig);
     }
     if drag_dropped_notice && !app.take_ignored_self_drop() {
         let msg = app.t("toast_drag_exported").to_string();

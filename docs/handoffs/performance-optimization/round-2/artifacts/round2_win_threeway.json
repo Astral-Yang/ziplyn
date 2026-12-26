@@ -1,0 +1,1080 @@
+﻿{
+    "sizes":  {
+                  "base":  4780544,
+                  "round1":  4837888,
+                  "round2":  4876800
+              },
+    "corners":  {
+                    "diff_a_b_tar":  {
+                                         "base":  {
+                                                      "rc":  0,
+                                                      "stdout":  "diff a.tar (TAR) vs b.tar (TAR): +0 added, -0 removed, ~1 modified, =0 unchanged\n  ~ dupe.txt (3 -\u003e 10 B)",
+                                                      "stderr":  ""
+                                                  },
+                                         "round1":  {
+                                                        "rc":  0,
+                                                        "stdout":  "diff a.tar (TAR) vs b.tar (TAR): +0 added, -0 removed, ~0 modified, =1 unchanged",
+                                                        "stderr":  ""
+                                                    },
+                                         "round2":  {
+                                                        "rc":  0,
+                                                        "stdout":  "diff a.tar (TAR) vs b.tar (TAR): +0 added, -0 removed, ~1 modified, =0 unchanged\n  ~ dupe.txt (3 -\u003e 10 B)\n    --- a/dupe.txt\n    +++ b/dupe.txt\n    @@ -1,1 +1,1 @@\n    +NEW b long\n    -NEW",
+                                                        "stderr":  ""
+                                                    }
+                                     },
+                    "diff_left_right_zip":  {
+                                                "base":  {
+                                                             "rc":  0,
+                                                             "stdout":  "{\n  \"left\": \"left.zip\",\n  \"left_format\": \"zip\",\n  \"right\": \"right.zip\",\n  \"right_format\": \"zip\",\n  \"added\": 0,\n  \"removed\": 0,\n  \"modified\": 1,\n  \"unchanged\": 0,\n  \"changes\": [\n    {\n      \"path\": \"doc.txt\",\n      \"status\": \"modified\",\n      \"is_dir\": false,\n      \"old_size\": 5,\n      \"new_size\": 6,\n      \"old_crc32\": 1908705310,\n      \"new_crc32\": 683219099\n    }\n  ]\n}",
+                                                             "stderr":  ""
+                                                         },
+                                                "round1":  {
+                                                               "rc":  0,
+                                                               "stdout":  "{\n  \"left\": \"left.zip\",\n  \"left_format\": \"zip\",\n  \"right\": \"right.zip\",\n  \"right_format\": \"zip\",\n  \"added\": 0,\n  \"removed\": 0,\n  \"modified\": 0,\n  \"unchanged\": 1,\n  \"changes\": []\n}",
+                                                               "stderr":  ""
+                                                           },
+                                                "round2":  {
+                                                               "rc":  0,
+                                                               "stdout":  "{\n  \"left\": \"left.zip\",\n  \"left_format\": \"zip\",\n  \"right\": \"right.zip\",\n  \"right_format\": \"zip\",\n  \"added\": 0,\n  \"removed\": 0,\n  \"modified\": 1,\n  \"unchanged\": 0,\n  \"changes\": [\n    {\n      \"path\": \"doc.txt\",\n      \"status\": \"modified\",\n      \"is_dir\": false,\n      \"old_size\": 5,\n      \"new_size\": 6,\n      \"old_crc32\": 1908705310,\n      \"new_crc32\": 683219099,\n      \"patch\": \"--- a/doc.txt\\n+++ b/doc.txt\\n@@ -1,1 +1,1 @@\\n+right\\n-left\\n\"\n    }\n  ]\n}",
+                                                               "stderr":  ""
+                                                           }
+                                            },
+                    "cat_alt_zip":  {
+                                        "base":  {
+                                                     "rc":  0,
+                                                     "stdout":  "A",
+                                                     "stderr":  ""
+                                                 },
+                                        "round1":  {
+                                                       "rc":  0,
+                                                       "stdout":  "B",
+                                                       "stderr":  ""
+                                                   },
+                                        "round2":  {
+                                                       "rc":  0,
+                                                       "stdout":  "A",
+                                                       "stderr":  ""
+                                                   }
+                                    },
+                    "hash_empty_no_pw":  {
+                                             "base":  {
+                                                          "rc":  1,
+                                                          "stdout":  "",
+                                                          "stderr":  "ziplark: error: this archive is encrypted — a password is required"
+                                                      },
+                                             "round1":  {
+                                                            "rc":  0,
+                                                            "stdout":  "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855  empty.txt",
+                                                            "stderr":  ""
+                                                        },
+                                             "round2":  {
+                                                            "rc":  1,
+                                                            "stdout":  "",
+                                                            "stderr":  "ziplark: error: this archive is encrypted — a password is required"
+                                                        }
+                                         },
+                    "hash_empty_wrong_pw":  {
+                                                "base":  {
+                                                             "rc":  1,
+                                                             "stdout":  "",
+                                                             "stderr":  "ziplark: error: incorrect password"
+                                                         },
+                                                "round1":  {
+                                                               "rc":  0,
+                                                               "stdout":  "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855  empty.txt",
+                                                               "stderr":  ""
+                                                           },
+                                                "round2":  {
+                                                               "rc":  1,
+                                                               "stdout":  "",
+                                                               "stderr":  "ziplark: error: incorrect password"
+                                                           }
+                                            },
+                    "hash_empty_right_pw":  {
+                                                "base":  {
+                                                             "rc":  0,
+                                                             "stdout":  "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855  empty.txt",
+                                                             "stderr":  ""
+                                                         },
+                                                "round1":  {
+                                                               "rc":  0,
+                                                               "stdout":  "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855  empty.txt",
+                                                               "stderr":  ""
+                                                           },
+                                                "round2":  {
+                                                               "rc":  0,
+                                                               "stdout":  "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855  empty.txt",
+                                                               "stderr":  ""
+                                                           }
+                                            },
+                    "test_empty_no_pw":  {
+                                             "base":  {
+                                                          "rc":  1,
+                                                          "stdout":  "",
+                                                          "stderr":  "ziplark: error: this archive is encrypted — a password is required"
+                                                      },
+                                             "round1":  {
+                                                            "rc":  1,
+                                                            "stdout":  "",
+                                                            "stderr":  "ziplark: error: this archive is encrypted — a password is required"
+                                                        },
+                                             "round2":  {
+                                                            "rc":  1,
+                                                            "stdout":  "",
+                                                            "stderr":  "ziplark: error: this archive is encrypted — a password is required"
+                                                        }
+                                         }
+                },
+    "benchmarks":  {
+                       "test_large_zip":  {
+                                              "summary":  {
+                                                              "base":  {
+                                                                           "wall_ms":  46.18,
+                                                                           "min_wall":  31.51,
+                                                                           "max_wall":  46.93,
+                                                                           "cpu_ms":  125,
+                                                                           "peak_mib":  5.76
+                                                                       },
+                                                              "round1":  {
+                                                                             "wall_ms":  92.13,
+                                                                             "min_wall":  91.87,
+                                                                             "max_wall":  94.2,
+                                                                             "cpu_ms":  62.5,
+                                                                             "peak_mib":  8.12
+                                                                         },
+                                                              "round2":  {
+                                                                             "wall_ms":  43.85,
+                                                                             "min_wall":  31.55,
+                                                                             "max_wall":  45.92,
+                                                                             "cpu_ms":  125,
+                                                                             "peak_mib":  10.8
+                                                                         }
+                                                          },
+                                              "digests":  {
+                                                              "base":  [
+                                                                           "e154403046c57e69"
+                                                                       ],
+                                                              "round1":  [
+                                                                             "e154403046c57e69"
+                                                                         ],
+                                                              "round2":  [
+                                                                             "e154403046c57e69"
+                                                                         ]
+                                                          },
+                                              "match_ref":  "base",
+                                              "match":  true,
+                                              "samples":  {
+                                                              "base":  [
+                                                                           {
+                                                                               "wall_ms":  46.18,
+                                                                               "cpu_ms":  125,
+                                                                               "peak_mib":  10.27,
+                                                                               "sha16":  "e154403046c57e69"
+                                                                           },
+                                                                           {
+                                                                               "wall_ms":  45.92,
+                                                                               "cpu_ms":  125,
+                                                                               "peak_mib":  5.76,
+                                                                               "sha16":  "e154403046c57e69"
+                                                                           },
+                                                                           {
+                                                                               "wall_ms":  46.93,
+                                                                               "cpu_ms":  125,
+                                                                               "peak_mib":  4.6,
+                                                                               "sha16":  "e154403046c57e69"
+                                                                           },
+                                                                           {
+                                                                               "wall_ms":  31.51,
+                                                                               "cpu_ms":  125,
+                                                                               "peak_mib":  10.27,
+                                                                               "sha16":  "e154403046c57e69"
+                                                                           },
+                                                                           {
+                                                                               "wall_ms":  46.49,
+                                                                               "cpu_ms":  125,
+                                                                               "peak_mib":  5.68,
+                                                                               "sha16":  "e154403046c57e69"
+                                                                           }
+                                                                       ],
+                                                              "round1":  [
+                                                                             {
+                                                                                 "wall_ms":  91.87,
+                                                                                 "cpu_ms":  62.5,
+                                                                                 "peak_mib":  8.42,
+                                                                                 "sha16":  "e154403046c57e69"
+                                                                             },
+                                                                             {
+                                                                                 "wall_ms":  93.25,
+                                                                                 "cpu_ms":  62.5,
+                                                                                 "peak_mib":  8.09,
+                                                                                 "sha16":  "e154403046c57e69"
+                                                                             },
+                                                                             {
+                                                                                 "wall_ms":  94.2,
+                                                                                 "cpu_ms":  62.5,
+                                                                                 "peak_mib":  8,
+                                                                                 "sha16":  "e154403046c57e69"
+                                                                             },
+                                                                             {
+                                                                                 "wall_ms":  92,
+                                                                                 "cpu_ms":  62.5,
+                                                                                 "peak_mib":  8.12,
+                                                                                 "sha16":  "e154403046c57e69"
+                                                                             },
+                                                                             {
+                                                                                 "wall_ms":  92.13,
+                                                                                 "cpu_ms":  62.5,
+                                                                                 "peak_mib":  8.14,
+                                                                                 "sha16":  "e154403046c57e69"
+                                                                             }
+                                                                         ],
+                                                              "round2":  [
+                                                                             {
+                                                                                 "wall_ms":  43.54,
+                                                                                 "cpu_ms":  140.62,
+                                                                                 "peak_mib":  10.8,
+                                                                                 "sha16":  "e154403046c57e69"
+                                                                             },
+                                                                             {
+                                                                                 "wall_ms":  45.92,
+                                                                                 "cpu_ms":  125,
+                                                                                 "peak_mib":  10.88,
+                                                                                 "sha16":  "e154403046c57e69"
+                                                                             },
+                                                                             {
+                                                                                 "wall_ms":  43.85,
+                                                                                 "cpu_ms":  109.38,
+                                                                                 "peak_mib":  10.81,
+                                                                                 "sha16":  "e154403046c57e69"
+                                                                             },
+                                                                             {
+                                                                                 "wall_ms":  45.16,
+                                                                                 "cpu_ms":  125,
+                                                                                 "peak_mib":  5.2,
+                                                                                 "sha16":  "e154403046c57e69"
+                                                                             },
+                                                                             {
+                                                                                 "wall_ms":  31.55,
+                                                                                 "cpu_ms":  125,
+                                                                                 "peak_mib":  6.58,
+                                                                                 "sha16":  "e154403046c57e69"
+                                                                             }
+                                                                         ]
+                                                          }
+                                          },
+                       "hash_large_zip":  {
+                                              "summary":  {
+                                                              "base":  {
+                                                                           "wall_ms":  61.84,
+                                                                           "min_wall":  60.45,
+                                                                           "max_wall":  62.93,
+                                                                           "cpu_ms":  250,
+                                                                           "peak_mib":  8.81
+                                                                       },
+                                                              "round1":  {
+                                                                             "wall_ms":  203.15,
+                                                                             "min_wall":  202.27,
+                                                                             "max_wall":  203.93,
+                                                                             "cpu_ms":  187.5,
+                                                                             "peak_mib":  7.48
+                                                                         },
+                                                              "round2":  {
+                                                                             "wall_ms":  60.69,
+                                                                             "min_wall":  47.67,
+                                                                             "max_wall":  62.68,
+                                                                             "cpu_ms":  250,
+                                                                             "peak_mib":  9.36
+                                                                         }
+                                                          },
+                                              "digests":  {
+                                                              "base":  [
+                                                                           "9b203ea45a98cfbb"
+                                                                       ],
+                                                              "round1":  [
+                                                                             "9b203ea45a98cfbb"
+                                                                         ],
+                                                              "round2":  [
+                                                                             "9b203ea45a98cfbb"
+                                                                         ]
+                                                          },
+                                              "match_ref":  "base",
+                                              "match":  true,
+                                              "samples":  {
+                                                              "base":  [
+                                                                           {
+                                                                               "wall_ms":  62.93,
+                                                                               "cpu_ms":  250,
+                                                                               "peak_mib":  8.82,
+                                                                               "sha16":  "9b203ea45a98cfbb"
+                                                                           },
+                                                                           {
+                                                                               "wall_ms":  62.76,
+                                                                               "cpu_ms":  250,
+                                                                               "peak_mib":  8.82,
+                                                                               "sha16":  "9b203ea45a98cfbb"
+                                                                           },
+                                                                           {
+                                                                               "wall_ms":  60.45,
+                                                                               "cpu_ms":  250,
+                                                                               "peak_mib":  8.77,
+                                                                               "sha16":  "9b203ea45a98cfbb"
+                                                                           },
+                                                                           {
+                                                                               "wall_ms":  61.84,
+                                                                               "cpu_ms":  250,
+                                                                               "peak_mib":  8.78,
+                                                                               "sha16":  "9b203ea45a98cfbb"
+                                                                           },
+                                                                           {
+                                                                               "wall_ms":  61.79,
+                                                                               "cpu_ms":  250,
+                                                                               "peak_mib":  8.81,
+                                                                               "sha16":  "9b203ea45a98cfbb"
+                                                                           }
+                                                                       ],
+                                                              "round1":  [
+                                                                             {
+                                                                                 "wall_ms":  203.93,
+                                                                                 "cpu_ms":  171.88,
+                                                                                 "peak_mib":  7.49,
+                                                                                 "sha16":  "9b203ea45a98cfbb"
+                                                                             },
+                                                                             {
+                                                                                 "wall_ms":  203.15,
+                                                                                 "cpu_ms":  187.5,
+                                                                                 "peak_mib":  7.49,
+                                                                                 "sha16":  "9b203ea45a98cfbb"
+                                                                             },
+                                                                             {
+                                                                                 "wall_ms":  202.27,
+                                                                                 "cpu_ms":  187.5,
+                                                                                 "peak_mib":  7.46,
+                                                                                 "sha16":  "9b203ea45a98cfbb"
+                                                                             },
+                                                                             {
+                                                                                 "wall_ms":  202.46,
+                                                                                 "cpu_ms":  187.5,
+                                                                                 "peak_mib":  7.48,
+                                                                                 "sha16":  "9b203ea45a98cfbb"
+                                                                             },
+                                                                             {
+                                                                                 "wall_ms":  203.39,
+                                                                                 "cpu_ms":  187.5,
+                                                                                 "peak_mib":  7.48,
+                                                                                 "sha16":  "9b203ea45a98cfbb"
+                                                                             }
+                                                                         ],
+                                                              "round2":  [
+                                                                             {
+                                                                                 "wall_ms":  61.62,
+                                                                                 "cpu_ms":  250,
+                                                                                 "peak_mib":  9.37,
+                                                                                 "sha16":  "9b203ea45a98cfbb"
+                                                                             },
+                                                                             {
+                                                                                 "wall_ms":  60.52,
+                                                                                 "cpu_ms":  234.38,
+                                                                                 "peak_mib":  9.38,
+                                                                                 "sha16":  "9b203ea45a98cfbb"
+                                                                             },
+                                                                             {
+                                                                                 "wall_ms":  62.68,
+                                                                                 "cpu_ms":  250,
+                                                                                 "peak_mib":  9.3,
+                                                                                 "sha16":  "9b203ea45a98cfbb"
+                                                                             },
+                                                                             {
+                                                                                 "wall_ms":  47.67,
+                                                                                 "cpu_ms":  250,
+                                                                                 "peak_mib":  9.36,
+                                                                                 "sha16":  "9b203ea45a98cfbb"
+                                                                             },
+                                                                             {
+                                                                                 "wall_ms":  60.69,
+                                                                                 "cpu_ms":  234.38,
+                                                                                 "peak_mib":  9.3,
+                                                                                 "sha16":  "9b203ea45a98cfbb"
+                                                                             }
+                                                                         ]
+                                                          }
+                                          },
+                       "test_small_zip":  {
+                                              "summary":  {
+                                                              "base":  {
+                                                                           "wall_ms":  529.21,
+                                                                           "min_wall":  514.9,
+                                                                           "max_wall":  530.23,
+                                                                           "cpu_ms":  562.5,
+                                                                           "peak_mib":  63.84
+                                                                       },
+                                                              "round1":  {
+                                                                             "wall_ms":  78.74,
+                                                                             "min_wall":  76.45,
+                                                                             "max_wall":  90.24,
+                                                                             "cpu_ms":  62.5,
+                                                                             "peak_mib":  63.91
+                                                                         },
+                                                              "round2":  {
+                                                                             "wall_ms":  79.44,
+                                                                             "min_wall":  77.06,
+                                                                             "max_wall":  94.93,
+                                                                             "cpu_ms":  62.5,
+                                                                             "peak_mib":  63.92
+                                                                         }
+                                                          },
+                                              "digests":  {
+                                                              "base":  [
+                                                                           "39db98e0bcfdbf87"
+                                                                       ],
+                                                              "round1":  [
+                                                                             "39db98e0bcfdbf87"
+                                                                         ],
+                                                              "round2":  [
+                                                                             "39db98e0bcfdbf87"
+                                                                         ]
+                                                          },
+                                              "match_ref":  "base",
+                                              "match":  true,
+                                              "samples":  {
+                                                              "base":  [
+                                                                           {
+                                                                               "wall_ms":  529.21,
+                                                                               "cpu_ms":  500,
+                                                                               "peak_mib":  63.82,
+                                                                               "sha16":  "39db98e0bcfdbf87"
+                                                                           },
+                                                                           {
+                                                                               "wall_ms":  515.51,
+                                                                               "cpu_ms":  578.12,
+                                                                               "peak_mib":  63.84,
+                                                                               "sha16":  "39db98e0bcfdbf87"
+                                                                           },
+                                                                           {
+                                                                               "wall_ms":  514.9,
+                                                                               "cpu_ms":  562.5,
+                                                                               "peak_mib":  63.84,
+                                                                               "sha16":  "39db98e0bcfdbf87"
+                                                                           },
+                                                                           {
+                                                                               "wall_ms":  530.23,
+                                                                               "cpu_ms":  593.75,
+                                                                               "peak_mib":  63.84,
+                                                                               "sha16":  "39db98e0bcfdbf87"
+                                                                           },
+                                                                           {
+                                                                               "wall_ms":  529.62,
+                                                                               "cpu_ms":  546.88,
+                                                                               "peak_mib":  63.84,
+                                                                               "sha16":  "39db98e0bcfdbf87"
+                                                                           }
+                                                                       ],
+                                                              "round1":  [
+                                                                             {
+                                                                                 "wall_ms":  78.74,
+                                                                                 "cpu_ms":  93.75,
+                                                                                 "peak_mib":  63.92,
+                                                                                 "sha16":  "39db98e0bcfdbf87"
+                                                                             },
+                                                                             {
+                                                                                 "wall_ms":  79.51,
+                                                                                 "cpu_ms":  62.5,
+                                                                                 "peak_mib":  63.91,
+                                                                                 "sha16":  "39db98e0bcfdbf87"
+                                                                             },
+                                                                             {
+                                                                                 "wall_ms":  90.24,
+                                                                                 "cpu_ms":  78.12,
+                                                                                 "peak_mib":  63.92,
+                                                                                 "sha16":  "39db98e0bcfdbf87"
+                                                                             },
+                                                                             {
+                                                                                 "wall_ms":  76.45,
+                                                                                 "cpu_ms":  62.5,
+                                                                                 "peak_mib":  63.91,
+                                                                                 "sha16":  "39db98e0bcfdbf87"
+                                                                             },
+                                                                             {
+                                                                                 "wall_ms":  77.33,
+                                                                                 "cpu_ms":  62.5,
+                                                                                 "peak_mib":  63.91,
+                                                                                 "sha16":  "39db98e0bcfdbf87"
+                                                                             }
+                                                                         ],
+                                                              "round2":  [
+                                                                             {
+                                                                                 "wall_ms":  93.13,
+                                                                                 "cpu_ms":  62.5,
+                                                                                 "peak_mib":  63.92,
+                                                                                 "sha16":  "39db98e0bcfdbf87"
+                                                                             },
+                                                                             {
+                                                                                 "wall_ms":  77.06,
+                                                                                 "cpu_ms":  140.62,
+                                                                                 "peak_mib":  63.92,
+                                                                                 "sha16":  "39db98e0bcfdbf87"
+                                                                             },
+                                                                             {
+                                                                                 "wall_ms":  94.93,
+                                                                                 "cpu_ms":  62.5,
+                                                                                 "peak_mib":  63.94,
+                                                                                 "sha16":  "39db98e0bcfdbf87"
+                                                                             },
+                                                                             {
+                                                                                 "wall_ms":  79.44,
+                                                                                 "cpu_ms":  156.25,
+                                                                                 "peak_mib":  63.92,
+                                                                                 "sha16":  "39db98e0bcfdbf87"
+                                                                             },
+                                                                             {
+                                                                                 "wall_ms":  77.24,
+                                                                                 "cpu_ms":  46.88,
+                                                                                 "peak_mib":  63.93,
+                                                                                 "sha16":  "39db98e0bcfdbf87"
+                                                                             }
+                                                                         ]
+                                                          }
+                                          },
+                       "hash_small_zip":  {
+                                              "summary":  {
+                                                              "base":  {
+                                                                           "wall_ms":  1218.81,
+                                                                           "min_wall":  1208.17,
+                                                                           "max_wall":  1302.24,
+                                                                           "cpu_ms":  1437.5,
+                                                                           "peak_mib":  82.14
+                                                                       },
+                                                              "round1":  {
+                                                                             "wall_ms":  287.14,
+                                                                             "min_wall":  282.19,
+                                                                             "max_wall":  299.86,
+                                                                             "cpu_ms":  453.12,
+                                                                             "peak_mib":  78.41
+                                                                         },
+                                                              "round2":  {
+                                                                             "wall_ms":  307.75,
+                                                                             "min_wall":  299.82,
+                                                                             "max_wall":  318.21,
+                                                                             "cpu_ms":  453.12,
+                                                                             "peak_mib":  79.79
+                                                                         }
+                                                          },
+                                              "digests":  {
+                                                              "base":  [
+                                                                           "459fc5566a3e43c0"
+                                                                       ],
+                                                              "round1":  [
+                                                                             "459fc5566a3e43c0"
+                                                                         ],
+                                                              "round2":  [
+                                                                             "459fc5566a3e43c0"
+                                                                         ]
+                                                          },
+                                              "match_ref":  "base",
+                                              "match":  true,
+                                              "samples":  {
+                                                              "base":  [
+                                                                           {
+                                                                               "wall_ms":  1218.81,
+                                                                               "cpu_ms":  1437.5,
+                                                                               "peak_mib":  82.14,
+                                                                               "sha16":  "459fc5566a3e43c0"
+                                                                           },
+                                                                           {
+                                                                               "wall_ms":  1208.67,
+                                                                               "cpu_ms":  1515.62,
+                                                                               "peak_mib":  82.25,
+                                                                               "sha16":  "459fc5566a3e43c0"
+                                                                           },
+                                                                           {
+                                                                               "wall_ms":  1302.24,
+                                                                               "cpu_ms":  1390.62,
+                                                                               "peak_mib":  82.09,
+                                                                               "sha16":  "459fc5566a3e43c0"
+                                                                           },
+                                                                           {
+                                                                               "wall_ms":  1208.17,
+                                                                               "cpu_ms":  1515.62,
+                                                                               "peak_mib":  82.06,
+                                                                               "sha16":  "459fc5566a3e43c0"
+                                                                           },
+                                                                           {
+                                                                               "wall_ms":  1222.02,
+                                                                               "cpu_ms":  1437.5,
+                                                                               "peak_mib":  82.37,
+                                                                               "sha16":  "459fc5566a3e43c0"
+                                                                           }
+                                                                       ],
+                                                              "round1":  [
+                                                                             {
+                                                                                 "wall_ms":  282.19,
+                                                                                 "cpu_ms":  593.75,
+                                                                                 "peak_mib":  78.41,
+                                                                                 "sha16":  "459fc5566a3e43c0"
+                                                                             },
+                                                                             {
+                                                                                 "wall_ms":  296.63,
+                                                                                 "cpu_ms":  515.62,
+                                                                                 "peak_mib":  78.61,
+                                                                                 "sha16":  "459fc5566a3e43c0"
+                                                                             },
+                                                                             {
+                                                                                 "wall_ms":  287.14,
+                                                                                 "cpu_ms":  453.12,
+                                                                                 "peak_mib":  78.48,
+                                                                                 "sha16":  "459fc5566a3e43c0"
+                                                                             },
+                                                                             {
+                                                                                 "wall_ms":  299.86,
+                                                                                 "cpu_ms":  421.88,
+                                                                                 "peak_mib":  78.38,
+                                                                                 "sha16":  "459fc5566a3e43c0"
+                                                                             },
+                                                                             {
+                                                                                 "wall_ms":  285.94,
+                                                                                 "cpu_ms":  343.75,
+                                                                                 "peak_mib":  78.03,
+                                                                                 "sha16":  "459fc5566a3e43c0"
+                                                                             }
+                                                                         ],
+                                                              "round2":  [
+                                                                             {
+                                                                                 "wall_ms":  318.21,
+                                                                                 "cpu_ms":  468.75,
+                                                                                 "peak_mib":  79.57,
+                                                                                 "sha16":  "459fc5566a3e43c0"
+                                                                             },
+                                                                             {
+                                                                                 "wall_ms":  307.75,
+                                                                                 "cpu_ms":  437.5,
+                                                                                 "peak_mib":  80.18,
+                                                                                 "sha16":  "459fc5566a3e43c0"
+                                                                             },
+                                                                             {
+                                                                                 "wall_ms":  300.43,
+                                                                                 "cpu_ms":  562.5,
+                                                                                 "peak_mib":  79.79,
+                                                                                 "sha16":  "459fc5566a3e43c0"
+                                                                             },
+                                                                             {
+                                                                                 "wall_ms":  311.93,
+                                                                                 "cpu_ms":  453.12,
+                                                                                 "peak_mib":  79.36,
+                                                                                 "sha16":  "459fc5566a3e43c0"
+                                                                             },
+                                                                             {
+                                                                                 "wall_ms":  299.82,
+                                                                                 "cpu_ms":  421.88,
+                                                                                 "peak_mib":  80.36,
+                                                                                 "sha16":  "459fc5566a3e43c0"
+                                                                             }
+                                                                         ]
+                                                          }
+                                          },
+                       "info_small_zip":  {
+                                              "summary":  {
+                                                              "base":  {
+                                                                           "wall_ms":  499,
+                                                                           "min_wall":  482.61,
+                                                                           "max_wall":  500.02,
+                                                                           "cpu_ms":  453.12,
+                                                                           "peak_mib":  63.78
+                                                                       },
+                                                              "round1":  {
+                                                                             "wall_ms":  79.13,
+                                                                             "min_wall":  76.02,
+                                                                             "max_wall":  80.17,
+                                                                             "cpu_ms":  46.88,
+                                                                             "peak_mib":  63.89
+                                                                         },
+                                                              "round2":  {
+                                                                             "wall_ms":  77.19,
+                                                                             "min_wall":  75.29,
+                                                                             "max_wall":  79.81,
+                                                                             "cpu_ms":  46.88,
+                                                                             "peak_mib":  63.93
+                                                                         }
+                                                          },
+                                              "digests":  {
+                                                              "base":  [
+                                                                           "207356d12bdb245e"
+                                                                       ],
+                                                              "round1":  [
+                                                                             "207356d12bdb245e"
+                                                                         ],
+                                                              "round2":  [
+                                                                             "207356d12bdb245e"
+                                                                         ]
+                                                          },
+                                              "match_ref":  "base",
+                                              "match":  true,
+                                              "samples":  {
+                                                              "base":  [
+                                                                           {
+                                                                               "wall_ms":  499,
+                                                                               "cpu_ms":  453.12,
+                                                                               "peak_mib":  63.78,
+                                                                               "sha16":  "207356d12bdb245e"
+                                                                           },
+                                                                           {
+                                                                               "wall_ms":  499.6,
+                                                                               "cpu_ms":  453.12,
+                                                                               "peak_mib":  63.78,
+                                                                               "sha16":  "207356d12bdb245e"
+                                                                           },
+                                                                           {
+                                                                               "wall_ms":  482.61,
+                                                                               "cpu_ms":  468.75,
+                                                                               "peak_mib":  63.79,
+                                                                               "sha16":  "207356d12bdb245e"
+                                                                           },
+                                                                           {
+                                                                               "wall_ms":  500.02,
+                                                                               "cpu_ms":  453.12,
+                                                                               "peak_mib":  63.79,
+                                                                               "sha16":  "207356d12bdb245e"
+                                                                           },
+                                                                           {
+                                                                               "wall_ms":  483.83,
+                                                                               "cpu_ms":  453.12,
+                                                                               "peak_mib":  63.78,
+                                                                               "sha16":  "207356d12bdb245e"
+                                                                           }
+                                                                       ],
+                                                              "round1":  [
+                                                                             {
+                                                                                 "wall_ms":  76.02,
+                                                                                 "cpu_ms":  46.88,
+                                                                                 "peak_mib":  63.9,
+                                                                                 "sha16":  "207356d12bdb245e"
+                                                                             },
+                                                                             {
+                                                                                 "wall_ms":  77.3,
+                                                                                 "cpu_ms":  46.88,
+                                                                                 "peak_mib":  63.89,
+                                                                                 "sha16":  "207356d12bdb245e"
+                                                                             },
+                                                                             {
+                                                                                 "wall_ms":  79.53,
+                                                                                 "cpu_ms":  62.5,
+                                                                                 "peak_mib":  63.89,
+                                                                                 "sha16":  "207356d12bdb245e"
+                                                                             },
+                                                                             {
+                                                                                 "wall_ms":  79.13,
+                                                                                 "cpu_ms":  46.88,
+                                                                                 "peak_mib":  63.9,
+                                                                                 "sha16":  "207356d12bdb245e"
+                                                                             },
+                                                                             {
+                                                                                 "wall_ms":  80.17,
+                                                                                 "cpu_ms":  46.88,
+                                                                                 "peak_mib":  63.89,
+                                                                                 "sha16":  "207356d12bdb245e"
+                                                                             }
+                                                                         ],
+                                                              "round2":  [
+                                                                             {
+                                                                                 "wall_ms":  79.81,
+                                                                                 "cpu_ms":  62.5,
+                                                                                 "peak_mib":  63.93,
+                                                                                 "sha16":  "207356d12bdb245e"
+                                                                             },
+                                                                             {
+                                                                                 "wall_ms":  77.19,
+                                                                                 "cpu_ms":  46.88,
+                                                                                 "peak_mib":  63.92,
+                                                                                 "sha16":  "207356d12bdb245e"
+                                                                             },
+                                                                             {
+                                                                                 "wall_ms":  75.29,
+                                                                                 "cpu_ms":  46.88,
+                                                                                 "peak_mib":  63.93,
+                                                                                 "sha16":  "207356d12bdb245e"
+                                                                             },
+                                                                             {
+                                                                                 "wall_ms":  75.93,
+                                                                                 "cpu_ms":  46.88,
+                                                                                 "peak_mib":  63.93,
+                                                                                 "sha16":  "207356d12bdb245e"
+                                                                             },
+                                                                             {
+                                                                                 "wall_ms":  77.3,
+                                                                                 "cpu_ms":  46.88,
+                                                                                 "peak_mib":  63.92,
+                                                                                 "sha16":  "207356d12bdb245e"
+                                                                             }
+                                                                         ]
+                                                          }
+                                          },
+                       "med_plain_gz":  {
+                                            "summary":  {
+                                                            "base":  {
+                                                                         "wall_ms":  156.76,
+                                                                         "min_wall":  154.09,
+                                                                         "max_wall":  156.76,
+                                                                         "cpu_ms":  125,
+                                                                         "peak_mib":  10.9
+                                                                     },
+                                                            "round1":  {
+                                                                           "wall_ms":  47.17,
+                                                                           "min_wall":  46,
+                                                                           "max_wall":  47.17,
+                                                                           "cpu_ms":  31.25,
+                                                                           "peak_mib":  42.37
+                                                                       },
+                                                            "round2":  {
+                                                                           "wall_ms":  78.32,
+                                                                           "min_wall":  76.62,
+                                                                           "max_wall":  78.32,
+                                                                           "cpu_ms":  62.5,
+                                                                           "peak_mib":  14.11
+                                                                       }
+                                                        },
+                                            "digests":  {
+                                                            "base":  [
+                                                                         "86f450957f9785e1"
+                                                                     ],
+                                                            "round1":  [
+                                                                           "86f450957f9785e1"
+                                                                       ],
+                                                            "round2":  [
+                                                                           "86f450957f9785e1"
+                                                                       ]
+                                                        },
+                                            "match_ref":  "base",
+                                            "match":  true,
+                                            "samples":  {
+                                                            "base":  [
+                                                                         {
+                                                                             "wall_ms":  156.39,
+                                                                             "cpu_ms":  109.38,
+                                                                             "peak_mib":  10.9,
+                                                                             "sha16":  "86f450957f9785e1"
+                                                                         },
+                                                                         {
+                                                                             "wall_ms":  156.76,
+                                                                             "cpu_ms":  109.38,
+                                                                             "peak_mib":  10.9,
+                                                                             "sha16":  "86f450957f9785e1"
+                                                                         },
+                                                                         {
+                                                                             "wall_ms":  154.09,
+                                                                             "cpu_ms":  125,
+                                                                             "peak_mib":  10.9,
+                                                                             "sha16":  "86f450957f9785e1"
+                                                                         }
+                                                                     ],
+                                                            "round1":  [
+                                                                           {
+                                                                               "wall_ms":  46.27,
+                                                                               "cpu_ms":  31.25,
+                                                                               "peak_mib":  41.87,
+                                                                               "sha16":  "86f450957f9785e1"
+                                                                           },
+                                                                           {
+                                                                               "wall_ms":  46,
+                                                                               "cpu_ms":  15.62,
+                                                                               "peak_mib":  42.37,
+                                                                               "sha16":  "86f450957f9785e1"
+                                                                           },
+                                                                           {
+                                                                               "wall_ms":  47.17,
+                                                                               "cpu_ms":  31.25,
+                                                                               "peak_mib":  42.08,
+                                                                               "sha16":  "86f450957f9785e1"
+                                                                           }
+                                                                       ],
+                                                            "round2":  [
+                                                                           {
+                                                                               "wall_ms":  78.04,
+                                                                               "cpu_ms":  46.88,
+                                                                               "peak_mib":  14.11,
+                                                                               "sha16":  "86f450957f9785e1"
+                                                                           },
+                                                                           {
+                                                                               "wall_ms":  76.62,
+                                                                               "cpu_ms":  62.5,
+                                                                               "peak_mib":  14.1,
+                                                                               "sha16":  "86f450957f9785e1"
+                                                                           },
+                                                                           {
+                                                                               "wall_ms":  78.32,
+                                                                               "cpu_ms":  46.88,
+                                                                               "peak_mib":  14.1,
+                                                                               "sha16":  "86f450957f9785e1"
+                                                                           }
+                                                                       ]
+                                                        }
+                                        },
+                       "med_unified_gz":  {
+                                              "summary":  {
+                                                              "base":  {
+                                                                           "wall_ms":  179.49,
+                                                                           "min_wall":  168.62,
+                                                                           "max_wall":  179.49,
+                                                                           "cpu_ms":  140.62,
+                                                                           "peak_mib":  30.99
+                                                                       },
+                                                              "round1":  {
+                                                                             "wall_ms":  115.01,
+                                                                             "min_wall":  80.36,
+                                                                             "max_wall":  115.01,
+                                                                             "cpu_ms":  78.12,
+                                                                             "peak_mib":  44.66
+                                                                         },
+                                                              "round2":  {
+                                                                             "wall_ms":  102.59,
+                                                                             "min_wall":  97.75,
+                                                                             "max_wall":  102.59,
+                                                                             "cpu_ms":  93.75,
+                                                                             "peak_mib":  32.3
+                                                                         }
+                                                          },
+                                              "digests":  {
+                                                              "base":  [
+                                                                           "b1c7bfea85f9b3d6"
+                                                                       ],
+                                                              "round1":  [
+                                                                             "b1c7bfea85f9b3d6"
+                                                                         ],
+                                                              "round2":  [
+                                                                             "b1c7bfea85f9b3d6"
+                                                                         ]
+                                                          },
+                                              "match_ref":  "base",
+                                              "match":  true,
+                                              "samples":  {
+                                                              "base":  [
+                                                                           {
+                                                                               "wall_ms":  168.62,
+                                                                               "cpu_ms":  140.62,
+                                                                               "peak_mib":  30.94,
+                                                                               "sha16":  "b1c7bfea85f9b3d6"
+                                                                           },
+                                                                           {
+                                                                               "wall_ms":  179.49,
+                                                                               "cpu_ms":  125,
+                                                                               "peak_mib":  29.99,
+                                                                               "sha16":  "b1c7bfea85f9b3d6"
+                                                                           },
+                                                                           {
+                                                                               "wall_ms":  178.19,
+                                                                               "cpu_ms":  140.62,
+                                                                               "peak_mib":  30.99,
+                                                                               "sha16":  "b1c7bfea85f9b3d6"
+                                                                           }
+                                                                       ],
+                                                              "round1":  [
+                                                                             {
+                                                                                 "wall_ms":  113.97,
+                                                                                 "cpu_ms":  46.88,
+                                                                                 "peak_mib":  44.66,
+                                                                                 "sha16":  "b1c7bfea85f9b3d6"
+                                                                             },
+                                                                             {
+                                                                                 "wall_ms":  115.01,
+                                                                                 "cpu_ms":  78.12,
+                                                                                 "peak_mib":  44.66,
+                                                                                 "sha16":  "b1c7bfea85f9b3d6"
+                                                                             },
+                                                                             {
+                                                                                 "wall_ms":  80.36,
+                                                                                 "cpu_ms":  46.88,
+                                                                                 "peak_mib":  44.66,
+                                                                                 "sha16":  "b1c7bfea85f9b3d6"
+                                                                             }
+                                                                         ],
+                                                              "round2":  [
+                                                                             {
+                                                                                 "wall_ms":  99.87,
+                                                                                 "cpu_ms":  78.12,
+                                                                                 "peak_mib":  32.2,
+                                                                                 "sha16":  "b1c7bfea85f9b3d6"
+                                                                             },
+                                                                             {
+                                                                                 "wall_ms":  97.75,
+                                                                                 "cpu_ms":  93.75,
+                                                                                 "peak_mib":  32.19,
+                                                                                 "sha16":  "b1c7bfea85f9b3d6"
+                                                                             },
+                                                                             {
+                                                                                 "wall_ms":  102.59,
+                                                                                 "cpu_ms":  62.5,
+                                                                                 "peak_mib":  32.3,
+                                                                                 "sha16":  "b1c7bfea85f9b3d6"
+                                                                             }
+                                                                         ]
+                                                          }
+                                          },
+                       "reversed_big_gz":  {
+                                               "summary":  {
+                                                               "round1":  {
+                                                                              "wall_ms":  170.88,
+                                                                              "min_wall":  170.46,
+                                                                              "max_wall":  170.88,
+                                                                              "cpu_ms":  140.62,
+                                                                              "peak_mib":  51.44
+                                                                          },
+                                                               "round2":  {
+                                                                              "wall_ms":  265.59,
+                                                                              "min_wall":  263.63,
+                                                                              "max_wall":  265.59,
+                                                                              "cpu_ms":  250,
+                                                                              "peak_mib":  22.94
+                                                                          }
+                                                           },
+                                               "digests":  {
+                                                               "round1":  [
+                                                                              "6c3fbd87d0d80cd4"
+                                                                          ],
+                                                               "round2":  [
+                                                                              "6c3fbd87d0d80cd4"
+                                                                          ]
+                                                           },
+                                               "match_ref":  "round1",
+                                               "match":  true,
+                                               "samples":  {
+                                                               "round1":  [
+                                                                              {
+                                                                                  "wall_ms":  170.88,
+                                                                                  "cpu_ms":  140.62,
+                                                                                  "peak_mib":  51.36,
+                                                                                  "sha16":  "6c3fbd87d0d80cd4"
+                                                                              },
+                                                                              {
+                                                                                  "wall_ms":  170.84,
+                                                                                  "cpu_ms":  140.62,
+                                                                                  "peak_mib":  51.44,
+                                                                                  "sha16":  "6c3fbd87d0d80cd4"
+                                                                              },
+                                                                              {
+                                                                                  "wall_ms":  170.46,
+                                                                                  "cpu_ms":  140.62,
+                                                                                  "peak_mib":  51.39,
+                                                                                  "sha16":  "6c3fbd87d0d80cd4"
+                                                                              }
+                                                                          ],
+                                                               "round2":  [
+                                                                              {
+                                                                                  "wall_ms":  263.63,
+                                                                                  "cpu_ms":  250,
+                                                                                  "peak_mib":  22.88,
+                                                                                  "sha16":  "6c3fbd87d0d80cd4"
+                                                                              },
+                                                                              {
+                                                                                  "wall_ms":  265.11,
+                                                                                  "cpu_ms":  203.12,
+                                                                                  "peak_mib":  22.86,
+                                                                                  "sha16":  "6c3fbd87d0d80cd4"
+                                                                              },
+                                                                              {
+                                                                                  "wall_ms":  265.59,
+                                                                                  "cpu_ms":  234.38,
+                                                                                  "peak_mib":  22.94,
+                                                                                  "sha16":  "6c3fbd87d0d80cd4"
+                                                                              }
+                                                                          ]
+                                                           }
+                                           }
+                   }
+}

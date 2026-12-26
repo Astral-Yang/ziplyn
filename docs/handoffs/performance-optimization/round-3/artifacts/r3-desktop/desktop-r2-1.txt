@@ -1,0 +1,19 @@
+
+running 1 test
+=== DS-100K (100,000 entries ZIP) ===
+  list():              65.27 ms
+  ArchiveTree build:   45.09 ms
+  Total open+index:    110.36 ms
+  Filter 100k entries: 3.17 ms (matched=100)
+  Expanded rows:       100100
+  Scroll frame P50:    0.403 ms | P95: 0.630 ms | P99: 0.728 ms
+  RSS delta (100k):    6.43 MiB -> 41.60 MiB (+35.16 MiB)
+=== DS-LARGE-FILE (1 GiB ZIP) ===
+  Full extract:        0.353 s (2897.1 MiB/s)
+  Cancel result:       Cancelled (latency=21.36 ms)
+=== DS-STRESS-LOOP (20x 100k open/close) ===
+  RSS before -> after: 46.50 MiB -> 59.45 MiB (delta +12.96 MiB)
+test p0_release_benchmarks ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 2.28s
+

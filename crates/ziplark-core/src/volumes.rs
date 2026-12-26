@@ -313,7 +313,57 @@ impl VolumeReader {
     /// Open a single-file archive (including `.crx` offset-prefixed containers)
     /// as a lock-free, cheaply cloneable positional reader for parallel worker threads.
     /// Returns `Ok(None)` for multi-volume split sets, which use [`VolumeReader`].
+    pub(crate) fn open_shared_file(set: &VolumeSet) -> Result<Option<(File, u64, u64)>> {
+        if let Some(missing) = &set.missing_volume {
+            return Err(Error::MissingVolume(missing.clone()));
+        }
+        if set.volumes.len() > 1 {
+            return Ok(None);
+        }
+        let path = set.volumes.first().unwrap_or(&set.primary);
+        let file = {
+            #[cfg(windows)]
+            {
+                use std::os::windows::fs::OpenOptionsExt;
+                std::fs::OpenOptions::new()
+                    .read(true)
+                    .share_mode(0x1 | 0x2 | 0x4)
+                    .open(path)?
+            }
+            #[cfg(not(windows))]
+            {
+                File::open(path)?
+            }
+        };
+        let raw_len = file.metadata()?.len();
+        let base_offset = detect_crx_offset(path)?
+            .filter(|&off| off < raw_len)
+            .unwrap_or(0);
+        Ok(Some((file, base_offset, raw_len - base_offset)))
+    }
+
     pub fn try_positional(set: &VolumeSet) -> Result<Option<PositionalFileReader>> {
+        Self::open_positional(set, false)
+    }
+
+    /// Like [`Self::try_positional`], but on Windows opens the file with
+    /// `FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE` so a cached
+    /// per-open-archive preview handle never blocks external rename/delete/replace.
+    pub fn try_positional_shared(set: &VolumeSet) -> Result<Option<PositionalFileReader>> {
+        Self::open_positional(set, true)
+    }
+
+    fn open_positional(
+        set: &VolumeSet,
+        share_delete: bool,
+    ) -> Result<Option<PositionalFileReader>> {
+        if share_delete {
+            return Ok(
+                Self::open_shared_file(set)?.map(|(file, base_offset, total_len)| {
+                    PositionalFileReader::from_file(file, base_offset, total_len)
+                }),
+            );
+        }
         if let Some(missing) = &set.missing_volume {
             return Err(Error::MissingVolume(missing.clone()));
         }
@@ -326,15 +376,11 @@ impl VolumeReader {
         let base_offset = detect_crx_offset(path)?
             .filter(|&off| off < raw_len)
             .unwrap_or(0);
-        Ok(Some(PositionalFileReader {
-            file: Arc::new(file),
+        Ok(Some(PositionalFileReader::from_file(
+            file,
             base_offset,
-            total_len: raw_len - base_offset,
-            pos: 0,
-            buf: Vec::new(),
-            buf_start: 0,
-            buf_len: 0,
-        }))
+            raw_len - base_offset,
+        )))
     }
 
     /// Translate multi-disk numbers and per-disk local header offsets in a
@@ -513,20 +559,116 @@ impl Seek for VolumeReader {
 }
 
 /// Lock-free positional reader backed by a single shared [`File`] handle
-/// (`pread` on Unix, `seek_read` on Windows) with a private seek-aware 64 KiB
-/// read-ahead cache. Cloning shares the OS handle with an independent cursor
-/// and empty cache in O(1), enabling zero-contention parallel extraction,
-/// verification, and hashing across worker threads.
+/// (`pread` on Unix, `seek_read` on Windows) with a private 2-way LRU 64 KiB
+/// read-ahead cache.
+///
+/// Two slots are essential for `zip::ZipArchive::new`, which seeks back and
+/// forth between the central directory and each local file header on every
+/// entry; a single slot thrashes on every entry (turning a 13.7 MiB 100k-file
+/// ZIP into ~13 GiB of logical reads). Cloning shares the OS handle with an
+/// independent cursor and empty cache in O(1).
 const POS_READ_AHEAD_BYTES: usize = 64 * 1024;
+
+struct ReadAheadSlot {
+    buf: Vec<u8>,
+    start: u64,
+    len: usize,
+}
+
+impl ReadAheadSlot {
+    const fn empty() -> Self {
+        Self {
+            buf: Vec::new(),
+            start: 0,
+            len: 0,
+        }
+    }
+
+    #[inline]
+    fn copy_hit(&self, pos: u64, dst: &mut [u8]) -> Option<usize> {
+        if self.len > 0 && pos >= self.start && pos < self.start + self.len as u64 {
+            let off = (pos - self.start) as usize;
+            let avail = (self.len - off).min(dst.len());
+            dst[..avail].copy_from_slice(&self.buf[off..off + avail]);
+            Some(avail)
+        } else {
+            None
+        }
+    }
+
+    fn fill_from(
+        &mut self,
+        pos: u64,
+        total_len: u64,
+        read_fn: impl FnOnce(&mut [u8]) -> io::Result<usize>,
+    ) -> io::Result<usize> {
+        if self.buf.len() < POS_READ_AHEAD_BYTES {
+            self.buf.resize(POS_READ_AHEAD_BYTES, 0);
+        }
+        let max = (total_len - pos).min(POS_READ_AHEAD_BYTES as u64) as usize;
+        let n = read_fn(&mut self.buf[..max])?;
+        self.start = pos;
+        self.len = n;
+        Ok(n)
+    }
+}
+
+struct TwoSlotCache {
+    slots: [ReadAheadSlot; 2],
+    last_slot: u8,
+}
+
+impl TwoSlotCache {
+    const fn empty() -> Self {
+        Self {
+            slots: [ReadAheadSlot::empty(), ReadAheadSlot::empty()],
+            last_slot: 0,
+        }
+    }
+
+    fn read_with(
+        &mut self,
+        pos: &mut u64,
+        total_len: u64,
+        dst: &mut [u8],
+        read_at: impl FnOnce(u64, &mut [u8]) -> io::Result<usize>,
+    ) -> io::Result<usize> {
+        if dst.is_empty() || *pos >= total_len {
+            return Ok(0);
+        }
+        let hot = self.last_slot as usize;
+        if let Some(avail) = self.slots[hot].copy_hit(*pos, dst) {
+            *pos += avail as u64;
+            return Ok(avail);
+        }
+        let other = 1 - hot;
+        if let Some(avail) = self.slots[other].copy_hit(*pos, dst) {
+            self.last_slot = other as u8;
+            *pos += avail as u64;
+            return Ok(avail);
+        }
+        if dst.len() >= POS_READ_AHEAD_BYTES {
+            let max = (total_len - *pos).min(dst.len() as u64) as usize;
+            let n = read_at(*pos, &mut dst[..max])?;
+            *pos += n as u64;
+            return Ok(n);
+        }
+        let cur = *pos;
+        let n = self.slots[other].fill_from(cur, total_len, |buf| read_at(cur, buf))?;
+        self.last_slot = other as u8;
+        let copy_len = n.min(dst.len());
+        dst[..copy_len].copy_from_slice(&self.slots[other].buf[..copy_len]);
+        *pos += copy_len as u64;
+        Ok(copy_len)
+    }
+}
 
 pub struct PositionalFileReader {
     file: Arc<File>,
     base_offset: u64,
     total_len: u64,
     pos: u64,
-    buf: Vec<u8>,
-    buf_start: u64,
-    buf_len: usize,
+    cache: TwoSlotCache,
 }
 
 impl Clone for PositionalFileReader {
@@ -536,14 +678,22 @@ impl Clone for PositionalFileReader {
             base_offset: self.base_offset,
             total_len: self.total_len,
             pos: self.pos,
-            buf: Vec::new(),
-            buf_start: 0,
-            buf_len: 0,
+            cache: TwoSlotCache::empty(),
         }
     }
 }
 
 impl PositionalFileReader {
+    pub(crate) fn from_file(file: File, base_offset: u64, total_len: u64) -> Self {
+        Self {
+            file: Arc::new(file),
+            base_offset,
+            total_len,
+            pos: 0,
+            cache: TwoSlotCache::empty(),
+        }
+    }
+
     pub fn len(&self) -> u64 {
         self.total_len
     }
@@ -580,40 +730,74 @@ impl PositionalFileReader {
 
 impl Read for PositionalFileReader {
     fn read(&mut self, dst: &mut [u8]) -> io::Result<usize> {
-        if dst.is_empty() || self.pos >= self.total_len {
-            return Ok(0);
-        }
-        if self.buf_len > 0
-            && self.pos >= self.buf_start
-            && self.pos < self.buf_start + self.buf_len as u64
-        {
-            let off = (self.pos - self.buf_start) as usize;
-            let avail = (self.buf_len - off).min(dst.len());
-            dst[..avail].copy_from_slice(&self.buf[off..off + avail]);
-            self.pos += avail as u64;
-            return Ok(avail);
-        }
-        if dst.len() >= POS_READ_AHEAD_BYTES {
-            let max = (self.total_len - self.pos).min(dst.len() as u64) as usize;
-            let n = Self::read_at_raw(&self.file, self.base_offset, &mut dst[..max], self.pos)?;
-            self.pos += n as u64;
-            return Ok(n);
-        }
-        if self.buf.len() < POS_READ_AHEAD_BYTES {
-            self.buf.resize(POS_READ_AHEAD_BYTES, 0);
-        }
-        let max = (self.total_len - self.pos).min(POS_READ_AHEAD_BYTES as u64) as usize;
-        let n = Self::read_at_raw(&self.file, self.base_offset, &mut self.buf[..max], self.pos)?;
-        self.buf_start = self.pos;
-        self.buf_len = n;
-        let copy_len = n.min(dst.len());
-        dst[..copy_len].copy_from_slice(&self.buf[..copy_len]);
-        self.pos += copy_len as u64;
-        Ok(copy_len)
+        let (file, base_offset) = (&self.file, self.base_offset);
+        self.cache
+            .read_with(&mut self.pos, self.total_len, dst, |pos, buf| {
+                Self::read_at_raw(file, base_offset, buf, pos)
+            })
     }
 }
 
 impl Seek for PositionalFileReader {
+    fn seek(&mut self, pos: SeekFrom) -> io::Result<u64> {
+        let next: i128 = match pos {
+            SeekFrom::Start(n) => n as i128,
+            SeekFrom::Current(d) => self.pos as i128 + d as i128,
+            SeekFrom::End(d) => self.total_len as i128 + d as i128,
+        };
+        if next < 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "invalid seek to a negative position",
+            ));
+        }
+        self.pos = next as u64;
+        Ok(self.pos)
+    }
+}
+
+/// Generic 2-way LRU read-ahead wrapper for `Read + Seek` sources such as
+/// multi-volume [`VolumeReader`] split ZIPs.
+pub struct TwoSlotReader<R> {
+    inner: R,
+    pos: u64,
+    total_len: u64,
+    cache: TwoSlotCache,
+}
+
+impl<R: Read + Seek> TwoSlotReader<R> {
+    pub fn new(mut inner: R) -> io::Result<Self> {
+        let total_len = inner.seek(SeekFrom::End(0))?;
+        inner.seek(SeekFrom::Start(0))?;
+        Ok(Self {
+            inner,
+            pos: 0,
+            total_len,
+            cache: TwoSlotCache::empty(),
+        })
+    }
+}
+
+impl<R: Read + Seek> Read for TwoSlotReader<R> {
+    fn read(&mut self, dst: &mut [u8]) -> io::Result<usize> {
+        let inner = &mut self.inner;
+        self.cache
+            .read_with(&mut self.pos, self.total_len, dst, |pos, buf| {
+                inner.seek(SeekFrom::Start(pos))?;
+                let mut filled = 0usize;
+                while filled < buf.len() {
+                    let k = inner.read(&mut buf[filled..])?;
+                    if k == 0 {
+                        break;
+                    }
+                    filled += k;
+                }
+                Ok(filled)
+            })
+    }
+}
+
+impl<R: Read + Seek> Seek for TwoSlotReader<R> {
     fn seek(&mut self, pos: SeekFrom) -> io::Result<u64> {
         let next: i128 = match pos {
             SeekFrom::Start(n) => n as i128,

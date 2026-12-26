@@ -15,8 +15,21 @@ use std::fs::File;
 use std::io::{self, BufReader, BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
 
-/// Build a decompressing reader for any tar variant (single-file or `.001` split set).
-fn open_reader(path: &Path, fmt: Format) -> Result<Box<dyn Read>> {
+/// Byte offset of a regular TAR entry payload inside the uncompressed stream.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct TarEntryLoc {
+    pub data_offset: u64,
+    pub is_sparse: bool,
+}
+
+/// Open a raw seekable reader for an uncompressed `Format::Tar` archive (single or split).
+pub(crate) fn open_seek_reader(path: &Path) -> Result<VolumeReader> {
+    let set = VolumeSet::inspect(path);
+    VolumeReader::open(&set)
+}
+
+/// Open a decompressing reader for any tar variant (single-file or `.001` split set).
+pub(crate) fn open_reader(path: &Path, fmt: Format) -> Result<Box<dyn Read>> {
     let set = VolumeSet::inspect(path);
     let f = BufReader::with_capacity(IO_BUF_BYTES, VolumeReader::open(&set)?);
     Ok(match fmt {
@@ -31,21 +44,46 @@ fn open_reader(path: &Path, fmt: Format) -> Result<Box<dyn Read>> {
 }
 
 pub fn list(path: &Path, fmt: Format, opts: &ListOptions) -> Result<ArchiveInfo> {
+    Ok(list_inner(path, fmt, opts, false)?.0)
+}
+
+pub(crate) fn list_with_offsets(
+    path: &Path,
+    fmt: Format,
+    opts: &ListOptions,
+) -> Result<(ArchiveInfo, Option<Vec<TarEntryLoc>>)> {
+    list_inner(path, fmt, opts, fmt == Format::Tar)
+}
+
+fn list_inner(
+    path: &Path,
+    fmt: Format,
+    opts: &ListOptions,
+    collect_offsets: bool,
+) -> Result<(ArchiveInfo, Option<Vec<TarEntryLoc>>)> {
     let set = VolumeSet::inspect(path);
     let reader = open_reader(path, fmt)?;
     let mut archive = tar::Archive::new(reader);
     let mut entries = Vec::new();
+    let mut locs = collect_offsets.then(Vec::new);
     let mut total_size = 0u64;
 
     let mut names = NameDecoder::with_override(opts.encoding.as_deref())?;
     for entry in archive.entries()? {
         let entry = entry?;
-        let is_dir = entry.header().entry_type().is_dir();
+        let ty = entry.header().entry_type();
+        let is_dir = ty.is_dir();
         let size = entry.size();
         total_size += size;
-        let raw = entry.path_bytes().into_owned();
+        let raw = entry.path_bytes();
         names.sample(&raw);
         let name = names.decode(&raw);
+        if let Some(ref mut v) = locs {
+            v.push(TarEntryLoc {
+                data_offset: entry.raw_file_position(),
+                is_sparse: ty.is_gnu_sparse(),
+            });
+        }
         entries.push(ArchiveEntry {
             path: name,
             is_dir,
@@ -59,18 +97,21 @@ pub fn list(path: &Path, fmt: Format, opts: &ListOptions) -> Result<ArchiveInfo>
     }
 
     let total_compressed = set.total_compressed_size()?;
-    Ok(ArchiveInfo {
-        format: fmt,
-        path: set.primary,
-        entries,
-        encrypted: false,
-        total_size,
-        total_compressed,
-        volumes: set.volumes,
-        missing_volume: set.missing_volume,
-        comment: None,
-        attributes: ArchiveAttributes::default(),
-    })
+    Ok((
+        ArchiveInfo {
+            format: fmt,
+            path: set.primary,
+            entries,
+            encrypted: false,
+            total_size,
+            total_compressed,
+            volumes: set.volumes,
+            missing_volume: set.missing_volume,
+            comment: None,
+            attributes: ArchiveAttributes::default(),
+        },
+        locs,
+    ))
 }
 
 pub fn extract(
@@ -104,7 +145,7 @@ pub fn extract(
         for (i, entry) in archive.entries()?.enumerate() {
             let mut entry = entry?;
             let idx = i as u64 + 1;
-            let raw = entry.path_bytes().into_owned();
+            let raw = entry.path_bytes();
             names.sample(&raw);
             let name = names.decode(&raw);
             if !selector.matches(&name) {
@@ -336,11 +377,16 @@ pub fn read_entry(
 
     for entry in archive.entries()? {
         let mut entry = entry?;
-        let raw = entry.path_bytes().into_owned();
+        let raw = entry.path_bytes();
         names.sample(&raw);
         let name = names.decode(&raw);
-        let norm = name.replace('\\', "/");
-        if name == entry_path || norm.trim_start_matches("./").trim_end_matches('/') == target {
+        let norm_matches = if name.contains('\\') {
+            let norm = name.replace('\\', "/");
+            norm.trim_start_matches("./").trim_end_matches('/') == target
+        } else {
+            name.trim_start_matches("./").trim_end_matches('/') == target
+        };
+        if name == entry_path || norm_matches {
             let size = entry.size();
             return read_bounded(&mut entry, name, size, opts);
         }
@@ -357,6 +403,27 @@ pub fn scan_files(
     fmt: Format,
     selector: &crate::Selector,
     max_file_size: u64,
+    on_file: impl FnMut(&str, u64, &mut dyn Read) -> Result<bool>,
+) -> Result<()> {
+    scan_files_inner(path, fmt, selector, max_file_size, false, on_file)
+}
+
+pub(crate) fn scan_files_with_empty(
+    path: &Path,
+    fmt: Format,
+    selector: &crate::Selector,
+    max_file_size: u64,
+    on_file: impl FnMut(&str, u64, &mut dyn Read) -> Result<bool>,
+) -> Result<()> {
+    scan_files_inner(path, fmt, selector, max_file_size, true, on_file)
+}
+
+fn scan_files_inner(
+    path: &Path,
+    fmt: Format,
+    selector: &crate::Selector,
+    max_file_size: u64,
+    include_empty: bool,
     mut on_file: impl FnMut(&str, u64, &mut dyn Read) -> Result<bool>,
 ) -> Result<()> {
     let reader = open_reader(path, fmt)?;
@@ -369,14 +436,14 @@ pub fn scan_files(
         if ty.is_dir() || ty.is_symlink() || ty.is_hard_link() {
             continue;
         }
-        let raw = entry.path_bytes().into_owned();
+        let raw = entry.path_bytes();
         names.sample(&raw);
         let name = names.decode(&raw);
         if !selector.matches(&name) {
             continue;
         }
         let size = entry.size();
-        if size == 0 || size > max_file_size {
+        if (!include_empty && size == 0) || size > max_file_size {
             continue;
         }
         if !on_file(&name, size, &mut entry)? {

@@ -138,6 +138,7 @@ pub fn load_preview(
         encoding,
         &AtomicBool::new(false),
         false,
+        None,
     )
 }
 
@@ -148,6 +149,7 @@ pub(crate) fn load_preview_cancellable(
     encoding: Option<String>,
     cancel: &AtomicBool,
     skip_binary_hex: bool,
+    session: Option<&std::sync::Arc<std::sync::Mutex<ziplark_core::ArchiveReadSession>>>,
 ) -> Result<PreviewData> {
     check_cancel(cancel)?;
     let img_fmt = detect_native_image_format(entry);
@@ -156,16 +158,19 @@ pub(crate) fn load_preview_cancellable(
     } else {
         PREVIEW_TEXT_MAX_BYTES
     };
-    let content = core_read_entry(
-        archive,
-        entry,
-        &ReadOptions {
-            password,
-            offset: 0,
-            max_bytes,
-            encoding,
-        },
-    )?;
+    let opts = ReadOptions {
+        password,
+        offset: 0,
+        max_bytes,
+        encoding,
+    };
+    let content = match session {
+        Some(sess) => sess
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .read_entry(archive, entry, &opts)?,
+        None => core_read_entry(archive, entry, &opts)?,
+    };
     let returned_bytes = content.bytes.len();
 
     check_cancel(cancel)?;
@@ -533,6 +538,7 @@ mod tests {
                 None,
                 &AtomicBool::new(true),
                 true,
+                None,
             ),
             Err(Error::Cancelled)
         ));

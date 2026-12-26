@@ -655,17 +655,7 @@ impl TaskRunner {
 
         thread::spawn(move || {
             let outcome = run_with_candidates(id, plan, &cancel, &skip_auto, &tx, &waker, |pw| {
-                let mut last_sent: Option<Instant> = None;
-                let mut on_progress = |p: Progress| -> bool {
-                    if cancel.load(Ordering::Relaxed) {
-                        return false;
-                    }
-                    if last_sent.is_none_or(|t| t.elapsed() >= PROGRESS_INTERVAL) {
-                        last_sent = Some(Instant::now());
-                        send_and_wake(&tx, &waker, TaskEvent::Progress { id, progress: p });
-                    }
-                    true
-                };
+                let mut on_progress = make_progress_cb(id, &cancel, &tx, &waker);
                 let session = NestedTempDir::extract_entry(
                     &parent_archive,
                     &entry_path,
@@ -742,17 +732,7 @@ impl TaskRunner {
                     encoding: clean_enc.clone(),
                     limits: ExtractLimits::default(),
                 };
-                let mut last_sent: Option<Instant> = None;
-                let mut on_progress = |p: Progress| -> bool {
-                    if cancel.load(Ordering::Relaxed) {
-                        return false;
-                    }
-                    if last_sent.is_none_or(|t| t.elapsed() >= PROGRESS_INTERVAL) {
-                        last_sent = Some(Instant::now());
-                        send_and_wake(&tx, &waker, TaskEvent::Progress { id, progress: p });
-                    }
-                    true
-                };
+                let mut on_progress = make_progress_cb(id, &cancel, &tx, &waker);
                 core_extract(&req.archive, &opts, Some(&mut on_progress))
             });
 
@@ -810,17 +790,7 @@ impl TaskRunner {
                     smart: true,
                     ..ExtractOptions::new(&parent)
                 };
-                let mut last_sent: Option<Instant> = None;
-                let mut on_progress = |p: Progress| -> bool {
-                    if cancel.load(Ordering::Relaxed) {
-                        return false;
-                    }
-                    if last_sent.is_none_or(|t| t.elapsed() >= PROGRESS_INTERVAL) {
-                        last_sent = Some(Instant::now());
-                        send_and_wake(&tx, &waker, TaskEvent::Progress { id, progress: p });
-                    }
-                    true
-                };
+                let mut on_progress = make_progress_cb(id, &cancel, &tx, &waker);
                 ziplark_core::extract_smart_with_cancel(
                     &archive,
                     &opts,
@@ -866,17 +836,7 @@ impl TaskRunner {
 
         thread::spawn(move || {
             let outcome = run_with_candidates(id, plan, &cancel, &skip_auto, &tx, &waker, |pw| {
-                let mut last_sent: Option<Instant> = None;
-                let mut on_progress = |p: Progress| -> bool {
-                    if cancel.load(Ordering::Relaxed) {
-                        return false;
-                    }
-                    if last_sent.is_none_or(|t| t.elapsed() >= PROGRESS_INTERVAL) {
-                        last_sent = Some(Instant::now());
-                        send_and_wake(&tx, &waker, TaskEvent::Progress { id, progress: p });
-                    }
-                    true
-                };
+                let mut on_progress = make_progress_cb(id, &cancel, &tx, &waker);
                 core_test(
                     &archive,
                     &ListOptions {
@@ -948,17 +908,7 @@ impl TaskRunner {
                     password: pw,
                     split_size: None,
                 };
-                let mut last_sent: Option<Instant> = None;
-                let mut on_progress = |p: Progress| -> bool {
-                    if cancel.load(Ordering::Relaxed) {
-                        return false;
-                    }
-                    if last_sent.is_none_or(|t| t.elapsed() >= PROGRESS_INTERVAL) {
-                        last_sent = Some(Instant::now());
-                        send_and_wake(&tx, &waker, TaskEvent::Progress { id, progress: p });
-                    }
-                    true
-                };
+                let mut on_progress = make_progress_cb(id, &cancel, &tx, &waker);
                 core_add(&archive, &inputs, &opts, Some(&mut on_progress))
             });
             let event = match outcome {
@@ -1014,17 +964,7 @@ impl TaskRunner {
                     match_mode: MatchMode::Exact,
                     level: Level::Default,
                 };
-                let mut last_sent: Option<Instant> = None;
-                let mut on_progress = |p: Progress| -> bool {
-                    if cancel.load(Ordering::Relaxed) {
-                        return false;
-                    }
-                    if last_sent.is_none_or(|t| t.elapsed() >= PROGRESS_INTERVAL) {
-                        last_sent = Some(Instant::now());
-                        send_and_wake(&tx, &waker, TaskEvent::Progress { id, progress: p });
-                    }
-                    true
-                };
+                let mut on_progress = make_progress_cb(id, &cancel, &tx, &waker);
                 core_remove(&archive, &opts, Some(&mut on_progress))
             });
             let event = match outcome {
@@ -1085,17 +1025,7 @@ impl TaskRunner {
                     password: pw,
                     level: Level::Default,
                 };
-                let mut last_sent: Option<Instant> = None;
-                let mut on_progress = |p: Progress| -> bool {
-                    if cancel.load(Ordering::Relaxed) {
-                        return false;
-                    }
-                    if last_sent.is_none_or(|t| t.elapsed() >= PROGRESS_INTERVAL) {
-                        last_sent = Some(Instant::now());
-                        send_and_wake(&tx, &waker, TaskEvent::Progress { id, progress: p });
-                    }
-                    true
-                };
+                let mut on_progress = make_progress_cb(id, &cancel, &tx, &waker);
                 core_rename(&archive, &from, &to, &opts, Some(&mut on_progress))
             });
             let event = match outcome {
@@ -1148,17 +1078,7 @@ impl TaskRunner {
                         split_size: None,
                     },
                 };
-                let mut last_sent: Option<Instant> = None;
-                let mut on_progress = |p: Progress| -> bool {
-                    if cancel.load(Ordering::Relaxed) {
-                        return false;
-                    }
-                    if last_sent.is_none_or(|t| t.elapsed() >= PROGRESS_INTERVAL) {
-                        last_sent = Some(Instant::now());
-                        send_and_wake(&tx, &waker, TaskEvent::Progress { id, progress: p });
-                    }
-                    true
-                };
+                let mut on_progress = make_progress_cb(id, &cancel, &tx, &waker);
                 core_convert(&source, &output, &opts, Some(&mut on_progress))
             });
             let event = match outcome {
@@ -1203,17 +1123,7 @@ impl TaskRunner {
                     case_insensitive,
                     ..GrepOptions::default()
                 };
-                let mut last_sent: Option<Instant> = None;
-                let mut on_progress = |p: Progress| -> bool {
-                    if cancel.load(Ordering::Relaxed) {
-                        return false;
-                    }
-                    if last_sent.is_none_or(|t| t.elapsed() >= PROGRESS_INTERVAL) {
-                        last_sent = Some(Instant::now());
-                        send_and_wake(&tx, &waker, TaskEvent::Progress { id, progress: p });
-                    }
-                    true
-                };
+                let mut on_progress = make_progress_cb(id, &cancel, &tx, &waker);
                 core_grep(&archive, &pattern, &opts, Some(&mut on_progress))
             });
             let event = match outcome {
@@ -1265,17 +1175,7 @@ impl TaskRunner {
                     content: true,
                     ..DiffOptions::default()
                 };
-                let mut last_sent: Option<Instant> = None;
-                let mut on_progress = |p: Progress| -> bool {
-                    if cancel.load(Ordering::Relaxed) {
-                        return false;
-                    }
-                    if last_sent.is_none_or(|t| t.elapsed() >= PROGRESS_INTERVAL) {
-                        last_sent = Some(Instant::now());
-                        send_and_wake(&tx, &waker, TaskEvent::Progress { id, progress: p });
-                    }
-                    true
-                };
+                let mut on_progress = make_progress_cb(id, &cancel, &tx, &waker);
                 core_diff(&left, &right, &opts, Some(&mut on_progress))
             };
 
@@ -1397,17 +1297,7 @@ impl TaskRunner {
                     include: Vec::new(),
                     match_mode: MatchMode::Auto,
                 };
-                let mut last_sent: Option<Instant> = None;
-                let mut on_progress = |p: Progress| -> bool {
-                    if cancel.load(Ordering::Relaxed) {
-                        return false;
-                    }
-                    if last_sent.is_none_or(|t| t.elapsed() >= PROGRESS_INTERVAL) {
-                        last_sent = Some(Instant::now());
-                        send_and_wake(&tx, &waker, TaskEvent::Progress { id, progress: p });
-                    }
-                    true
-                };
+                let mut on_progress = make_progress_cb(id, &cancel, &tx, &waker);
                 core_hash(&archive, &opts, Some(&mut on_progress))
             });
             let event = match outcome {
@@ -1449,17 +1339,7 @@ impl TaskRunner {
         let mock = self.mock_open.clone();
         thread::spawn(move || {
             let outcome = run_with_candidates(id, plan, &cancel, &skip_auto, &tx, &waker, |pw| {
-                let mut last_sent: Option<Instant> = None;
-                let mut progress = |p| {
-                    if cancel.load(Ordering::Relaxed) {
-                        return false;
-                    }
-                    if last_sent.is_none_or(|t| t.elapsed() >= PROGRESS_INTERVAL) {
-                        last_sent = Some(Instant::now());
-                        send_and_wake(&tx, &waker, TaskEvent::Progress { id, progress: p });
-                    }
-                    true
-                };
+                let mut progress = make_progress_cb(id, &cancel, &tx, &waker);
                 #[cfg(test)]
                 let dir = match &mock {
                     Some((root, _)) => crate::external::prepare_in(root, size),
@@ -1541,17 +1421,7 @@ impl TaskRunner {
 
         thread::spawn(move || {
             let outcome = run_with_candidates(id, plan, &cancel, &skip_auto, &tx, &waker, |pw| {
-                let mut last_sent: Option<Instant> = None;
-                let mut on_progress = |p: Progress| -> bool {
-                    if cancel.load(Ordering::Relaxed) {
-                        return false;
-                    }
-                    if last_sent.is_none_or(|t| t.elapsed() >= PROGRESS_INTERVAL) {
-                        last_sent = Some(Instant::now());
-                        send_and_wake(&tx, &waker, TaskEvent::Progress { id, progress: p });
-                    }
-                    true
-                };
+                let mut on_progress = make_progress_cb(id, &cancel, &tx, &waker);
                 if archive_folder {
                     StagedDragDir::extract_archive_folder(
                         &archive,
@@ -1594,6 +1464,25 @@ impl TaskRunner {
         });
 
         task
+    }
+}
+
+pub(crate) fn make_progress_cb<'a>(
+    id: u64,
+    cancel: &'a AtomicBool,
+    tx: &'a Sender<TaskEvent>,
+    waker: &'a Option<Waker>,
+) -> impl FnMut(Progress) -> bool + 'a {
+    let mut last_sent: Option<Instant> = None;
+    move |p: Progress| {
+        if cancel.load(Ordering::Relaxed) {
+            return false;
+        }
+        if last_sent.is_none_or(|t| t.elapsed() >= PROGRESS_INTERVAL) {
+            last_sent = Some(Instant::now());
+            send_and_wake(tx, waker, TaskEvent::Progress { id, progress: p });
+        }
+        true
     }
 }
 

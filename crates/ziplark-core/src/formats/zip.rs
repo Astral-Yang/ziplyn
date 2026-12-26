@@ -7,11 +7,11 @@ use crate::formats::{
     ExtractBudget, ExtractErrorCollector, InputKind, COPY_CHUNK, IO_BUF_BYTES,
 };
 use crate::model::*;
-use crate::volumes::{PositionalFileReader, VolumeReader, VolumeSet};
+use crate::volumes::{PositionalFileReader, TwoSlotReader, VolumeReader, VolumeSet};
 use crate::{CreateOptions, ExtractOptions, Level, ListOptions, ProgressFn, ReadOptions};
 use std::collections::{BTreeSet, HashSet, VecDeque};
 use std::fs::File;
-use std::io::{self, BufReader, BufWriter, Read, Seek, SeekFrom, Write};
+use std::io::{self, BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Condvar, Mutex};
@@ -58,52 +58,122 @@ fn ts(dt: Option<zip::DateTime>) -> Option<i64> {
         .map(|t: time::OffsetDateTime| t.unix_timestamp())
 }
 
-/// Decode every entry name in the archive.
-///
-/// ZIP only promises UTF-8 when general-purpose bit 11 is set; otherwise the
-/// name is raw bytes in the creating machine's code page, and the `zip` crate's
-/// `name()` reads those as CP437 — which is how `中文文件.txt` becomes
-/// `ÖÐÎÄÎÄ¼þ.txt`. We decode `name_raw()` ourselves instead.
-///
-/// The whole central directory is already in memory once the archive is open,
-/// so every name is sampled before any is decoded: more bytes make the encoding
-/// guess markedly better than judging one short filename at a time.
+/// Seekable ZIP reader source (single-file positional with 2-way LRU cache, or
+/// multi-volume split reader wrapped in the same 2-way LRU cache).
+pub(crate) enum ZipSource {
+    Positional(PositionalFileReader),
+    Volume(TwoSlotReader<VolumeReader>),
+}
+
+impl Read for ZipSource {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        match self {
+            Self::Positional(r) => r.read(buf),
+            Self::Volume(r) => r.read(buf),
+        }
+    }
+}
+
+impl Seek for ZipSource {
+    fn seek(&mut self, pos: SeekFrom) -> io::Result<u64> {
+        match self {
+            Self::Positional(r) => r.seek(pos),
+            Self::Volume(r) => r.seek(pos),
+        }
+    }
+}
+
+pub(crate) fn open_zip_archive(path: &Path) -> Result<(VolumeSet, ZipArchive<ZipSource>)> {
+    let set = VolumeSet::inspect(path);
+    let source = if let Some(pr) = VolumeReader::try_positional(&set)? {
+        ZipSource::Positional(pr)
+    } else {
+        ZipSource::Volume(TwoSlotReader::new(VolumeReader::open_zip(&set)?)?)
+    };
+    let archive = ZipArchive::new(source).map_err(map_zip_err)?;
+    Ok((set, archive))
+}
+
+/// Decode every entry name in the archive without allocating raw `Vec<u8>` buffers
+/// for names that are already valid UTF-8 (unless a non-auto encoding override is set).
 fn decode_names<R: Read + Seek>(archive: &mut ZipArchive<R>) -> Result<Vec<String>> {
     decode_names_with(archive, None)
 }
 
-fn decode_names_with<R: Read + Seek>(
+pub(crate) fn decode_names_with<R: Read + Seek>(
     archive: &mut ZipArchive<R>,
     encoding: Option<&str>,
 ) -> Result<Vec<String>> {
     Ok(read_directory(archive, encoding)?.0)
 }
 
-/// Decoded entry names plus the archive's total uncompressed size, both read
-/// from the central directory in one pass. The size lets extraction report a
-/// real percentage instead of an endless spinner.
+/// Decoded entry names plus total uncompressed size, read from the archive in one pass.
 fn read_directory<R: Read + Seek>(
     archive: &mut ZipArchive<R>,
     encoding: Option<&str>,
 ) -> Result<(Vec<String>, u64)> {
-    let mut raw = Vec::with_capacity(archive.len());
+    let len = archive.len();
+    let forced = encoding
+        .map(str::trim)
+        .is_some_and(|e| !e.is_empty() && !e.eq_ignore_ascii_case("auto"));
+    let mut names = Vec::with_capacity(len);
+    let mut legacy: Vec<(usize, Vec<u8>)> = Vec::new();
     let mut total_size = 0u64;
-    for i in 0..archive.len() {
+    for i in 0..len {
         let e = archive.by_index_raw(i).map_err(map_zip_err)?;
         total_size += e.size();
-        raw.push(e.name_raw().to_vec());
+        let raw = e.name_raw();
+        if forced {
+            if raw.is_ascii() {
+                names.push(std::str::from_utf8(raw).unwrap().to_owned());
+            } else {
+                legacy.push((i, raw.to_vec()));
+                names.push(String::new());
+            }
+        } else if let Ok(s) = std::str::from_utf8(raw) {
+            names.push(s.to_owned());
+        } else {
+            legacy.push((i, raw.to_vec()));
+            names.push(String::new());
+        }
     }
-    let mut decoder = NameDecoder::with_override(encoding)?;
-    for name in &raw {
-        decoder.sample(name);
+    if !legacy.is_empty() || forced {
+        let mut decoder = NameDecoder::with_override(encoding)?;
+        if !forced {
+            for (_, raw) in &legacy {
+                decoder.sample(raw);
+            }
+        }
+        for (idx, raw) in legacy {
+            names[idx] = decoder.decode(&raw);
+        }
     }
-    Ok((raw.iter().map(|n| decoder.decode(n)).collect(), total_size))
+    Ok((names, total_size))
 }
 
 pub fn list(path: &Path, fmt: Format, opts: &ListOptions) -> Result<ArchiveInfo> {
     let set = VolumeSet::inspect(path);
-    let reader = match VolumeReader::open_zip(&set) {
-        Ok(r) => r,
+    let source = match VolumeReader::try_positional(&set) {
+        Ok(Some(pr)) => ZipSource::Positional(pr),
+        Ok(None) => match VolumeReader::open_zip(&set) {
+            Ok(r) => ZipSource::Volume(TwoSlotReader::new(r)?),
+            Err(Error::MissingVolume(missing)) => {
+                let total_compressed = set.total_compressed_size().unwrap_or(0);
+                return Ok(ArchiveInfo {
+                    format: fmt,
+                    path: set.primary,
+                    entries: Vec::new(),
+                    encrypted: false,
+                    total_size: 0,
+                    total_compressed,
+                    volumes: set.volumes,
+                    missing_volume: Some(missing),
+                    comment: None,
+                    attributes: ArchiveAttributes::default(),
+                });
+            }
+            Err(e) => return Err(e),
+        },
         Err(Error::MissingVolume(missing)) => {
             let total_compressed = set.total_compressed_size().unwrap_or(0);
             return Ok(ArchiveInfo {
@@ -121,40 +191,72 @@ pub fn list(path: &Path, fmt: Format, opts: &ListOptions) -> Result<ArchiveInfo>
         }
         Err(e) => return Err(e),
     };
-    let mut archive = ZipArchive::new(reader).map_err(map_zip_err)?;
-    // ZIP keeps a comment at the end of the central directory — usually absent,
-    // free to read when it is there. Its bytes carry no declared encoding, so
-    // anything that is not UTF-8 is read leniently rather than dropped.
+    let mut archive = ZipArchive::new(source).map_err(map_zip_err)?;
     let comment = Some(
         String::from_utf8_lossy(archive.comment())
             .trim()
             .to_string(),
     )
     .filter(|c| !c.is_empty());
-    let names = decode_names_with(&mut archive, opts.encoding.as_deref())?;
-    let mut entries = Vec::with_capacity(archive.len());
+
+    let len = archive.len();
+    let forced = opts
+        .encoding
+        .as_deref()
+        .map(str::trim)
+        .is_some_and(|e| !e.is_empty() && !e.eq_ignore_ascii_case("auto"));
+    let mut entries = Vec::with_capacity(len);
+    let mut legacy: Vec<(usize, Vec<u8>)> = Vec::new();
     let mut total_size = 0u64;
     let mut total_compressed = 0u64;
     let mut any_encrypted = false;
     let is_multi_vol = set.volumes.len() > 1;
 
-    for (i, name) in names.iter().enumerate() {
-        // by_index_raw exposes metadata without needing the password.
+    // Single pass: collect metadata and UTF-8 names together; only buffer raw bytes
+    // for entries that need legacy code-page detection or explicit decoding.
+    for i in 0..len {
         let e = archive.by_index_raw(i).map_err(map_zip_err)?;
         let encrypted = e.encrypted();
         any_encrypted |= encrypted;
-        total_size += e.size();
-        total_compressed += e.compressed_size();
+        let size = e.size();
+        let compressed_size = e.compressed_size();
+        total_size += size;
+        total_compressed += compressed_size;
+        let raw = e.name_raw();
+        let path_str = if forced {
+            if raw.is_ascii() {
+                std::str::from_utf8(raw).unwrap().to_owned()
+            } else {
+                legacy.push((i, raw.to_vec()));
+                String::new()
+            }
+        } else if let Ok(s) = std::str::from_utf8(raw) {
+            s.to_owned()
+        } else {
+            legacy.push((i, raw.to_vec()));
+            String::new()
+        };
         entries.push(ArchiveEntry {
-            path: name.clone(),
+            path: path_str,
             is_dir: e.is_dir(),
-            size: e.size(),
-            compressed_size: Some(e.compressed_size()),
+            size,
+            compressed_size: Some(compressed_size),
             encrypted,
             modified: ts(e.last_modified()),
             crc32: Some(e.crc32()),
             split: is_multi_vol,
         });
+    }
+    if !legacy.is_empty() || forced {
+        let mut decoder = NameDecoder::with_override(opts.encoding.as_deref())?;
+        if !forced {
+            for (_, raw) in &legacy {
+                decoder.sample(raw);
+            }
+        }
+        for (idx, raw) in legacy {
+            entries[idx].path = decoder.decode(&raw);
+        }
     }
 
     Ok(ArchiveInfo {
@@ -231,9 +333,8 @@ pub fn extract(path: &Path, opts: &ExtractOptions, progress: ProgressFn) -> Resu
         );
     }
 
-    let reader = VolumeReader::open_zip(&set)?;
-    let mut archive =
-        ZipArchive::new(BufReader::with_capacity(IO_BUF_BYTES, reader)).map_err(map_zip_err)?;
+    let reader = TwoSlotReader::new(VolumeReader::open_zip(&set)?)?;
+    let mut archive = ZipArchive::new(reader).map_err(map_zip_err)?;
     let (names, bytes_total) = read_directory(&mut archive, opts.encoding.as_deref())?;
     if pw.is_none() {
         for (i, name) in names.iter().enumerate() {
@@ -530,24 +631,10 @@ fn try_extract_parallel(
             let base_ref = base_archive;
 
             scope.spawn(move || {
-                struct WorkerDone<'a> {
-                    rem: &'a AtomicUsize,
-                    done: &'a Mutex<bool>,
-                    cv: &'a Condvar,
-                }
-                impl Drop for WorkerDone<'_> {
-                    fn drop(&mut self) {
-                        if self.rem.fetch_sub(1, Ordering::AcqRel) == 1 {
-                            *self.done.lock().unwrap() = true;
-                            self.cv.notify_all();
-                        }
-                    }
-                }
-                let _guard = WorkerDone {
-                    rem: rem_ref,
-                    done: done_ref,
-                    cv: cv_ref,
-                };
+                let _guard = crate::formats::WorkerDone::new(rem_ref, || {
+                    *done_ref.lock().unwrap() = true;
+                    cv_ref.notify_all();
+                });
 
                 // O(1) clone: shares Arc<Shared> central directory, private cursor & 64 KiB read-ahead cache.
                 let mut worker_arc = base_ref.clone();
@@ -754,14 +841,17 @@ pub fn test(path: &Path, opts: &ListOptions, progress: ProgressFn) -> Result<Tes
         let names = decode_names_with(&mut archive, opts.encoding.as_deref())?;
         let total = archive.len() as u64;
         if threads > 1 && names.len() >= 2 {
-            return test_parallel(&archive, &names, total, pw, threads, progress);
+            let mut sizes = Vec::with_capacity(names.len());
+            for i in 0..names.len() {
+                sizes.push(archive.by_index_raw(i).map_or(0, |e| e.size()));
+            }
+            return test_parallel(&archive, &names, &sizes, total, pw, threads, progress);
         }
         return test_sequential(&mut archive, &names, total, pw, progress);
     }
 
-    let reader = VolumeReader::open_zip(&set)?;
-    let mut archive =
-        ZipArchive::new(BufReader::with_capacity(IO_BUF_BYTES, reader)).map_err(map_zip_err)?;
+    let reader = TwoSlotReader::new(VolumeReader::open_zip(&set)?)?;
+    let mut archive = ZipArchive::new(reader).map_err(map_zip_err)?;
     let names = decode_names_with(&mut archive, opts.encoding.as_deref())?;
     let total = archive.len() as u64;
     test_sequential(&mut archive, &names, total, pw, progress)
@@ -850,14 +940,55 @@ fn test_sequential<R: Read + Seek>(
     })
 }
 
+/// Partition work items adaptively so large files (`>= 1 MiB`) dispatch as
+/// standalone single-entry chunks at the front (LPT, preserving full multi-core
+/// parallelism on few-large-file and mixed archives), while small files pack up
+/// to 64 contiguous entries and 2 MiB to preserve sequential read-ahead locality.
+fn build_work_chunks(
+    len: usize,
+    mut size_at: impl FnMut(usize) -> u64,
+) -> Vec<std::ops::Range<usize>> {
+    const MAX_CHUNK_ITEMS: usize = 64;
+    const MAX_CHUNK_BYTES: u64 = 2 * 1024 * 1024;
+    const LARGE_FILE_BYTES: u64 = 1024 * 1024;
+
+    let mut large = Vec::new();
+    let mut small = Vec::new();
+    let mut i = 0usize;
+    while i < len {
+        let sz = size_at(i);
+        if sz >= LARGE_FILE_BYTES {
+            large.push(i..i + 1);
+            i += 1;
+            continue;
+        }
+        let start = i;
+        let mut bytes = sz;
+        i += 1;
+        while i < len && i - start < MAX_CHUNK_ITEMS {
+            let next_sz = size_at(i);
+            if next_sz >= LARGE_FILE_BYTES || bytes.saturating_add(next_sz) > MAX_CHUNK_BYTES {
+                break;
+            }
+            bytes = bytes.saturating_add(next_sz);
+            i += 1;
+        }
+        small.push(start..i);
+    }
+    large.extend(small);
+    large
+}
+
 fn test_parallel(
     base_archive: &ZipArchive<PositionalFileReader>,
     names: &[String],
+    sizes: &[u64],
     total: u64,
     pw: Option<&str>,
     threads: usize,
     progress: ProgressFn,
 ) -> Result<TestReport> {
+    let chunks = build_work_chunks(sizes.len(), |i| sizes[i]);
     let next_idx = AtomicUsize::new(0);
     let tested = AtomicU64::new(0);
     let processed = AtomicU64::new(0);
@@ -868,7 +999,7 @@ fn test_parallel(
     let done_lock: Mutex<bool> = Mutex::new(false);
     let done_cv = Condvar::new();
 
-    let n_workers = threads.min(names.len());
+    let n_workers = threads.min(chunks.len());
     if !names.is_empty()
         && !progress(Progress {
             current_path: names[0].clone(),
@@ -892,6 +1023,7 @@ fn test_parallel(
 
     std::thread::scope(|scope| {
         for _ in 0..n_workers {
+            let chunks_ref = &chunks;
             let next_ref = &next_idx;
             let tested_ref = &tested;
             let processed_ref = &processed;
@@ -905,82 +1037,75 @@ fn test_parallel(
             let base_ref = base_archive;
 
             scope.spawn(move || {
-                struct WorkerDone<'a> {
-                    rem: &'a AtomicUsize,
-                    done: &'a Mutex<bool>,
-                    cv: &'a Condvar,
-                }
-                impl Drop for WorkerDone<'_> {
-                    fn drop(&mut self) {
-                        if self.rem.fetch_sub(1, Ordering::AcqRel) == 1 {
-                            *self.done.lock().unwrap() = true;
-                            self.cv.notify_all();
-                        }
-                    }
-                }
-                let _guard = WorkerDone {
-                    rem: rem_ref,
-                    done: done_ref,
-                    cv: cv_ref,
-                };
+                let _guard = crate::formats::WorkerDone::new(rem_ref, || {
+                    *done_ref.lock().unwrap() = true;
+                    cv_ref.notify_all();
+                });
 
                 let mut archive = base_ref.clone();
                 let mut buf = vec![0u8; COPY_CHUNK];
                 while !aborted_ref.load(Ordering::Relaxed) {
-                    let i = next_ref.fetch_add(1, Ordering::Relaxed);
-                    if i >= names.len() {
+                    let c_idx = next_ref.fetch_add(1, Ordering::Relaxed);
+                    if c_idx >= chunks_ref.len() {
                         break;
                     }
-                    let name = &names[i];
-                    let res = match pw {
-                        Some(p) => archive.by_index_decrypt(i, p.as_bytes()),
-                        None => archive.by_index(i),
-                    };
-                    let mut entry = match res {
-                        Ok(e) => e,
-                        Err(e) => match map_zip_err(e) {
-                            err @ (Error::PasswordRequired | Error::BadPassword) => {
-                                set_fatal_ref(err);
-                                break;
-                            }
-                            other => {
-                                bad_ref.lock().unwrap().push(format!("entry #{i}: {other}"));
-                                processed_ref.fetch_add(1, Ordering::Relaxed);
-                                continue;
-                            }
-                        },
-                    };
-                    if entry.is_dir() {
-                        processed_ref.fetch_add(1, Ordering::Relaxed);
-                        continue;
-                    }
-                    if let Ok(mut p) = path_ref.try_lock() {
-                        p.clear();
-                        p.push_str(name);
-                    }
-                    let entry_encrypted = entry.encrypted();
-                    tested_ref.fetch_add(1, Ordering::Relaxed);
-                    loop {
+                    let range = chunks_ref[c_idx].clone();
+                    let start = range.start;
+                    for (i, name) in names[range].iter().enumerate() {
                         if aborted_ref.load(Ordering::Relaxed) {
                             return;
                         }
-                        match entry.read(&mut buf) {
-                            Ok(0) => break,
-                            Ok(_) => {}
-                            Err(e) => {
-                                if entry_encrypted
-                                    && pw.is_some()
-                                    && e.kind() == io::ErrorKind::InvalidData
-                                {
-                                    set_fatal_ref(Error::BadPassword);
+                        let i = start + i;
+                        let res = match pw {
+                            Some(p) => archive.by_index_decrypt(i, p.as_bytes()),
+                            None => archive.by_index(i),
+                        };
+                        let mut entry = match res {
+                            Ok(e) => e,
+                            Err(e) => match map_zip_err(e) {
+                                err @ (Error::PasswordRequired | Error::BadPassword) => {
+                                    set_fatal_ref(err);
                                     return;
                                 }
-                                bad_ref.lock().unwrap().push(format!("{name}: {e}"));
-                                break;
+                                other => {
+                                    bad_ref.lock().unwrap().push(format!("entry #{i}: {other}"));
+                                    processed_ref.fetch_add(1, Ordering::Relaxed);
+                                    continue;
+                                }
+                            },
+                        };
+                        if entry.is_dir() {
+                            processed_ref.fetch_add(1, Ordering::Relaxed);
+                            continue;
+                        }
+                        if let Ok(mut p) = path_ref.try_lock() {
+                            p.clear();
+                            p.push_str(name);
+                        }
+                        let entry_encrypted = entry.encrypted();
+                        tested_ref.fetch_add(1, Ordering::Relaxed);
+                        loop {
+                            if aborted_ref.load(Ordering::Relaxed) {
+                                return;
+                            }
+                            match entry.read(&mut buf) {
+                                Ok(0) => break,
+                                Ok(_) => {}
+                                Err(e) => {
+                                    if entry_encrypted
+                                        && pw.is_some()
+                                        && e.kind() == io::ErrorKind::InvalidData
+                                    {
+                                        set_fatal_ref(Error::BadPassword);
+                                        return;
+                                    }
+                                    bad_ref.lock().unwrap().push(format!("{name}: {e}"));
+                                    break;
+                                }
                             }
                         }
+                        processed_ref.fetch_add(1, Ordering::Relaxed);
                     }
-                    processed_ref.fetch_add(1, Ordering::Relaxed);
                 }
             });
         }
@@ -1653,24 +1778,10 @@ pub fn create(
                 let rem_ref = &remaining;
 
                 scope.spawn(move || {
-                    struct WorkerDone<'q, 'b> {
-                        rem: &'q AtomicUsize,
-                        queue: &'q Mutex<(VecDeque<Result<CompletedBatch<'b>>>, bool)>,
-                        cv: &'q Condvar,
-                    }
-                    impl Drop for WorkerDone<'_, '_> {
-                        fn drop(&mut self) {
-                            if self.rem.fetch_sub(1, Ordering::AcqRel) == 1 {
-                                self.queue.lock().unwrap().1 = true;
-                                self.cv.notify_all();
-                            }
-                        }
-                    }
-                    let _done = WorkerDone {
-                        rem: rem_ref,
-                        queue: queue_ref,
-                        cv: cv_ref,
-                    };
+                    let _done = crate::formats::WorkerDone::new(rem_ref, || {
+                        queue_ref.lock().unwrap().1 = true;
+                        cv_ref.notify_all();
+                    });
 
                     let mut wbuf = vec![0u8; COPY_CHUNK];
                     while !aborted_ref.load(Ordering::Relaxed) {
@@ -1928,19 +2039,309 @@ pub fn create(
     Ok(report)
 }
 
-pub fn read_entry(path: &Path, entry_path: &str, opts: &ReadOptions) -> Result<EntryContent> {
+#[derive(Clone, PartialEq, Eq)]
+struct FileStamp {
+    len: u64,
+    modified: Option<std::time::SystemTime>,
+    #[cfg(unix)]
+    dev: u64,
+    #[cfg(unix)]
+    ino: u64,
+    #[cfg(unix)]
+    ctime: i64,
+    #[cfg(unix)]
+    ctime_nsec: i64,
+    #[cfg(windows)]
+    volume_serial: u64,
+    #[cfg(windows)]
+    file_id: [u8; 16],
+    #[cfg(windows)]
+    change_time: i64,
+}
+
+impl FileStamp {
+    fn from_file(file: &File) -> Option<Self> {
+        let meta = file.metadata().ok()?;
+        let len = meta.len();
+        let modified = meta.modified().ok();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            Some(Self {
+                len,
+                modified,
+                dev: meta.dev(),
+                ino: meta.ino(),
+                ctime: meta.ctime(),
+                ctime_nsec: meta.ctime_nsec(),
+            })
+        }
+        #[cfg(windows)]
+        {
+            use std::os::windows::io::AsRawHandle;
+            use windows_sys::Win32::Storage::FileSystem::{
+                FileBasicInfo, FileIdInfo, GetFileInformationByHandle,
+                GetFileInformationByHandleEx, BY_HANDLE_FILE_INFORMATION, FILE_BASIC_INFO,
+                FILE_ID_INFO,
+            };
+            let handle = file.as_raw_handle() as _;
+            let (volume_serial, file_id) = unsafe {
+                let mut id_info: FILE_ID_INFO = std::mem::zeroed();
+                if GetFileInformationByHandleEx(
+                    handle,
+                    FileIdInfo,
+                    (&mut id_info as *mut FILE_ID_INFO).cast(),
+                    std::mem::size_of::<FILE_ID_INFO>() as u32,
+                ) != 0
+                {
+                    (id_info.VolumeSerialNumber, id_info.FileId.Identifier)
+                } else {
+                    let mut info: BY_HANDLE_FILE_INFORMATION = std::mem::zeroed();
+                    if GetFileInformationByHandle(handle, &mut info) == 0 {
+                        return None;
+                    }
+                    let idx = ((info.nFileIndexHigh as u64) << 32) | (info.nFileIndexLow as u64);
+                    if info.dwVolumeSerialNumber == 0 && idx == 0 {
+                        return None;
+                    }
+                    let mut id = [0u8; 16];
+                    id[..8].copy_from_slice(&idx.to_le_bytes());
+                    (info.dwVolumeSerialNumber as u64, id)
+                }
+            };
+            let change_time = unsafe {
+                let mut basic: FILE_BASIC_INFO = std::mem::zeroed();
+                if GetFileInformationByHandleEx(
+                    handle,
+                    FileBasicInfo,
+                    (&mut basic as *mut FILE_BASIC_INFO).cast(),
+                    std::mem::size_of::<FILE_BASIC_INFO>() as u32,
+                ) != 0
+                {
+                    basic.ChangeTime
+                } else {
+                    // Cannot reliably detect in-place modification with preserved mtime.
+                    return None;
+                }
+            };
+            Some(Self {
+                len,
+                modified,
+                volume_serial,
+                file_id,
+                change_time,
+            })
+        }
+        #[cfg(not(any(unix, windows)))]
+        {
+            let _ = (len, modified);
+            None
+        }
+    }
+}
+
+/// Per-open-archive parsed ZIP handle reused across consecutive previews.
+pub(crate) struct ZipSession {
+    path: PathBuf,
+    stamp: FileStamp,
+    encoding: Option<String>,
+    /// Length of the longest leading archive prefix whose raw central-directory
+    /// names are canonical ASCII files or single-trailing-slash directories.
+    canonical_prefix_len: usize,
+    /// First index in `0..canonical_prefix_len` whose name ends with `'/'`, if any.
+    first_dir_idx: Option<usize>,
+    archive: ZipArchive<PositionalFileReader>,
+}
+
+/// True iff `normalize(s) == s` under every supported legacy code page.
+///
+/// Pure ASCII guarantees `name_for_index(i)` matches `decode_names_with(None)[i]`
+/// (both CP437 and `from_utf8_lossy` map bytes `>= 0x80` to non-ASCII code points),
+/// and excluding empty names, leading `./`, trailing `/`, and `\` ensures path
+/// normalization is the identity function with zero special-case alias rules.
+#[inline]
+fn is_canonical_ascii_name(s: &str) -> bool {
+    !s.is_empty() && s.is_ascii() && !s.starts_with("./") && !s.ends_with('/') && !s.contains('\\')
+}
+
+/// True iff `s` is a canonical ASCII file name or a single-trailing-slash ASCII
+/// directory entry. For entries satisfying this predicate, the only names that
+/// can collide with a canonical `entry_path` are `entry_path` itself or
+/// `"{entry_path}/"`.
+#[inline]
+fn is_canonical_ascii_or_dir(s: &str) -> bool {
+    !s.is_empty() && s.is_ascii() && !s.starts_with("./") && !s.contains('\\') && !s.ends_with("//")
+}
+
+/// Read an entry using an explicit per-open-archive session slot.
+///
+/// Returns `Ok(None)` for multi-volume split sets or when OS file identity cannot
+/// be verified (caller falls back to [`read_entry`]). Automatically invalidates
+/// and reopens when path, encoding, or file identity/timestamps change, and
+/// clears the slot on I/O or format errors.
+pub(crate) fn read_entry_with_session(
+    slot: &mut Option<ZipSession>,
+    path: &Path,
+    entry_path: &str,
+    opts: &ReadOptions,
+) -> Result<Option<EntryContent>> {
     let set = VolumeSet::inspect(path);
-    let reader = VolumeReader::open_zip(&set)?;
-    let mut archive = ZipArchive::new(reader).map_err(map_zip_err)?;
-    let names = decode_names_with(&mut archive, opts.encoding.as_deref())?;
+    if set.volumes.len() > 1 || set.missing_volume.is_some() {
+        *slot = None;
+        return Ok(None);
+    }
+    let Some((file, base_offset, total_len)) = VolumeReader::open_shared_file(&set)? else {
+        *slot = None;
+        return Ok(None);
+    };
+    let Some(stamp) = FileStamp::from_file(&file) else {
+        *slot = None;
+        return Ok(None);
+    };
+    let reuse = slot
+        .as_ref()
+        .is_some_and(|s| s.path == path && s.stamp == stamp && s.encoding == opts.encoding);
+    if !reuse {
+        *slot = None;
+        let pr = PositionalFileReader::from_file(file, base_offset, total_len);
+        let archive = ZipArchive::new(pr).map_err(map_zip_err)?;
+        let mut canonical_prefix_len = 0usize;
+        let mut first_dir_idx = None;
+        while canonical_prefix_len < archive.len() {
+            let Some(name) = archive.name_for_index(canonical_prefix_len) else {
+                break;
+            };
+            if !is_canonical_ascii_or_dir(name) {
+                break;
+            }
+            if first_dir_idx.is_none() && name.ends_with('/') {
+                first_dir_idx = Some(canonical_prefix_len);
+            }
+            canonical_prefix_len += 1;
+        }
+        *slot = Some(ZipSession {
+            path: path.to_path_buf(),
+            stamp,
+            encoding: opts.encoding.clone(),
+            canonical_prefix_len,
+            first_dir_idx,
+            archive,
+        });
+    } else {
+        drop(file);
+    }
+    let res = {
+        let session = slot.as_mut().unwrap();
+        read_entry_from_archive_with_prefix(
+            &mut session.archive,
+            entry_path,
+            opts,
+            Some((session.canonical_prefix_len, session.first_dir_idx)),
+        )
+    };
+    if let Err(err) = &res {
+        if !matches!(err, Error::PasswordRequired | Error::BadPassword)
+            && !err.to_string().starts_with("entry not found in archive:")
+        {
+            *slot = None;
+        }
+    }
+    res.map(Some)
+}
+
+pub fn read_entry(path: &Path, entry_path: &str, opts: &ReadOptions) -> Result<EntryContent> {
+    let (_, mut archive) = open_zip_archive(path)?;
+    read_entry_from_archive(&mut archive, entry_path, opts)
+}
+
+pub(crate) fn read_entry_from_archive<R: Read + Seek>(
+    archive: &mut ZipArchive<R>,
+    entry_path: &str,
+    opts: &ReadOptions,
+) -> Result<EntryContent> {
+    read_entry_from_archive_with_prefix(archive, entry_path, opts, None)
+}
+
+fn read_entry_from_archive_with_prefix<R: Read + Seek>(
+    archive: &mut ZipArchive<R>,
+    entry_path: &str,
+    opts: &ReadOptions,
+    canonical_prefix: Option<(usize, Option<usize>)>,
+) -> Result<EntryContent> {
+    let pw = opts.password.as_deref().filter(|p| !p.is_empty());
+    let forced_encoding = opts
+        .encoding
+        .as_deref()
+        .map(str::trim)
+        .is_some_and(|e| !e.is_empty() && !e.eq_ignore_ascii_case("auto"));
+
+    // Fast path: O(1) lookup is provably equivalent to the baseline sequential
+    // scan iff no encoding override is active, the query is canonical ASCII,
+    // every central-directory entry in `0..=i` is canonical ASCII (or a
+    // single-trailing-slash directory, checked in RAM via `name_for_index` with
+    // zero I/O or O(1) via the cached prefix), and no `"{entry_path}/"` entry
+    // precedes `i` (`IndexMap::insert` preserves the first slot index even for
+    // duplicate literal names).
+    if !forced_encoding && is_canonical_ascii_name(entry_path) {
+        if let Some(i) = archive.index_for_name(entry_path) {
+            let (prefix_ok, has_dir_before) = match canonical_prefix {
+                Some((len, first_dir)) => (i < len, first_dir.is_some_and(|d| d < i)),
+                None => {
+                    let mut saw_dir = false;
+                    let ok = (0..=i).all(|j| {
+                        let Some(name) = archive.name_for_index(j) else {
+                            return false;
+                        };
+                        if !is_canonical_ascii_or_dir(name) {
+                            return false;
+                        }
+                        if j < i && name.ends_with('/') {
+                            saw_dir = true;
+                        }
+                        true
+                    });
+                    (ok, saw_dir)
+                }
+            };
+            let no_dir_collision = prefix_ok
+                && (!has_dir_before
+                    || archive
+                        .index_for_name(&format!("{entry_path}/"))
+                        .is_none_or(|d| d > i));
+            if no_dir_collision {
+                let mut entry = match pw {
+                    Some(p) => archive.by_index_decrypt(i, p.as_bytes()),
+                    None => archive.by_index(i),
+                }
+                .map_err(map_zip_err)?;
+                let entry_encrypted = entry.encrypted();
+                let size = entry.size();
+                return read_bounded(&mut entry, entry_path.to_owned(), size, opts).map_err(|e| {
+                    if entry_encrypted
+                        && pw.is_some()
+                        && matches!(&e, Error::Io(io_err) if io_err.kind() == io::ErrorKind::InvalidData)
+                    {
+                        Error::BadPassword
+                    } else {
+                        e
+                    }
+                });
+            }
+        }
+    }
+
+    let names = decode_names_with(archive, opts.encoding.as_deref())?;
     let target = entry_path.replace('\\', "/");
     let target = target.trim_start_matches("./").trim_end_matches('/');
 
-    let pw = opts.password.as_deref().filter(|p| !p.is_empty());
-
     for (i, name) in names.iter().enumerate() {
-        let norm = name.replace('\\', "/");
-        if name == entry_path || norm.trim_start_matches("./").trim_end_matches('/') == target {
+        let norm_matches = if name.contains('\\') {
+            let norm = name.replace('\\', "/");
+            norm.trim_start_matches("./").trim_end_matches('/') == target
+        } else {
+            name.trim_start_matches("./").trim_end_matches('/') == target
+        };
+        if name == entry_path || norm_matches {
             let mut entry = match pw {
                 Some(p) => archive.by_index_decrypt(i, p.as_bytes()),
                 None => archive.by_index(i),
@@ -1980,8 +2381,7 @@ pub fn add(
         .map(|f| f.rel.trim_end_matches('/').to_string())
         .collect();
 
-    let src_file = File::open(archive_path)?;
-    let mut existing = ZipArchive::new(src_file).map_err(map_zip_err)?;
+    let (_, mut existing) = open_zip_archive(archive_path)?;
     let existing_names = decode_names(&mut existing)?;
     let comment = existing.comment().to_vec();
 
@@ -2083,8 +2483,7 @@ pub fn remove(
         ));
     }
 
-    let src_file = File::open(archive_path)?;
-    let mut existing = ZipArchive::new(src_file).map_err(map_zip_err)?;
+    let (_, mut existing) = open_zip_archive(archive_path)?;
     let existing_names = decode_names(&mut existing)?;
     let comment = existing.comment().to_vec();
 
@@ -2175,8 +2574,7 @@ pub fn rename(
         ));
     }
 
-    let src_file = File::open(archive_path)?;
-    let mut existing = ZipArchive::new(src_file).map_err(map_zip_err)?;
+    let (_, mut existing) = open_zip_archive(archive_path)?;
     let existing_names = decode_names(&mut existing)?;
     let comment = existing.comment().to_vec();
 
@@ -2307,11 +2705,30 @@ pub fn scan_files(
     password: &Option<String>,
     selector: &crate::Selector,
     max_file_size: u64,
+    on_file: impl FnMut(&str, u64, &mut dyn Read) -> Result<bool>,
+) -> Result<()> {
+    scan_files_inner(path, password, selector, max_file_size, false, on_file)
+}
+
+pub(crate) fn scan_files_with_empty(
+    path: &Path,
+    password: &Option<String>,
+    selector: &crate::Selector,
+    max_file_size: u64,
+    on_file: impl FnMut(&str, u64, &mut dyn Read) -> Result<bool>,
+) -> Result<()> {
+    scan_files_inner(path, password, selector, max_file_size, true, on_file)
+}
+
+fn scan_files_inner(
+    path: &Path,
+    password: &Option<String>,
+    selector: &crate::Selector,
+    max_file_size: u64,
+    include_empty: bool,
     mut on_file: impl FnMut(&str, u64, &mut dyn Read) -> Result<bool>,
 ) -> Result<()> {
-    let set = VolumeSet::inspect(path);
-    let reader = VolumeReader::open_zip(&set)?;
-    let mut archive = ZipArchive::new(reader).map_err(map_zip_err)?;
+    let (_, mut archive) = open_zip_archive(path)?;
     let names = decode_names(&mut archive)?;
 
     let pw = password.as_deref().filter(|p| !p.is_empty());
@@ -2319,6 +2736,18 @@ pub fn scan_files(
     for (i, name) in names.iter().enumerate() {
         if name.ends_with('/') || !selector.matches(name) {
             continue;
+        }
+        if include_empty {
+            let raw = archive.by_index_raw(i).map_err(map_zip_err)?;
+            if !raw.is_dir() && raw.unix_mode().is_some_and(|m| m & S_IFMT == S_IFLNK) {
+                continue;
+            }
+            if !raw.is_dir() && raw.size() == 0 && !raw.encrypted() {
+                if !on_file(name, 0, &mut io::empty())? {
+                    break;
+                }
+                continue;
+            }
         }
         let mut entry = match pw {
             Some(p) => archive.by_index_decrypt(i, p.as_bytes()),
@@ -2330,7 +2759,7 @@ pub fn scan_files(
         }
         let entry_encrypted = entry.encrypted();
         let size = entry.size();
-        if size == 0 || size > max_file_size {
+        if (!include_empty && size == 0) || size > max_file_size {
             continue;
         }
         let ok = on_file(name, size, &mut entry).map_err(|e| {
@@ -2391,10 +2820,10 @@ pub fn hash_files_parallel(
     let names = decode_names(&mut archive)?;
     let pw = password.as_deref().filter(|p| !p.is_empty());
 
-    let mut targets: Vec<(usize, String, u64)> = Vec::new();
+    let mut targets: Vec<(usize, String, u64, bool)> = Vec::new();
     let mut bytes_total = 0u64;
-    for (i, name) in names.iter().enumerate() {
-        if !selector.matches(name) {
+    for (i, name) in names.into_iter().enumerate() {
+        if !selector.matches(&name) {
             continue;
         }
         let raw = archive.by_index_raw(i).map_err(map_zip_err)?;
@@ -2402,11 +2831,9 @@ pub fn hash_files_parallel(
             continue;
         }
         let sz = raw.size();
-        if sz == 0 {
-            continue;
-        }
+        let enc = raw.encrypted();
         bytes_total = bytes_total.saturating_add(sz);
-        targets.push((i, name.clone(), sz));
+        targets.push((i, name, sz, enc));
     }
     if targets.len() < 2 {
         return Ok(None);
@@ -2424,8 +2851,9 @@ pub fn hash_files_parallel(
         },
     )?;
 
-    let slots: Vec<Mutex<Option<(String, String, u64)>>> =
-        (0..targets.len()).map(|_| Mutex::new(None)).collect();
+    let work_chunks = build_work_chunks(targets.len(), |i| targets[i].2);
+    type HashChunk = (usize, Vec<(String, u64)>);
+    let chunks: Mutex<Vec<HashChunk>> = Mutex::new(Vec::with_capacity(work_chunks.len()));
     let next_idx = AtomicUsize::new(0);
     let entries_done = AtomicU64::new(0);
     let bytes_done = AtomicU64::new(0);
@@ -2434,7 +2862,7 @@ pub fn hash_files_parallel(
     let latest_path: Mutex<String> = Mutex::new(String::new());
     let done_lock: Mutex<bool> = Mutex::new(false);
     let done_cv = Condvar::new();
-    let n_workers = threads.min(targets.len());
+    let n_workers = threads.min(work_chunks.len());
     let remaining = AtomicUsize::new(n_workers);
 
     let set_err = |err: Error| {
@@ -2449,7 +2877,8 @@ pub fn hash_files_parallel(
     std::thread::scope(|scope| {
         for _ in 0..n_workers {
             let targets_ref = &targets;
-            let slots_ref = &slots;
+            let work_ref = &work_chunks;
+            let chunks_ref = &chunks;
             let next_ref = &next_idx;
             let done_entries_ref = &entries_done;
             let bytes_ref = &bytes_done;
@@ -2463,75 +2892,84 @@ pub fn hash_files_parallel(
             let base_ref = &archive;
 
             scope.spawn(move || {
-                struct WorkerDone<'a> {
-                    rem: &'a AtomicUsize,
-                    done: &'a Mutex<bool>,
-                    cv: &'a Condvar,
-                }
-                impl Drop for WorkerDone<'_> {
-                    fn drop(&mut self) {
-                        if self.rem.fetch_sub(1, Ordering::AcqRel) == 1 {
-                            *self.done.lock().unwrap() = true;
-                            self.cv.notify_all();
-                        }
-                    }
-                }
-                let _guard = WorkerDone {
-                    rem: rem_ref,
-                    done: done_ref,
-                    cv: cv_ref,
-                };
+                let _guard = crate::formats::WorkerDone::new(rem_ref, || {
+                    *done_ref.lock().unwrap() = true;
+                    cv_ref.notify_all();
+                });
 
                 let mut arc = base_ref.clone();
                 while !aborted_ref.load(Ordering::Relaxed) {
-                    let pos = next_ref.fetch_add(1, Ordering::Relaxed);
-                    if pos >= targets_ref.len() {
+                    let c_idx = next_ref.fetch_add(1, Ordering::Relaxed);
+                    if c_idx >= work_ref.len() {
                         break;
                     }
-                    let (entry_idx, ref name, _) = targets_ref[pos];
-                    let entry = match pw {
-                        Some(p) => arc.by_index_decrypt(entry_idx, p.as_bytes()),
-                        None => arc.by_index(entry_idx),
+                    let range = work_ref[c_idx].clone();
+                    let start = range.start;
+                    let mut local = Vec::with_capacity(range.len());
+                    for &(entry_idx, ref name, sz, enc) in &targets_ref[range] {
+                        if aborted_ref.load(Ordering::Relaxed) {
+                            return;
+                        }
+                        if sz == 0 && !enc {
+                            match digest_ref(&mut io::empty()) {
+                                Ok((digest, n)) => {
+                                    local.push((digest, n));
+                                    done_entries_ref.fetch_add(1, Ordering::Relaxed);
+                                }
+                                Err(e) => {
+                                    set_err_ref(e);
+                                    return;
+                                }
+                            }
+                            continue;
+                        }
+                        let entry = match pw {
+                            Some(p) => arc.by_index_decrypt(entry_idx, p.as_bytes()),
+                            None => arc.by_index(entry_idx),
+                        }
+                        .map_err(map_zip_err);
+                        let mut entry = match entry {
+                            Ok(e) => e,
+                            Err(e) => {
+                                set_err_ref(e);
+                                return;
+                            }
+                        };
+                        if let Ok(mut p) = path_ref.try_lock() {
+                            p.clear();
+                            p.push_str(name);
+                        }
+                        let entry_encrypted = entry.encrypted();
+                        let mut reader = CancelRead {
+                            inner: &mut entry,
+                            aborted: aborted_ref,
+                            bytes_done: bytes_ref,
+                        };
+                        match digest_ref(&mut reader) {
+                            Ok((digest, n)) => {
+                                local.push((digest, n));
+                                done_entries_ref.fetch_add(1, Ordering::Relaxed);
+                            }
+                            Err(e) => {
+                                let mapped = if aborted_ref.load(Ordering::Acquire)
+                                    && matches!(&e, Error::Io(io_err) if io_err.kind() == io::ErrorKind::Interrupted)
+                                {
+                                    Error::Cancelled
+                                } else if entry_encrypted
+                                    && pw.is_some()
+                                    && matches!(&e, Error::Io(io_err) if io_err.kind() == io::ErrorKind::InvalidData)
+                                {
+                                    Error::BadPassword
+                                } else {
+                                    e
+                                };
+                                set_err_ref(mapped);
+                                return;
+                            }
+                        }
                     }
-                    .map_err(map_zip_err);
-                    let mut entry = match entry {
-                        Ok(e) => e,
-                        Err(e) => {
-                            set_err_ref(e);
-                            break;
-                        }
-                    };
-                    if let Ok(mut p) = path_ref.try_lock() {
-                        p.clear();
-                        p.push_str(name);
-                    }
-                    let entry_encrypted = entry.encrypted();
-                    let mut reader = CancelRead {
-                        inner: &mut entry,
-                        aborted: aborted_ref,
-                        bytes_done: bytes_ref,
-                    };
-                    match digest_ref(&mut reader) {
-                        Ok((digest, n)) => {
-                            *slots_ref[pos].lock().unwrap() = Some((name.clone(), digest, n));
-                            done_entries_ref.fetch_add(1, Ordering::Relaxed);
-                        }
-                        Err(e) => {
-                            let mapped = if aborted_ref.load(Ordering::Acquire)
-                                && matches!(&e, Error::Io(io_err) if io_err.kind() == io::ErrorKind::Interrupted)
-                            {
-                                Error::Cancelled
-                            } else if entry_encrypted
-                                && pw.is_some()
-                                && matches!(&e, Error::Io(io_err) if io_err.kind() == io::ErrorKind::InvalidData)
-                            {
-                                Error::BadPassword
-                            } else {
-                                e
-                            };
-                            set_err_ref(mapped);
-                            break;
-                        }
+                    if !local.is_empty() {
+                        chunks_ref.lock().unwrap().push((start, local));
                     }
                 }
             });
@@ -2577,10 +3015,14 @@ pub fn hash_files_parallel(
         },
     )?;
 
-    let mut out = Vec::with_capacity(slots.len());
-    for slot in slots {
-        if let Some(item) = slot.into_inner().unwrap() {
-            out.push(item);
+    let mut collected = chunks.into_inner().unwrap();
+    collected.sort_unstable_by_key(|(start, _)| *start);
+    let mut out = Vec::with_capacity(targets.len());
+    let mut target_iter = targets.into_iter();
+    for (_, chunk) in collected {
+        for (digest, n) in chunk {
+            let (_, name, _, _) = target_iter.next().unwrap();
+            out.push((name, digest, n));
         }
     }
     Ok(Some(out))
@@ -2588,6 +3030,26 @@ pub fn hash_files_parallel(
 
 #[cfg(test)]
 mod tests {
+    use super::build_work_chunks;
+
+    #[test]
+    fn build_work_chunks_splits_large_files_and_packs_small_files() {
+        let large = vec![32 * 1024 * 1024u64; 8];
+        let lc = build_work_chunks(large.len(), |i| large[i]);
+        assert_eq!(lc.len(), 8);
+        assert!(lc.iter().all(|r| r.len() == 1));
+
+        let mut mixed = vec![13u64; 1000];
+        mixed.extend(vec![32 * 1024 * 1024u64; 8]);
+        let mc = build_work_chunks(mixed.len(), |i| mixed[i]);
+        assert!(mc[..8].iter().all(|r| r.len() == 1 && r.start >= 1000));
+        assert_eq!(mc[8].len(), 64);
+
+        let small = vec![13u64; 100_000];
+        let sc = build_work_chunks(small.len(), |i| small[i]);
+        assert_eq!(sc.len(), 100_000usize.div_ceil(64));
+        assert_eq!(sc[0].len(), 64);
+    }
     use super::*;
 
     struct TempDir(PathBuf);

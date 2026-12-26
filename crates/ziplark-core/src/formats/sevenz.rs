@@ -745,24 +745,10 @@ fn try_extract_blocks_parallel(
             let pr = pos_reader.clone();
 
             scope.spawn(move || {
-                struct WorkerDone<'a> {
-                    rem: &'a AtomicUsize,
-                    done: &'a Mutex<bool>,
-                    cv: &'a Condvar,
-                }
-                impl Drop for WorkerDone<'_> {
-                    fn drop(&mut self) {
-                        if self.rem.fetch_sub(1, Ordering::AcqRel) == 1 {
-                            *self.done.lock().unwrap() = true;
-                            self.cv.notify_all();
-                        }
-                    }
-                }
-                let _guard = WorkerDone {
-                    rem: rem_ref,
-                    done: done_ref,
-                    cv: cv_ref,
-                };
+                let _guard = crate::formats::WorkerDone::new(rem_ref, || {
+                    *done_ref.lock().unwrap() = true;
+                    cv_ref.notify_all();
+                });
 
                 let mut src = pr;
                 let mut buf = vec![0u8; COPY_CHUNK];
@@ -1091,6 +1077,27 @@ pub fn scan_files(
     password_opt: &Option<String>,
     selector: &crate::Selector,
     max_file_size: u64,
+    on_file: impl FnMut(&str, u64, &mut dyn Read) -> Result<bool>,
+) -> Result<()> {
+    scan_files_inner(path, password_opt, selector, max_file_size, false, on_file)
+}
+
+pub(crate) fn scan_files_with_empty(
+    path: &Path,
+    password_opt: &Option<String>,
+    selector: &crate::Selector,
+    max_file_size: u64,
+    on_file: impl FnMut(&str, u64, &mut dyn Read) -> Result<bool>,
+) -> Result<()> {
+    scan_files_inner(path, password_opt, selector, max_file_size, true, on_file)
+}
+
+fn scan_files_inner(
+    path: &Path,
+    password_opt: &Option<String>,
+    selector: &crate::Selector,
+    max_file_size: u64,
+    include_empty: bool,
     mut on_file: impl FnMut(&str, u64, &mut dyn Read) -> Result<bool>,
 ) -> Result<()> {
     let set = VolumeSet::inspect(path);
@@ -1102,7 +1109,7 @@ pub fn scan_files(
         && !pw_set
         && reader.archive().files.iter().any(|f| {
             !f.is_directory()
-                && f.size() > 0
+                && (include_empty || f.size() > 0)
                 && f.size() <= max_file_size
                 && selector.matches(f.name())
         })
@@ -1122,7 +1129,16 @@ pub fn scan_files(
             }
             let name = entry.name().to_string();
             let size = entry.size();
-            if size == 0 || size > max_file_size || !selector.matches(&name) {
+            if size == 0 && include_empty && !encrypted && selector.matches(&name) {
+                match on_file(&name, 0, &mut io::empty()) {
+                    Ok(cont) => return Ok(cont),
+                    Err(e) => {
+                        first_error = Some(e);
+                        return Ok(false);
+                    }
+                }
+            }
+            if (size == 0 && !include_empty) || size > max_file_size || !selector.matches(&name) {
                 io::copy(rd, &mut io::sink())?;
                 return Ok(true);
             }
