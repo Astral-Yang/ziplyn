@@ -770,7 +770,11 @@ impl ZiplynApp {
             self.start_create(output);
         }
         if let Some(path) = self.pending_open_path.take() {
-            self.open_archive_path(path);
+            if let Some(entry) = self.pending_select_entry.take() {
+                self.open_archive_at_entry(path, entry);
+            } else {
+                self.open_archive_path(path);
+            }
         }
         self.process_task_events();
         self.poll_inline_preview();

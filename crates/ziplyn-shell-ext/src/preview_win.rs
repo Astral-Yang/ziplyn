@@ -8,9 +8,9 @@ use windows::Win32::Storage::FileSystem::ReadFile;
 use windows::Win32::System::Pipes::{CreatePipe, PeekNamedPipe};
 use windows::Win32::System::Threading::{
     DeleteProcThreadAttributeList, InitializeProcThreadAttributeList, TerminateProcess,
-    UpdateProcThreadAttribute, WaitForSingleObject, CREATE_NO_WINDOW,
-    EXTENDED_STARTUPINFO_PRESENT, LPPROC_THREAD_ATTRIBUTE_LIST,
-    PROC_THREAD_ATTRIBUTE_HANDLE_LIST, STARTF_USESTDHANDLES, STARTUPINFOEXW,
+    UpdateProcThreadAttribute, WaitForSingleObject, CREATE_NO_WINDOW, EXTENDED_STARTUPINFO_PRESENT,
+    LPPROC_THREAD_ATTRIBUTE_LIST, PROC_THREAD_ATTRIBUTE_HANDLE_LIST, STARTF_USESTDHANDLES,
+    STARTUPINFOEXW,
 };
 
 const PREVIEW_TIMEOUT: Duration = Duration::from_millis(500);
@@ -29,13 +29,14 @@ struct CachedPreview {
 
 static PREVIEW_CACHE: Mutex<Option<CachedPreview>> = Mutex::new(None);
 
-struct ProcAttrList {
+struct ProcAttrList<'a> {
     _storage: Vec<u64>,
     ptr: LPPROC_THREAD_ATTRIBUTE_LIST,
+    _handles: std::marker::PhantomData<&'a [HANDLE]>,
 }
 
-impl ProcAttrList {
-    fn with_handle_list(handles: &mut [HANDLE]) -> Option<Self> {
+impl<'a> ProcAttrList<'a> {
+    fn with_handle_list(handles: &'a mut [HANDLE]) -> Option<Self> {
         let mut size = 0usize;
         unsafe {
             let _ = InitializeProcThreadAttributeList(None, 1, None, &mut size);
@@ -51,6 +52,7 @@ impl ProcAttrList {
         let guard = Self {
             _storage: storage,
             ptr,
+            _handles: std::marker::PhantomData,
         };
         let bytes = std::mem::size_of_val(handles);
         unsafe {
@@ -69,7 +71,7 @@ impl ProcAttrList {
     }
 }
 
-impl Drop for ProcAttrList {
+impl Drop for ProcAttrList<'_> {
     fn drop(&mut self) {
         unsafe {
             DeleteProcThreadAttributeList(self.ptr);

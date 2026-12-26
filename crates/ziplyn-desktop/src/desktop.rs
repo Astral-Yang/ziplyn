@@ -968,6 +968,56 @@ mod tests {
     }
 
     #[test]
+    fn cold_start_open_entry_preserves_selection_and_starts_inline_preview() {
+        let dir = tempfile::tempdir().unwrap();
+        let src_dir = dir.path().join("src");
+        fs::create_dir_all(&src_dir).unwrap();
+        let src_file = src_dir.join("main.rs");
+        fs::write(&src_file, b"fn main() { println!(\"preview\"); }\n").unwrap();
+        let archive = dir.path().join("sample.zip");
+        ziplark_core::create(
+            &archive,
+            &[src_dir],
+            &ziplark_core::CreateOptions::new(ziplark_core::Format::Zip),
+            None,
+        )
+        .unwrap();
+
+        let cmd = LaunchCommand::OpenArchiveEntry {
+            archive: archive.clone(),
+            entry: "src/main.rs".into(),
+        };
+        let mut host = ZiplynDesktop::from_launch(cmd, None);
+        let main = host.window_app_mut(Window::MAIN).unwrap();
+        assert_eq!(main.pending_open_path.as_deref(), Some(archive.as_path()));
+        assert_eq!(main.pending_select_entry.as_deref(), Some("src/main.rs"));
+
+        // First tick starts opening the archive without wiping `pending_select_entry`.
+        main.step_background();
+        assert!(main.pending_open_path.is_none());
+        assert_eq!(main.pending_select_entry.as_deref(), Some("src/main.rs"));
+
+        for _ in 0..400 {
+            main.step_background();
+            if main.has_archive() && !main.is_busy() && main.inline_preview_data().is_some() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert!(main.has_archive());
+        assert!(main.pending_select_entry.is_none());
+        assert_eq!(
+            main.archive.as_ref().map(|a| a.tree.selected_paths()),
+            Some(vec!["src/main.rs".to_string()])
+        );
+        assert_eq!(main.inline_preview_target(), Some("src/main.rs"));
+        assert_eq!(
+            main.inline_preview_data().map(|p| p.path.as_str()),
+            Some("src/main.rs")
+        );
+    }
+
+    #[test]
     fn parses_compress_to_command_preserving_files_and_folders() {
         let dir = std::env::temp_dir().join(format!("ziplyn-create-cmd-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
