@@ -15,6 +15,9 @@ pub mod macos_assoc;
 pub mod macos_open;
 #[path = "../../ziplyn-shell-ext/src/menu.rs"]
 pub mod menu;
+pub mod menu_preview;
+#[path = "../../ziplyn-shell-ext/src/preview.rs"]
+pub mod menu_preview_schema;
 pub mod platform;
 pub mod preferences;
 pub mod preview;

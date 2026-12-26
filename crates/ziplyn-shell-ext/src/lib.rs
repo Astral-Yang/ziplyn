@@ -1,5 +1,6 @@
 //! Explorer commands for sparse, packaged and classic Explorer menus.
 pub mod menu;
+pub mod preview;
 pub use menu::is_archive_path;
 /// Quote a single argument according to Windows `CommandLineToArgvW` / MSVC CRT rules.
 pub fn quote_windows_arg(arg: &str) -> String {
@@ -49,7 +50,8 @@ pub fn build_command_line(exe: &str, action: &str, paths: &[String]) -> String {
 mod win_com {
     use super::{
         build_command_line,
-        menu::{MenuCommand, MenuPreferences},
+        menu::{is_archive_path, MenuCommand, MenuPreferences},
+        preview::{self, PreviewData, PreviewStatus},
     };
     use std::ffi::{c_void, OsString};
     use std::os::windows::ffi::{OsStrExt, OsStringExt};
@@ -80,7 +82,7 @@ mod win_com {
     };
     use windows::Win32::UI::Shell::{
         IEnumExplorerCommand, IEnumExplorerCommand_Impl, IExplorerCommand, IExplorerCommand_Impl,
-        IShellItemArray, ECF_DEFAULT, ECF_HASSUBCOMMANDS, ECS_ENABLED, ECS_HIDDEN,
+        IShellItemArray, ECF_DEFAULT, ECF_HASSUBCOMMANDS, ECF_ISSEPARATOR, ECS_ENABLED, ECS_HIDDEN,
         SIGDN_FILESYSPATH,
     };
     use windows::Win32::UI::WindowsAndMessaging::*;
@@ -150,7 +152,20 @@ mod win_com {
     #[cfg(test)]
     thread_local! {
         static TEST_PREFS:std::cell::RefCell<MenuPreferences>=std::cell::RefCell::default();
+        static TEST_PREVIEW:std::cell::RefCell<Option<PreviewData>>=const {std::cell::RefCell::new(None)};
         static CALLS:std::cell::RefCell<Vec<Vec<String>>>=const {std::cell::RefCell::new(Vec::new())};
+    }
+    fn fetch_preview(archive_path: &str) -> Option<PreviewData> {
+        #[cfg(test)]
+        {
+            let _ = archive_path;
+            TEST_PREVIEW.with(|p| p.borrow().clone())
+        }
+        #[cfg(not(test))]
+        {
+            let exe = resolve_ziplyn_exe()?;
+            query_archive_preview(&exe, archive_path)
+        }
     }
     fn settings(store: bool) -> (MenuPreferences, Option<bool>) {
         #[cfg(test)]
@@ -219,7 +234,27 @@ mod win_com {
         Ok(())
     }
 
+    #[cfg(not(test))]
+    include!("preview_win.rs");
     include!("classic.rs");
+    const MENU_PREVIEW_LIMIT: usize = 15;
+
+    #[derive(Debug, Clone)]
+    enum SubItem {
+        Command(MenuCommand),
+        Separator,
+        PreviewInfo {
+            title: String,
+            archive: String,
+        },
+        PreviewEntry {
+            title: String,
+            archive: String,
+            entry_path: String,
+            is_dir: bool,
+        },
+    }
+
     struct RefGuard;
     impl RefGuard {
         fn new() -> Self {
@@ -236,6 +271,7 @@ mod win_com {
     #[implement(IExplorerCommand)]
     pub struct ZiplynRootCommand {
         entries: Mutex<Vec<MenuCommand>>,
+        paths: Mutex<Vec<(String, bool)>>,
         clsid: GUID,
         _guard: RefGuard,
     }
@@ -244,6 +280,7 @@ mod win_com {
         pub fn new(clsid: GUID) -> Self {
             Self {
                 entries: Mutex::default(),
+                paths: Mutex::default(),
                 clsid,
                 _guard: RefGuard::new(),
             }
@@ -276,7 +313,9 @@ mod win_com {
             _: BOOL,
         ) -> windows_core::Result<u32> {
             let mut entries = self.entries.lock().map_err(|_| Error::from(E_INVALIDARG))?;
+            let mut cached_paths = self.paths.lock().map_err(|_| Error::from(E_INVALIDARG))?;
             entries.clear(); // Fail open on first use or if the preference is unreadable.
+            cached_paths.clear();
             let hidden = self.clsid == CLSID_STORE_ROOT
                 && winreg::RegKey::predef(winreg::enums::HKEY_CURRENT_USER)
                     .open_subkey(r"Software\Ziplyn\MSIX")
@@ -284,7 +323,9 @@ mod win_com {
                     .is_ok_and(|flag| flag == 1);
             if !hidden {
                 if let Some(items) = psiitemarray.as_ref() {
-                    *entries = commands(&selection(items)?, self.clsid == CLSID_STORE_ROOT);
+                    let selected = selection(items)?;
+                    *entries = commands(&selected, self.clsid == CLSID_STORE_ROOT);
+                    *cached_paths = selected;
                 }
             }
             if !entries.is_empty() {
@@ -303,15 +344,64 @@ mod win_com {
         }
 
         fn EnumSubCommands(&self) -> windows_core::Result<IEnumExplorerCommand> {
-            let cmds = self
+            let store = self.clsid == CLSID_STORE_ROOT;
+            let entries = self
                 .entries
                 .lock()
                 .map_err(|_| Error::from(E_INVALIDARG))?
-                .iter()
-                .map(|entry| {
+                .clone();
+            let paths = self
+                .paths
+                .lock()
+                .map_err(|_| Error::from(E_INVALIDARG))?
+                .clone();
+
+            let mut items: Vec<SubItem> = entries.into_iter().map(SubItem::Command).collect();
+            let (prefs, lang) = settings(store);
+            let zh = lang.unwrap_or_else(is_zh_cn);
+
+            if prefs.preview_archive
+                && paths.len() == 1
+                && !paths[0].1
+                && is_archive_path(&paths[0].0)
+            {
+                let archive = &paths[0].0;
+                if let Some(data) = fetch_preview(archive) {
+                    items.push(SubItem::Separator);
+                    items.push(SubItem::PreviewInfo {
+                        title: preview::format_summary(&data, zh),
+                        archive: archive.clone(),
+                    });
+                    if data.status == PreviewStatus::Ok {
+                        for node in data.root_items.iter().take(MENU_PREVIEW_LIMIT) {
+                            items.push(SubItem::PreviewEntry {
+                                title: preview::format_node_label(node, zh),
+                                archive: archive.clone(),
+                                entry_path: node.path.clone(),
+                                is_dir: node.is_dir,
+                            });
+                        }
+                        let omitted = data.root_more.saturating_add(
+                            data.root_items.len().saturating_sub(MENU_PREVIEW_LIMIT) as u64,
+                        );
+                        if omitted > 0 {
+                            items.push(SubItem::PreviewInfo {
+                                title: preview::format_more_label(omitted, zh),
+                                archive: archive.clone(),
+                            });
+                        }
+                    }
+                }
+            }
+
+            let cmds = items
+                .into_iter()
+                .enumerate()
+                .map(|(index, item)| {
                     ZiplynSubCommand {
-                        entry: entry.clone(),
-                        store: self.clsid == CLSID_STORE_ROOT,
+                        item,
+                        store,
+                        index,
                         _guard: RefGuard::new(),
                     }
                     .into()
@@ -323,19 +413,31 @@ mod win_com {
 
     #[implement(IExplorerCommand)]
     struct ZiplynSubCommand {
-        entry: MenuCommand,
+        item: SubItem,
         store: bool,
+        index: usize,
         _guard: RefGuard,
     }
 
     impl IExplorerCommand_Impl for ZiplynSubCommand_Impl {
         fn GetTitle(&self, _: Ref<IShellItemArray>) -> windows_core::Result<PWSTR> {
-            alloc_co_task_wstr(&self.entry.title)
+            match &self.item {
+                SubItem::Separator => Err(Error::from(E_NOTIMPL)),
+                SubItem::Command(entry) => alloc_co_task_wstr(&entry.title),
+                SubItem::PreviewInfo { title, .. } | SubItem::PreviewEntry { title, .. } => {
+                    alloc_co_task_wstr(title)
+                }
+            }
         }
         fn GetIcon(&self, _: Ref<IShellItemArray>) -> windows_core::Result<PWSTR> {
-            match resolve_ziplyn_exe() {
-                Some(exe) => alloc_co_task_wstr(&format!("{exe},0")),
-                None => Err(Error::from(E_NOTIMPL)),
+            match &self.item {
+                SubItem::Separator => Err(Error::from(E_NOTIMPL)),
+                SubItem::PreviewEntry { is_dir: true, .. } => alloc_co_task_wstr("shell32.dll,-4"),
+                SubItem::PreviewEntry { is_dir: false, .. } => alloc_co_task_wstr("shell32.dll,-1"),
+                SubItem::Command(_) | SubItem::PreviewInfo { .. } => match resolve_ziplyn_exe() {
+                    Some(exe) => alloc_co_task_wstr(&format!("{exe},0")),
+                    None => Err(Error::from(E_NOTIMPL)),
+                },
             }
         }
 
@@ -344,13 +446,20 @@ mod win_com {
         }
 
         fn GetCanonicalName(&self) -> windows_core::Result<GUID> {
-            let id = self
-                .entry
-                .action
-                .bytes()
-                .fold(0u32, |a, b| a.wrapping_mul(31).wrapping_add(b as u32));
+            let (kind, key): (u64, &str) = match &self.item {
+                SubItem::Command(entry) => (1, &entry.action),
+                SubItem::Separator => (2, "sep"),
+                SubItem::PreviewInfo { title, .. } => (3, title),
+                SubItem::PreviewEntry { entry_path, .. } => (4, entry_path),
+            };
+            let mut hash: u64 = 0xcbf29ce484222325 ^ (kind << 8) ^ (self.index as u64);
+            for b in key.bytes() {
+                hash ^= b as u64;
+                hash = hash.wrapping_mul(0x100000001b3);
+            }
+            let low = hash & 0x0000_ffff_ffff_ffff;
             Ok(GUID::from_u128(
-                0xe8a31b20_4c6f_4f92_9a51_7c1d00000000 | id as u128,
+                0xe8a31b20_4c6f_4f92_9a52_000000000000 | low as u128,
             ))
         }
 
@@ -368,17 +477,37 @@ mod win_com {
             items: Ref<IShellItemArray>,
             _: Ref<IBindCtx>,
         ) -> windows_core::Result<()> {
-            let paths = selection(items.as_ref().ok_or(E_INVALIDARG)?)?;
-            if !commands(&paths, self.store)
-                .iter()
-                .any(|e| e.action == self.entry.action)
-            {
-                return Err(E_INVALIDARG.into());
+            match &self.item {
+                SubItem::Command(entry) => {
+                    let paths = selection(items.as_ref().ok_or(E_INVALIDARG)?)?;
+                    if !commands(&paths, self.store)
+                        .iter()
+                        .any(|e| e.action == entry.action)
+                    {
+                        return Err(E_INVALIDARG.into());
+                    }
+                    run(&entry.action, paths)
+                }
+                SubItem::Separator => Ok(()),
+                SubItem::PreviewInfo { archive, .. }
+                | SubItem::PreviewEntry {
+                    archive,
+                    is_dir: true,
+                    ..
+                } => launch_ziplyn("open-archive", std::slice::from_ref(archive)),
+                SubItem::PreviewEntry {
+                    archive,
+                    entry_path,
+                    is_dir: false,
+                    ..
+                } => launch_ziplyn("open-entry", &[archive.clone(), entry_path.clone()]),
             }
-            run(&self.entry.action, paths)
         }
         fn GetFlags(&self) -> windows_core::Result<u32> {
-            Ok(ECF_DEFAULT.0 as u32)
+            match &self.item {
+                SubItem::Separator => Ok(ECF_ISSEPARATOR.0 as u32),
+                _ => Ok(ECF_DEFAULT.0 as u32),
+            }
         }
 
         fn EnumSubCommands(&self) -> windows_core::Result<IEnumExplorerCommand> {

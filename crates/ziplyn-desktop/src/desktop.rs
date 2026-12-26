@@ -64,6 +64,10 @@ pub fn main_window_options(title: impl Into<String>) -> Options {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum LaunchCommand {
     OpenArchives(Vec<PathBuf>),
+    OpenArchiveEntry {
+        archive: PathBuf,
+        entry: String,
+    },
     Association(Vec<PathBuf>),
     CreateFrom(Vec<PathBuf>),
     Compress {
@@ -110,6 +114,16 @@ pub fn parse_launch_command(cwd: &Path, args: &[OsString]) -> LaunchCommand {
         }
         Some("--association") => LaunchCommand::Association(resolve_launch_paths(cwd, &args[1..])),
         Some("open-archive") => LaunchCommand::OpenArchives(resolve_launch_paths(cwd, &args[1..])),
+        Some("open-entry") => {
+            if args.len() >= 3 {
+                let archive = resolve_launch_paths(cwd, &args[1..2]);
+                let entry = args[2].to_string_lossy().into_owned();
+                if let Some(archive) = archive.into_iter().next() {
+                    return LaunchCommand::OpenArchiveEntry { archive, entry };
+                }
+            }
+            LaunchCommand::OpenArchives(resolve_launch_paths(cwd, &args[1..]))
+        }
         _ => LaunchCommand::OpenArchives(resolve_launch_paths(cwd, args)),
     }
 }
@@ -201,6 +215,11 @@ impl ZiplynDesktop {
                 let mut iter = initial_archives.into_iter();
                 let first = iter.next();
                 (ZiplynApp::new(first), iter.collect())
+            }
+            LaunchCommand::OpenArchiveEntry { archive, entry } => {
+                let mut app = ZiplynApp::new(Some(archive));
+                app.pending_select_entry = Some(entry);
+                (app, Vec::new())
             }
             LaunchCommand::CreateFrom(paths) => {
                 let mut app = ZiplynApp::new(None);
@@ -406,6 +425,48 @@ impl ZiplynDesktop {
         let (paths, separate, format) = match command {
             LaunchCommand::OpenArchives(paths) | LaunchCommand::Association(paths) => {
                 self.open_or_focus_paths(paths, token, app);
+                return;
+            }
+            LaunchCommand::OpenArchiveEntry { archive, entry } => {
+                let reuse_main = app.windows().contains(&Window::MAIN)
+                    && self
+                        .windows
+                        .get(&Window::MAIN)
+                        .is_some_and(|w| !w.has_archive() && !w.is_busy());
+                let existing = self
+                    .windows
+                    .iter()
+                    .find(|(w, state)| {
+                        app.windows().contains(w)
+                            && state.current_archive_path() == Some(archive.as_path())
+                    })
+                    .map(|(&w, _)| w);
+                if let Some(win) = existing {
+                    if let Some(state) = self.windows.get_mut(&win) {
+                        state.set_waker(app.waker());
+                        state.open_archive_at_entry(archive, entry);
+                    }
+                    self.pending_bring_to_front.insert(win, true);
+                    app.focus_window_with_token(win, token);
+                } else if reuse_main {
+                    if let Some(main_app) = self.windows.get_mut(&Window::MAIN) {
+                        main_app.set_waker(app.waker());
+                        main_app.open_archive_at_entry(archive, entry);
+                    }
+                    self.pending_bring_to_front.insert(Window::MAIN, true);
+                    app.focus_window_with_token(Window::MAIN, token);
+                } else {
+                    let (win, opts) = self.alloc_window(Some(archive));
+                    if let Some(w) = self.windows.get_mut(&win) {
+                        w.set_waker(app.waker());
+                        w.pending_select_entry = Some(entry);
+                        w.step_background();
+                    }
+                    self.pending_open_windows.insert(win);
+                    self.pending_bring_to_front.insert(win, true);
+                    app.open_window(win, opts);
+                    app.focus_window_with_token(win, token);
+                }
                 return;
             }
             LaunchCommand::CreateFrom(paths) => (paths, false, None),
@@ -876,6 +937,34 @@ mod tests {
         assert_eq!(resolved, vec![f1, f2]);
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn parses_open_entry_and_sets_pending_select_entry() {
+        let dir = tempfile::tempdir().unwrap();
+        let archive = dir.path().join("sample.zip");
+        fs::write(&archive, b"PK").unwrap();
+
+        let cmd = parse_launch_command(
+            dir.path(),
+            &[
+                OsString::from("open-entry"),
+                OsString::from("sample.zip"),
+                OsString::from("src/main.rs"),
+            ],
+        );
+        assert_eq!(
+            cmd,
+            LaunchCommand::OpenArchiveEntry {
+                archive: archive.clone(),
+                entry: "src/main.rs".into(),
+            }
+        );
+
+        let host = ZiplynDesktop::from_launch(cmd, None);
+        let main = host.window_app(Window::MAIN).unwrap();
+        assert_eq!(main.pending_open_path.as_deref(), Some(archive.as_path()));
+        assert_eq!(main.pending_select_entry.as_deref(), Some("src/main.rs"));
     }
 
     #[test]

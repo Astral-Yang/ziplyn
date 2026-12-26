@@ -453,6 +453,32 @@ fn render_menu_editor(
             .text_sm();
         });
 
+    // 3b. Opt-in archive content preview toggle
+    ui.column()
+        .w_fill()
+        .p(10)
+        .gap(4)
+        .rounded(8)
+        .border(1, t.border)
+        .bg(t.surface)
+        .children(|ui| {
+            if ui
+                .switch(
+                    &mut menu.preview_archive,
+                    text("预览压缩包内容", "Preview archive contents"),
+                )
+                .changed()
+            {
+                changed = true;
+            }
+            ui.text(text(
+                "默认关闭；开启后右键单个压缩包可在菜单中直接查看顶层文件并点击定位预览。",
+                "Off by default; when enabled, right-clicking a single archive lists its top-level entries in the menu.",
+            ))
+            .text_sm()
+            .muted();
+        });
+
     // 4. Actions row
     let is_default = *menu == Default::default();
     ui.row().w_fill().gap(8).items_center().children(|ui| {
@@ -611,6 +637,59 @@ fn render_menu_editor(
                                     ui.icon(preview_command_icon(&cmd.action)).size(14);
                                     ui.text(&cmd.title).text_sm();
                                 });
+                        }
+                        if current_idx == 0 && menu.preview_archive {
+                            if nested {
+                                ui.separator();
+                                ui.row()
+                                    .w_fill()
+                                    .px(6)
+                                    .py(2)
+                                    .gap(8)
+                                    .items_center()
+                                    .children(|ui| {
+                                        ui.icon(IconName::Archive).size(14);
+                                        ui.text(text(
+                                            "12 个文件, 2 个文件夹 · 4.8 MB",
+                                            "12 files, 2 folders · 4.8 MB",
+                                        ))
+                                        .muted()
+                                        .text_sm();
+                                    });
+                                ui.row()
+                                    .w_fill()
+                                    .px(6)
+                                    .py(2)
+                                    .gap(8)
+                                    .items_center()
+                                    .children(|ui| {
+                                        ui.icon(IconName::Folder).size(14);
+                                        ui.text(text("src/  (3 项)", "src/  (3 items)")).text_sm();
+                                    });
+                                ui.row()
+                                    .w_fill()
+                                    .px(6)
+                                    .py(2)
+                                    .gap(8)
+                                    .items_center()
+                                    .children(|ui| {
+                                        ui.icon(IconName::File).size(14);
+                                        ui.text("README.md  (4.2 KB)").text_sm();
+                                    });
+                            } else {
+                                ui.row()
+                                    .w_fill()
+                                    .px(6)
+                                    .py(3)
+                                    .gap(8)
+                                    .items_center()
+                                    .children(|ui| {
+                                        ui.icon(IconName::FolderOpen).size(14);
+                                        ui.text(text("预览内容", "Preview contents")).text_sm();
+                                        ui.spacer();
+                                        ui.icon(IconName::ChevronRight).size(14);
+                                    });
+                            }
                         }
                     };
 
@@ -2161,6 +2240,7 @@ fn render_password_dialog(app: &mut ZiplynApp, ui: &mut Ui<'_>) {
         app.password_label_input.clear();
         app.password_selected_saved_id = None;
         app.password_retry = None;
+        app.pending_select_entry = None;
         app.password_skipped_auto = false;
         app.clear_pending_save_password();
         app.vault_tried_current.clear();
@@ -2648,7 +2728,7 @@ mod association_tests {
                 });
             }
         }
-        let mut h = Harness::new(Editor::default());
+        let mut h = Harness::with(cpui_test::Setup::new().size(800, 1100), Editor::default());
         assert!(h.find(Role::Button, "应用菜单").is_none());
         h.click(Role::CheckBox, "7Z");
         h.click(Role::CheckBox, "ZIP");
@@ -2661,6 +2741,16 @@ mod association_tests {
         h.click(Role::Button, "恢复默认");
         assert_eq!(h.app.state.menu, crate::menu::MenuPreferences::default());
         assert_eq!(h.app.applies, 5);
+
+        // Opt-in archive preview starts off, toggles on/off, and resets to false.
+        h.click(Role::Button, "一个压缩包");
+        assert!(!h.app.state.menu.preview_archive);
+        assert!(h.find(Role::Label, "README.md  (4.2 KB)").is_none());
+        h.click(Role::Switch, "预览压缩包内容");
+        assert!(h.app.state.menu.preview_archive);
+        assert!(h.find(Role::Label, "README.md  (4.2 KB)").is_some());
+        h.click(Role::Button, "恢复默认");
+        assert!(!h.app.state.menu.preview_archive);
 
         // Switching preview scenario shows both merged and separate compress commands.
         h.click(Role::Button, "两个文件夹");
@@ -2813,5 +2903,36 @@ mod association_tests {
         h.frame();
         assert!(h.app.app.integration.active_assoc_notice.is_none());
         assert!(h.find(Role::Button, "我知道了").is_none());
+    }
+
+    #[test]
+    fn cancelling_password_dialog_or_opening_other_archive_clears_pending_select_entry() {
+        struct PwHost {
+            app: ZiplynApp,
+        }
+        impl cpui::App for PwHost {
+            fn ui(&mut self, ui: &mut Ui<'_>) {
+                if self.app.need_open_password_dialog {
+                    self.app.need_open_password_dialog = false;
+                    ui.open_dialog(DLG_PASSWORD);
+                }
+                render_password_dialog(&mut self.app, ui);
+            }
+        }
+
+        let mut app = ZiplynApp::default();
+        app.lang = Lang::ZhCn;
+        app.pending_select_entry = Some("secret.txt".into());
+        app.need_open_password_dialog = true;
+        let mut h = Harness::new(PwHost { app });
+        h.frame();
+        h.click(Role::Button, "取消");
+        h.frame();
+        assert!(h.app.app.pending_select_entry.is_none());
+
+        let mut app2 = ZiplynApp::default();
+        app2.pending_select_entry = Some("old.txt".into());
+        app2.open_archive_path(std::path::PathBuf::from("nonexistent-other.zip"));
+        assert!(app2.pending_select_entry.is_none());
     }
 }

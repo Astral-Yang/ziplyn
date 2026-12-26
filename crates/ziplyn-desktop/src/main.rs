@@ -19,6 +19,9 @@ fn main() -> Result<(), cpui::Error> {
     let mut args = std::env::args_os().skip(1);
     if let Some(arg) = args.next() {
         match arg.to_str() {
+            Some("--menu-preview") => {
+                std::process::exit(ziplyn_desktop::menu_preview::run_cli(args));
+            }
             Some("extract-here") => {
                 return quick::run(quick::Mode::ExtractHere, args.map(PathBuf::from).collect());
             }
@@ -121,6 +124,10 @@ fn main() -> Result<(), cpui::Error> {
         LaunchCommand::OpenArchives(initial) | LaunchCommand::Association(initial) => initial
             .first()
             .and_then(|p| p.file_name())
+            .and_then(|n| n.to_str())
+            .map_or_else(|| "Ziplyn".to_string(), |n| format!("{n} — Ziplyn")),
+        LaunchCommand::OpenArchiveEntry { archive, .. } => archive
+            .file_name()
             .and_then(|n| n.to_str())
             .map_or_else(|| "Ziplyn".to_string(), |n| format!("{n} — Ziplyn")),
         LaunchCommand::CreateFrom(_) | LaunchCommand::Compress { .. } => "Ziplyn".to_string(),
