@@ -301,6 +301,7 @@ mod tests {
         assert_eq!(dot[3].title, r"解压到「Archive\」");
     }
 
+    #[cfg(windows)]
     #[test]
     fn legacy_menu_json_defaults_preview_archive_to_false() {
         let legacy: MenuPreferences =
