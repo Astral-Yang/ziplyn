@@ -446,6 +446,7 @@ pub struct ZiplynApp {
     pub(crate) archive: Option<OpenArchive>,
     pub(crate) archive_stack: Vec<OpenArchive>,
     pub(crate) pending_open_path: Option<PathBuf>,
+    pub(crate) pending_select_entry: Option<String>,
     pub(crate) create: CreateState,
 
     // Layout & Preferences
@@ -579,6 +580,7 @@ impl ZiplynApp {
             archive: None,
             archive_stack: Vec::new(),
             pending_open_path: initial_archive,
+            pending_select_entry: None,
             create: CreateState::default(),
             preferences: Default::default(),
             appearance: Appearance::System,
@@ -1571,8 +1573,23 @@ impl ZiplynApp {
         self.archive_stack.clear();
         self.vault_tried_current.clear();
         self.pending_vault_retry = None;
+        self.pending_select_entry = None;
         self.mode = WorkspaceMode::Browse;
         self.start_open(path, None, None);
+    }
+
+    pub fn open_archive_at_entry(&mut self, path: PathBuf, entry: String) {
+        if self
+            .archive
+            .as_ref()
+            .is_some_and(|arc| arc.info.path == path)
+        {
+            self.mode = WorkspaceMode::Browse;
+            self.select_and_preview_entry(entry);
+        } else {
+            self.open_archive_path(path);
+            self.pending_select_entry = Some(entry);
+        }
     }
 
     pub fn load_archive_for_test(&mut self, info: ArchiveInfo, tree: ArchiveTree) {
@@ -1666,6 +1683,7 @@ impl ZiplynApp {
         self.archive_stack.clear();
         self.pending_vault_retry = None;
         self.task_started_during_vault_init = None;
+        self.pending_select_entry = None;
         self.search_query.clear();
         self.clear_inline_preview();
         self.drag_stage = None;
@@ -2154,6 +2172,9 @@ impl ZiplynApp {
                         nested_session: None,
                     });
                 }
+                if let Some(entry) = self.pending_select_entry.take() {
+                    self.select_and_preview_entry(entry);
+                }
             }
             TaskEvent::Extracted { id, report } => {
                 self.clear_active_task(id);
@@ -2545,6 +2566,11 @@ impl ZiplynApp {
                     self.create.pending_conflict = None;
                 }
                 self.clear_pending_save_password();
+                if matches!(kind, TaskKind::Open)
+                    && !matches!(error, TaskError::PasswordRequired | TaskError::BadPassword)
+                {
+                    self.pending_select_entry = None;
+                }
                 self.handle_task_failure(kind, error);
             }
             TaskEvent::QuickDone { .. } => {}

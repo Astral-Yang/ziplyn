@@ -20,10 +20,16 @@ pub(super) fn release_cached_menu_icon() {
     }
 }
 
+enum ClassicAction {
+    Command(MenuCommand),
+    OpenArchive(String),
+    OpenEntry { archive: String, entry: String },
+}
+
 #[derive(Default)]
 struct ClassicState {
     paths: Vec<(String, bool)>,
-    entries: Vec<MenuCommand>,
+    actions: Vec<ClassicAction>,
     owned_icon_bmp: Option<isize>,
 }
 
@@ -84,9 +90,8 @@ fn get_app_menu_bitmap() -> Option<(HBITMAP, bool)> {
 fn load_app_menu_bitmap(exe: &str, cx: i32, cy: i32) -> Option<HBITMAP> {
     let exe_wide: Vec<u16> = OsString::from(exe).encode_wide().chain([0]).collect();
     let mut icon = HICON::default();
-    let extracted = unsafe {
-        ExtractIconExW(PCWSTR(exe_wide.as_ptr()), 0, None, Some(&mut icon), 1)
-    };
+    let extracted =
+        unsafe { ExtractIconExW(PCWSTR(exe_wide.as_ptr()), 0, None, Some(&mut icon), 1) };
     if extracted == 0 || icon.is_invalid() {
         return None;
     }
@@ -129,6 +134,136 @@ fn load_app_menu_bitmap(exe: &str, cx: i32, cy: i32) -> Option<HBITMAP> {
         let _ = DestroyIcon(icon);
         result
     }
+}
+
+fn insert_separator(menu: HMENU, position: u32) -> windows_core::Result<()> {
+    let mii = MENUITEMINFOW {
+        cbSize: std::mem::size_of::<MENUITEMINFOW>() as u32,
+        fMask: MIIM_FTYPE,
+        fType: MFT_SEPARATOR,
+        ..Default::default()
+    };
+    unsafe { InsertMenuItemW(menu, position, true, &mii) }
+}
+
+fn insert_action_item(
+    menu: HMENU,
+    position: u32,
+    w_id: u32,
+    title: &str,
+    hbmp: Option<HBITMAP>,
+) -> windows_core::Result<()> {
+    let mut text: Vec<u16> = title.encode_utf16().chain([0]).collect();
+    let mii = MENUITEMINFOW {
+        cbSize: std::mem::size_of::<MENUITEMINFOW>() as u32,
+        fMask: MIIM_ID
+            | MIIM_STRING
+            | if hbmp.is_some() {
+                MIIM_BITMAP
+            } else {
+                MENU_ITEM_MASK(0)
+            },
+        wID: w_id,
+        dwTypeData: PWSTR(text.as_mut_ptr()),
+        hbmpItem: hbmp.unwrap_or_default(),
+        ..Default::default()
+    };
+    unsafe { InsertMenuItemW(menu, position, true, &mii) }
+}
+
+fn insert_submenu_item(
+    menu: HMENU,
+    position: u32,
+    submenu: HMENU,
+    title: &str,
+    hbmp: Option<HBITMAP>,
+) -> windows_core::Result<()> {
+    let mut text: Vec<u16> = title.encode_utf16().chain([0]).collect();
+    let mii = MENUITEMINFOW {
+        cbSize: std::mem::size_of::<MENUITEMINFOW>() as u32,
+        fMask: MIIM_SUBMENU
+            | MIIM_STRING
+            | if hbmp.is_some() {
+                MIIM_BITMAP
+            } else {
+                MENU_ITEM_MASK(0)
+            },
+        hSubMenu: submenu,
+        dwTypeData: PWSTR(text.as_mut_ptr()),
+        hbmpItem: hbmp.unwrap_or_default(),
+        ..Default::default()
+    };
+    unsafe { InsertMenuItemW(menu, position, true, &mii) }
+}
+
+fn populate_native_preview_items(
+    target: HMENU,
+    data: &PreviewData,
+    archive: &str,
+    zh: bool,
+    first: u32,
+    max_actions: usize,
+    actions: &mut Vec<ClassicAction>,
+) -> usize {
+    let mut inserted = 0usize;
+    let mut pos = unsafe { GetMenuItemCount(Some(target)) }.max(0) as u32;
+
+    if actions.len() >= max_actions {
+        return 0;
+    }
+    let summary = preview::format_summary(data, zh);
+    let summary_id = first + actions.len() as u32;
+    actions.push(ClassicAction::OpenArchive(archive.to_owned()));
+    if insert_action_item(target, pos, summary_id, &summary, None).is_err() {
+        actions.pop();
+        return 0;
+    }
+    pos += 1;
+    inserted += 1;
+
+    if data.status != PreviewStatus::Ok {
+        return inserted;
+    }
+
+    for node in data.root_items.iter().take(MENU_PREVIEW_LIMIT) {
+        if actions.len() >= max_actions {
+            break;
+        }
+        let label = preview::format_node_label(node, zh);
+        let w_id = first + actions.len() as u32;
+        let action = if node.is_dir {
+            ClassicAction::OpenArchive(archive.to_owned())
+        } else {
+            ClassicAction::OpenEntry {
+                archive: archive.to_owned(),
+                entry: node.path.clone(),
+            }
+        };
+        actions.push(action);
+        if insert_action_item(target, pos, w_id, &label, None).is_err() {
+            actions.pop();
+            break;
+        }
+        pos += 1;
+        inserted += 1;
+    }
+
+    let shown_root = data.root_items.len().min(MENU_PREVIEW_LIMIT);
+    let omitted = data
+        .root_more
+        .saturating_add(data.root_items.len().saturating_sub(shown_root) as u64);
+    if omitted > 0 && actions.len() < max_actions {
+        let more_label = preview::format_more_label(omitted, zh);
+        let w_id = first + actions.len() as u32;
+        actions.push(ClassicAction::OpenArchive(archive.to_owned()));
+        if insert_action_item(target, pos, w_id, &more_label, None).is_err() {
+            actions.pop();
+        } else {
+            inserted += 1;
+        }
+    }
+
+    inserted
 }
 
 fn preferred_insert_index(parent: HMENU, fallback: u32) -> u32 {
@@ -185,9 +320,13 @@ impl ClassicMenu {
     ) -> windows_core::Result<u32> {
         let mut state = self.state.lock().map_err(|_| Error::from(E_INVALIDARG))?;
         let (prefs, lang) = settings(false);
-        state.entries = prefs.commands(&state.paths, lang.unwrap_or_else(is_zh_cn));
-        let count = state.entries.len() as u32;
-        if count == 0 || first > last || count - 1 > last - first {
+        let zh = lang.unwrap_or_else(is_zh_cn);
+        let cmds = prefs.commands(&state.paths, zh);
+        if cmds.is_empty() || first > last {
+            return Ok(0);
+        }
+        let max_actions = (last - first).saturating_add(1) as usize;
+        if cmds.len() > max_actions {
             return Ok(0);
         }
         if let Some(old) = state.owned_icon_bmp.take() {
@@ -205,60 +344,120 @@ impl ClassicMenu {
             None => None,
         };
 
+        state.actions = cmds.into_iter().map(ClassicAction::Command).collect();
         let insert_at = preferred_insert_index(parent, index);
         let menu = if prefs.flat {
             parent
         } else {
             unsafe { CreatePopupMenu()? }
         };
-        for (offset, entry) in state.entries.iter().enumerate() {
-            let mut text: Vec<_> = entry.title.encode_utf16().chain([0]).collect();
-            let position = if prefs.flat { insert_at } else { 0 } + offset as u32;
-            let mii = MENUITEMINFOW {
-                cbSize: std::mem::size_of::<MENUITEMINFOW>() as u32,
-                fMask: MIIM_ID | MIIM_STRING | if prefs.flat && hbmp.is_some() { MIIM_BITMAP } else { MENU_ITEM_MASK(0) },
-                wID: first + offset as u32,
-                dwTypeData: PWSTR(text.as_mut_ptr()),
-                hbmpItem: if prefs.flat {
-                    hbmp.unwrap_or_default()
-                } else {
-                    HBITMAP::default()
-                },
-                ..Default::default()
+
+        let mut inserted_flat = 0usize;
+        for (offset, action) in state.actions.iter().enumerate() {
+            let ClassicAction::Command(entry) = action else {
+                continue;
             };
-            if let Err(e) = unsafe { InsertMenuItemW(menu, position, true, &mii) } {
+            let position = if prefs.flat { insert_at } else { 0 } + offset as u32;
+            let icon = if prefs.flat { hbmp } else { None };
+            if let Err(e) =
+                insert_action_item(menu, position, first + offset as u32, &entry.title, icon)
+            {
                 unsafe {
                     if prefs.flat {
-                        for _ in 0..offset {
+                        for _ in 0..inserted_flat {
                             let _ = DeleteMenu(parent, insert_at, MF_BYPOSITION);
                         }
                     } else {
                         let _ = DestroyMenu(menu);
                     }
                 }
+                state.actions.clear();
                 return Err(e);
             }
+            if prefs.flat {
+                inserted_flat += 1;
+            }
         }
+
+        // Plain native archive preview items (no GDI OwnerDraw):
+        // - Nested mode (`!prefs.flat`): appended after a separator at the bottom of `Ziplyn >`.
+        // - Flat mode (`prefs.flat`): grouped into a `Preview contents >` submenu so the
+        //   top-level context menu stays compact.
+        if prefs.preview_archive
+            && state.paths.len() == 1
+            && !state.paths[0].1
+            && is_archive_path(&state.paths[0].0)
+            && state.actions.len() < max_actions
+        {
+            let archive_path = state.paths[0].0.clone();
+            if let Some(data) = fetch_preview(&archive_path) {
+                if prefs.flat {
+                    if let Ok(preview_menu) = unsafe { CreatePopupMenu() } {
+                        let added = populate_native_preview_items(
+                            preview_menu,
+                            &data,
+                            &archive_path,
+                            zh,
+                            first,
+                            max_actions,
+                            &mut state.actions,
+                        );
+                        let title = if zh {
+                            "预览内容"
+                        } else {
+                            "Preview contents"
+                        };
+                        if added == 0
+                            || insert_submenu_item(
+                                parent,
+                                insert_at + inserted_flat as u32,
+                                preview_menu,
+                                title,
+                                hbmp,
+                            )
+                            .is_err()
+                        {
+                            let keep = state.actions.len().saturating_sub(added);
+                            state.actions.truncate(keep);
+                            unsafe {
+                                let _ = DestroyMenu(preview_menu);
+                            }
+                        }
+                    }
+                } else {
+                    let sep_pos = unsafe { GetMenuItemCount(Some(menu)) }.max(0) as u32;
+                    let sep_ok = insert_separator(menu, sep_pos).is_ok();
+                    let added = populate_native_preview_items(
+                        menu,
+                        &data,
+                        &archive_path,
+                        zh,
+                        first,
+                        max_actions,
+                        &mut state.actions,
+                    );
+                    if added == 0 && sep_ok {
+                        unsafe {
+                            let _ = DeleteMenu(menu, sep_pos, MF_BYPOSITION);
+                        }
+                    }
+                }
+            }
+        }
+
         if !prefs.flat {
-            let mut title: Vec<_> = "Ziplyn".encode_utf16().chain([0]).collect();
-            let mii = MENUITEMINFOW {
-                cbSize: std::mem::size_of::<MENUITEMINFOW>() as u32,
-                fMask: MIIM_SUBMENU | MIIM_STRING | if hbmp.is_some() { MIIM_BITMAP } else { MENU_ITEM_MASK(0) },
-                hSubMenu: menu,
-                dwTypeData: PWSTR(title.as_mut_ptr()),
-                hbmpItem: hbmp.unwrap_or_default(),
-                ..Default::default()
-            };
-            if let Err(e) = unsafe { InsertMenuItemW(parent, insert_at, true, &mii) } {
+            if let Err(e) = insert_submenu_item(parent, insert_at, menu, "Ziplyn", hbmp) {
                 unsafe {
                     let _ = DestroyMenu(menu);
                 }
+                state.actions.clear();
                 return Err(e);
             }
         }
-        Ok(count)
+        Ok(state.actions.len() as u32)
     }
 }
+
 impl IContextMenu_Impl for ClassicMenu_Impl {
     fn QueryContextMenu(
         &self,
@@ -283,11 +482,19 @@ impl IContextMenu_Impl for ClassicMenu_Impl {
             return Err(E_INVALIDARG.into());
         }
         let state = self.state.lock().map_err(|_| Error::from(E_INVALIDARG))?;
-        let entry = state
-            .entries
+        let action = state
+            .actions
             .get((info.lpVerb.0 as usize) & 0xffff)
             .ok_or(E_INVALIDARG)?;
-        run(&entry.action, state.paths.clone())
+        match action {
+            ClassicAction::Command(entry) => run(&entry.action, state.paths.clone()),
+            ClassicAction::OpenArchive(archive) => {
+                launch_ziplyn("open-archive", std::slice::from_ref(archive))
+            }
+            ClassicAction::OpenEntry { archive, entry } => {
+                launch_ziplyn("open-entry", &[archive.clone(), entry.clone()])
+            }
+        }
     }
     fn GetCommandString(
         &self,

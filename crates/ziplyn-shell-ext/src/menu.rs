@@ -25,6 +25,7 @@ pub struct MenuPreferences {
     pub flat: bool,
     pub formats: Vec<String>,
     pub hidden: Vec<String>,
+    pub preview_archive: bool,
 }
 
 impl Default for MenuPreferences {
@@ -33,6 +34,7 @@ impl Default for MenuPreferences {
             flat: false,
             formats: vec!["zip".into()],
             hidden: Vec::new(),
+            preview_archive: false,
         }
     }
 }
@@ -297,5 +299,20 @@ mod tests {
         assert_eq!(one[3].title, r"解压到「movie\」");
         let dot = prefs.commands(&[(r"C:\.zip".into(), false)], true);
         assert_eq!(dot[3].title, r"解压到「Archive\」");
+    }
+
+    #[test]
+    fn legacy_menu_json_defaults_preview_archive_to_false() {
+        let legacy: MenuPreferences =
+            serde_json::from_str(r#"{"flat":false,"formats":["zip"],"hidden":[]}"#).unwrap();
+        assert!(!legacy.preview_archive);
+
+        let enabled = MenuPreferences {
+            preview_archive: true,
+            ..Default::default()
+        };
+        let json = serde_json::to_string(&enabled).unwrap();
+        let roundtrip: MenuPreferences = serde_json::from_str(&json).unwrap();
+        assert!(roundtrip.preview_archive);
     }
 }
