@@ -235,6 +235,32 @@ fn zip_will_not_descend_through_a_symlink_already_in_dest() {
     sb.assert_nothing_escaped();
 }
 
+#[cfg(windows)]
+#[test]
+fn zip_refuses_a_directory_junction_inside_the_destination() {
+    let root = tempfile::tempdir().unwrap();
+    let dest = root.path().join("dest");
+    let outside = root.path().join("outside");
+    fs::create_dir(&dest).unwrap();
+    fs::create_dir(&outside).unwrap();
+    let junction = std::process::Command::new("cmd.exe")
+        .current_dir(root.path())
+        .args(["/d", "/c", "mklink", "/J", r"dest\sub", "outside"])
+        .output()
+        .unwrap();
+    assert!(junction.status.success(), "{junction:?}");
+    assert_eq!(
+        fs::canonicalize(dest.join("sub")).unwrap(),
+        fs::canonicalize(&outside).unwrap()
+    );
+
+    let archive = root.path().join("payload.zip");
+    write_zip(&archive, &[("sub/file.txt", b"payload")]);
+    let result = extract_into(&archive, &dest);
+    assert!(matches!(result, Err(Error::PathTraversal(_))), "{result:?}");
+    assert_eq!(fs::read_dir(outside).unwrap().count(), 0);
+}
+
 /// A symlink sitting where a *file* is about to be written must be replaced,
 /// not written through. `exists()` cannot see this coming when the link is
 /// dangling, which is why the guard uses `symlink_metadata`.
@@ -272,6 +298,25 @@ fn write_zip(path: &Path, entries: &[(&str, &[u8])]) {
 }
 
 // ─────────── Zip Bomb / resource limits, reserved names, tar streaming ───────────
+
+#[test]
+fn defaults_bound_extraction_and_preserve_existing_files() {
+    let dir = tempfile::tempdir().unwrap();
+    let archive = dir.path().join("a.zip");
+    write_zip(&archive, &[("existing.txt", b"incoming")]);
+    let file = dir.path().join("existing.txt");
+    fs::write(&file, "original").unwrap();
+    let mut opts = ExtractOptions::new(dir.path());
+    assert_eq!(opts.limits.max_total_bytes, Some(64 << 30));
+    assert_eq!(opts.limits.max_file_bytes, Some(32 << 30));
+    assert_eq!(opts.limits.max_entries, Some(1_000_000));
+    assert!(!opts.overwrite);
+    assert!(extract(&archive, &opts, None).is_err());
+    assert_eq!(fs::read_to_string(&file).unwrap(), "original");
+    opts.overwrite = true;
+    extract(&archive, &opts, None).unwrap();
+    assert_eq!(fs::read_to_string(file).unwrap(), "incoming");
+}
 
 #[test]
 fn sanitizes_windows_illegal_chars_reserved_names_and_ads() {

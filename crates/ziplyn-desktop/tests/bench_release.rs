@@ -1,7 +1,7 @@
 //! Reproducible P0 Release benchmarks for Ziplyn Desktop (`cpui` + `ziplark-core`).
 //!
 //! Run with:
-//! `cargo test --release -p ziplyn-desktop --test bench_release -- --ignored --nocapture`
+//! `python3 scripts/bench-desktop.py`
 
 use cpui_test::Harness;
 use std::path::PathBuf;
@@ -54,6 +54,7 @@ fn p0_release_benchmarks() {
     let t_list = Instant::now();
     let info = list(&ds_100k, &ListOptions::default()).expect("list ds_100k");
     let list_ms = t_list.elapsed().as_secs_f64() * 1000.0;
+    assert_eq!(info.entries.len(), 100_000);
 
     let t_tree = Instant::now();
     let mut tree = ArchiveTree::from_entries(&info.entries);
@@ -71,6 +72,8 @@ fn p0_release_benchmarks() {
         tree.toggle_expand(idx);
     }
     let expanded_rows = tree.visible_rows().len();
+    assert_eq!(expanded_rows, 100_100);
+    assert_eq!(matched, 100);
 
     let mut app = ZiplynApp::default();
     app.load_archive_for_test(info, tree);
@@ -107,19 +110,18 @@ fn p0_release_benchmarks() {
     drop(harness);
 
     // 3. DS-LARGE-FILE (1 GiB uncompressed ZIP): full extraction + cancellation latency
-    let out_full = bench_dir.join("out_large_full");
-    let _ = std::fs::remove_dir_all(&out_full);
-    let mut opts = ExtractOptions::new(&out_full);
+    let out_full = tempfile::tempdir_in(&bench_dir).unwrap();
+    let mut opts = ExtractOptions::new(out_full.path());
     opts.overwrite = true;
     let t_ext = Instant::now();
     let rep = extract(&ds_large, &opts, None).expect("extract 1g");
     let ext_s = t_ext.elapsed().as_secs_f64();
+    assert_eq!(rep.bytes_written, 1 << 30);
     let mb_s = (rep.bytes_written as f64 / (1024.0 * 1024.0)) / ext_s;
-    let _ = std::fs::remove_dir_all(&out_full);
+    out_full.close().unwrap();
 
-    // Cancellation latency: trigger cancel after 150 ms while unpacking 1 GiB
-    let out_cancel = bench_dir.join("out_large_cancel");
-    let _ = std::fs::remove_dir_all(&out_cancel);
+    // Trigger cancellation during extraction.
+    let out_cancel = tempfile::tempdir_in(&bench_dir).unwrap();
     let cancel_flag = Arc::new(AtomicBool::new(false));
     let cancel_trigger = Arc::clone(&cancel_flag);
     let cancel_time = Arc::new(std::sync::Mutex::new(None::<Instant>));
@@ -129,7 +131,7 @@ fn p0_release_benchmarks() {
         *cancel_time_w.lock().unwrap() = Some(Instant::now());
         cancel_trigger.store(true, Ordering::SeqCst);
     });
-    let mut opts_c = ExtractOptions::new(&out_cancel);
+    let mut opts_c = ExtractOptions::new(out_cancel.path());
     opts_c.overwrite = true;
     let mut cb = |_p: Progress| -> bool { !cancel_flag.load(Ordering::Relaxed) };
     let cancel_res = extract(&ds_large, &opts_c, Some(&mut cb));
@@ -140,16 +142,16 @@ fn p0_release_benchmarks() {
         .unwrap()
         .map(|t| finished_at.saturating_duration_since(t).as_secs_f64() * 1000.0)
         .unwrap_or(0.0);
-    let _ = std::fs::remove_dir_all(&out_cancel);
+    out_cancel.close().unwrap();
 
     println!("=== DS-LARGE-FILE (1 GiB ZIP) ===");
     println!("  Full extract:        {ext_s:.3} s ({mb_s:.1} MiB/s)");
     println!(
         "  Cancel result:       {} (latency={cancel_latency_ms:.2} ms)",
-        if matches!(cancel_res, Err(ziplark_core::Error::Cancelled)) {
-            "Cancelled"
-        } else {
-            "Completed before cancel"
+        match cancel_res {
+            Err(ziplark_core::Error::Cancelled) => "Cancelled",
+            Ok(_) => "Completed before cancel",
+            Err(err) => panic!("Unexpected extraction failure: {err}"),
         }
     );
 

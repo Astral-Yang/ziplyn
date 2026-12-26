@@ -317,6 +317,27 @@ mod tests {
     }
 
     #[test]
+    fn preferences_discard_credentials_even_in_permanent_mode() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("preferences.json");
+        let prefs = Preferences::parse(
+            br#"{"password":"sentinel","settings":{"password_save_mode":"permanent","passwords":["sentinel"]}}"#,
+        );
+        assert_eq!(
+            prefs.settings.password_save_mode,
+            PasswordSaveMode::Permanent
+        );
+        prefs.save(&path).unwrap();
+        let data = fs::read_to_string(path).unwrap();
+        assert!(!data.contains("sentinel"));
+        assert_eq!(Preferences::parse(data.as_bytes()), prefs);
+        assert_eq!(
+            Settings::default().password_save_mode,
+            PasswordSaveMode::Session
+        );
+    }
+
+    #[test]
     fn round_trip_and_recovery() {
         let dir = tempfile::tempdir().unwrap();
         let file = dir.path().join("preferences.json");

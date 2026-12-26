@@ -1,15 +1,15 @@
-# Security Policy
+# Security and reporting
 
-Ziplyn treats all incoming archives as untrusted input. Security enforcement lives in **`ziplark-core`** so the desktop app, CLI, and MCP server share identical protections:
+Report vulnerabilities and signing concerns privately through [GitHub Security Advisories](https://github.com/Astral-Yang/ziplyn/security/advisories/new). Include the affected version, platform and a minimal reproduction. Omit passwords and private archives.
 
-- **Zip Slip & link traversal guard**: Every format backend extracts through `safe_join` and `DestGuard`, rejecting `..`, root/drive prefixes, symlinks/hardlinks escaping the destination, and Windows NTFS Reparse Points (`FILE_ATTRIBUTE_REPARSE_POINT`).
-- **Illegal & reserved filenames**: Cross-platform rejection of control characters, NTFS Alternate Data Streams (`:`), trailing dots/spaces, and Windows reserved device names (`CON`, `PRN`, `AUX`, `NUL`, `COM1`–`9`, `LPT1`–`9`).
-- **Resource & Zip Bomb limits**: `ExtractLimits` bounds total extracted bytes (default 64 GiB), per-entry bytes (default 32 GiB), and entry count (default 1,000,000), cleaning up partial output on failure or cancellation.
-- **No plaintext credential storage**: Desktop passwords live strictly in zeroized process memory (`SessionVault` backed by `zeroize::Zeroizing<String>`) and are never written to disk.
-- **Zero telemetry**: Ziplyn makes zero outbound network requests.
+## Archive handling and privacy
 
-For detailed audit notes, see [`docs/SECURITY.md`](docs/SECURITY.md).
+[Extraction safety tests](crates/ziplark-core/tests/extraction_safety.rs) cover path traversal, link handling, resource limits and cleanup. Passwords stay in memory by default. Optional persistent storage uses an [OS-protected encrypted vault](crates/ziplyn-desktop/src/vault.rs). Ziplyn collects no telemetry. The optional [update check](crates/ziplyn-desktop/src/updates.rs) contacts GitHub Releases.
 
-## Supported Versions
+Security fixes target the active release branch.
 
-Security fixes are applied to the active release branch (`1.0.x`).
+## Code signing
+
+Only tagged builds from the official [release workflow](.github/workflows/release.yml) qualify for signing. The maintainer (@Astral-Yang) reviews changes. Approvers must use MFA and verify the tag and build provenance before approval.
+
+When configured, [SignPath.io](https://about.signpath.io/) provides free code signing for Windows releases with a certificate from [SignPath Foundation](https://signpath.org/). Microsoft signs Microsoft Store packages upon certification.

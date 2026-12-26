@@ -111,14 +111,14 @@ cargo build --release -p ziplyn-desktop
 
 ```bash
 # 运行全部单元、集成、解压安全、MCP 与无头 CPUI UI 测试
-cargo test -p ziplark-core -p ziplark-cli -p ziplark-mcp -p ziplyn-desktop
+cargo test --locked --workspace
 
 # 代码格式与静态检查
-cargo fmt -p ziplyn-desktop -- --check
-cargo clippy -p ziplyn-desktop --all-targets --no-deps -- -D warnings
+cargo fmt -p ziplyn-desktop -p ziplyn-shell-ext -- --check
+cargo clippy -p ziplyn-desktop -p ziplyn-shell-ext --all-targets --no-deps -- -D warnings
 
-# 运行 Release 性能基准测试（详见 docs/BENCHMARK.md）
-cargo test --release -p ziplyn-desktop --test bench_release -- --ignored --nocapture
+# 生成数据集并运行 Release 基准测试
+python3 scripts/bench-desktop.py
 ```
 
 ### 打包
@@ -140,7 +140,7 @@ crates/ziplark-cli      命令行归档工具（`ziplark`）
 crates/ziplark-mcp      Model Context Protocol 服务端（`ziplark-mcp`）
 assets/                 Ziplyn 应用图标（PNG 32–512 px）与捐赠二维码
 packaging/              原生安装包与桌面元数据（.deb、AppImage、.app/.dmg、NSIS、WiX MSI、.ico/.icns）
-docs/                   架构设计、安全审计、UI 规范、基准测试与路线图
+scripts/                构建、基准测试与平台验证
 ```
 
 ---
@@ -148,9 +148,9 @@ docs/                   架构设计、安全审计、UI 规范、基准测试�
 ## 安全与隐私
 
 - **构建与校验**：官方发布产物均通过公开的 GitHub Actions 工作流（[`.github/workflows/release.yml`](.github/workflows/release.yml)）从标签提交自动构建，并附带 SHA-256 校验清单。Microsoft Store MSIX 安装包（`AstralLab.Ziplyn`）由微软在商店认证通过后签名。
-- **隐私政策**：Ziplyn 不收集、存储或传输任何用户遥测数据、文件路径、压缩包内容或密码。可选的更新检查（**Settings → Check for updates**）仅向 GitHub Releases 发起只读 HTTPS GET 请求，不发送任何用户或压缩包数据。
+- **隐私政策**：Ziplyn 不收集遥测数据，不上传文件路径、压缩包内容或密码。可选的更新检查（**Settings → Check for updates**）仅向 GitHub Releases 发起只读 HTTPS GET 请求，不发送任何用户或压缩包数据。
 
-完整的安全基线详见 [`docs/SECURITY.md`](docs/SECURITY.md)。
+详见[安全政策与漏洞报告](SECURITY.md)。
 
 ---
 

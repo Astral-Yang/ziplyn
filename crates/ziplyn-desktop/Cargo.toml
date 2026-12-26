@@ -7,6 +7,10 @@ license.workspace = true
 authors.workspace = true
 rust-version.workspace = true
 
+# Enable the archive I/O restriction only in presentation modules.
+[lints.clippy]
+disallowed_methods = "allow"
+
 [[bin]]
 name = "ziplyn"
 path = "src/main.rs"

@@ -1,8 +1,10 @@
 //! Ziplyn Desktop library crate — exposes UI, tree index, preview, platform,
 //! i18n, and background task runner for integration testing with `cpui-test`.
 
+#[cfg_attr(not(test), deny(clippy::disallowed_methods))]
 pub mod app;
 pub mod compression;
+#[cfg_attr(not(test), deny(clippy::disallowed_methods))]
 pub mod desktop;
 mod external;
 pub mod format;
@@ -19,6 +21,7 @@ pub mod preview;
 pub mod quick;
 pub mod task;
 pub mod tree;
+#[cfg_attr(not(test), deny(clippy::disallowed_methods))]
 mod ui;
 mod updates;
 pub mod vault;

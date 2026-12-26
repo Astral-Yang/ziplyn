@@ -900,6 +900,7 @@ pub(crate) fn output_directory(output: &Path) -> PathBuf {
     }
 }
 
+#[cfg_attr(not(test), deny(clippy::disallowed_methods))]
 impl App for Quick {
     fn update(&mut self, app: &mut AppControl<'_>) {
         if app.windows().is_empty() {

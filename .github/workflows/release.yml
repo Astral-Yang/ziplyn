@@ -46,6 +46,8 @@ jobs:
             echo "ERROR: Cargo.toml workspace version ($cargo_ver) does not match release version ($VERSION)"
             exit 1
           fi
+      - name: Check dependency boundaries and notices before packaging
+        run: python3 scripts/check-boundaries.py
 
   linux:
     needs: meta
@@ -164,6 +166,7 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - name: Detect optional SignPath configuration
         id: signpath_cfg
+        if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') && github.repository == 'Astral-Yang/ziplyn'
         shell: pwsh
         env:
           SIGNPATH_API_TOKEN: ${{ secrets.SIGNPATH_API_TOKEN }}
@@ -300,8 +303,10 @@ jobs:
           Add-Type -AssemblyName System.IO.Compression.FileSystem
           $z = [IO.Compression.ZipFile]::OpenRead((Resolve-Path $portableZip).Path)
           try {
-            if (-not ($z.Entries | Where-Object { $_.Name -eq 'ziplyn_shell_ext.dll' })) {
-              throw "Portable ZIP is missing ziplyn_shell_ext.dll"
+            foreach ($required in 'ziplyn_shell_ext.dll', 'LICENSE', 'NOTICE', 'THIRD_PARTY_LICENSES.md') {
+              if ($required -notin $z.Entries.Name) {
+                throw "Portable ZIP is missing $required"
+              }
             }
           } finally {
             $z.Dispose()

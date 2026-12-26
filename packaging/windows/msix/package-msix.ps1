@@ -117,9 +117,7 @@ try {
         Copy-Item -LiteralPath $dllPath -Destination (Join-Path $stage 'ziplyn_shell_ext.dll')
         foreach ($doc in @('LICENSE', 'NOTICE', 'THIRD_PARTY_LICENSES.md')) {
             $docPath = Join-Path $repoRoot $doc
-            if (Test-Path -LiteralPath $docPath -PathType Leaf) {
-                Copy-Item -LiteralPath $docPath -Destination (Join-Path $stage $doc)
-            }
+            Copy-Item -LiteralPath $docPath -Destination (Join-Path $stage $doc)
         }
     }
 

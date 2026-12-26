@@ -31,6 +31,9 @@ jobs:
           sudo apt-get install -y libfontconfig1-dev libdbus-1-dev libxkbcommon-dev libx11-dev libwayland-dev
       - name: Format check
         run: cargo fmt -p ziplyn-desktop -p ziplyn-shell-ext -- --check
+      - name: Check dependency boundaries and notices
+        if: runner.os == 'Linux'
+        run: python3 scripts/check-boundaries.py
       - name: Verify app and file icon mappings
         run: |
           python3 -B packaging/test_app_icons.py
@@ -57,6 +60,10 @@ jobs:
         run: |
           bash packaging/linux/package-deb.sh target/release/ziplyn 1.0.0 dist
           dpkg-deb --info dist/ziplyn_1.0.0_*.deb
+          dpkg-deb --extract dist/ziplyn_1.0.0_*.deb "$RUNNER_TEMP/unpacked"
+          for file in LICENSE NOTICE THIRD_PARTY_LICENSES.md; do
+            cmp "$file" "$RUNNER_TEMP/unpacked/usr/share/doc/ziplyn/$file"
+          done
 
   windows:
     name: ziplyn windows (+crt-static clean-machine smoke)

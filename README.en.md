@@ -111,14 +111,14 @@ cargo build --release -p ziplyn-desktop
 
 ```bash
 # Run all unit, integration, extraction safety, MCP, and headless CPUI UI tests
-cargo test -p ziplark-core -p ziplark-cli -p ziplark-mcp -p ziplyn-desktop
+cargo test --locked --workspace
 
 # Lint & formatting gates
-cargo fmt -p ziplyn-desktop -- --check
-cargo clippy -p ziplyn-desktop --all-targets --no-deps -- -D warnings
+cargo fmt -p ziplyn-desktop -p ziplyn-shell-ext -- --check
+cargo clippy -p ziplyn-desktop -p ziplyn-shell-ext --all-targets --no-deps -- -D warnings
 
-# Run Release performance benchmarks (see docs/BENCHMARK.md)
-cargo test --release -p ziplyn-desktop --test bench_release -- --ignored --nocapture
+# Generate fixtures and run the Release benchmark
+python3 scripts/bench-desktop.py
 ```
 
 ### Packaging
@@ -140,7 +140,7 @@ crates/ziplark-cli      Command-line archiver (`ziplark`)
 crates/ziplark-mcp      Model Context Protocol server (`ziplark-mcp`)
 assets/                 Ziplyn app icons (PNG 32–512 px) & donation QR codes
 packaging/              Native installers & desktop metadata (.deb, AppImage, .app/.dmg, NSIS, WiX MSI, .ico/.icns)
-docs/                   Architecture, security audit, UI guidelines, benchmarks, and roadmap
+scripts/                Build, benchmark and platform checks
 ```
 
 ---
@@ -148,9 +148,9 @@ docs/                   Architecture, security audit, UI guidelines, benchmarks,
 ## Security & Privacy
 
 - **Build & Verification**: Official release artifacts are built exclusively by automated public GitHub Actions workflows ([`.github/workflows/release.yml`](.github/workflows/release.yml)) from tagged commits and published with SHA-256 checksums. Microsoft Store MSIX packages (`AstralLab.Ziplyn`) are signed by Microsoft upon Store certification.
-- **Privacy Policy**: Ziplyn does not collect, store, or transmit any user telemetry, file paths, archive contents, or passwords. The optional release check (**Settings → Check for updates**) performs only a read-only HTTPS GET request against GitHub Releases and sends no user or archive data.
+- **Privacy Policy**: Ziplyn collects no telemetry and does not upload file paths, archive contents or passwords. The optional release check (**Settings → Check for updates**) performs only a read-only HTTPS GET request against GitHub Releases and sends no user or archive data.
 
-See [`docs/SECURITY.md`](docs/SECURITY.md) for the full security baseline.
+See [Security and reporting](SECURITY.md).
 
 ---
 
