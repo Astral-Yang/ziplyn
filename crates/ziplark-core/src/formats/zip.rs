@@ -2996,26 +2996,19 @@ mod tests {
         let wf_c = wf.clone();
         let rf_c = rf.clone();
 
-        let s1_pre_ready = Arc::new((Mutex::new(false), Condvar::new()));
-        let s1_pre_w = s1_pre_ready.clone();
-        let s1_pre_s = s1_pre_ready.clone();
+        let s1_rm_done = Arc::new((Mutex::new(false), Condvar::new()));
+        let s1_rm_w = s1_rm_done.clone();
+        let s1_rm_s = s1_rm_done.clone();
         let res = with_fault_injector(
             FaultInjector {
                 before_prealloc: Some(Box::new(move |p| {
                     if p.file_name().is_some_and(|n| n == "s2.bin") {
-                        let (lk, cv) = &*s1_pre_w;
+                        // Hold s2 until s1 has failed its write and attempted removal so s2
+                        // cannot race ahead via reserve_bytes and win with ResourceLimit.
+                        let (lk, cv) = &*s1_rm_w;
                         let g = lk.lock().unwrap();
-                        let _ =
-                            cv.wait_timeout_while(g, Duration::from_millis(500), |ready| !*ready);
+                        let _ = cv.wait_timeout_while(g, Duration::from_secs(5), |ready| !*ready);
                     }
-                })),
-                on_set_len: Some(Box::new(move |p, _len, is_final| {
-                    if !is_final && p.file_name().is_some_and(|n| n == "s1.bin") {
-                        let (lk, cv) = &*s1_pre_s;
-                        *lk.lock().unwrap() = true;
-                        cv.notify_all();
-                    }
-                    None
                 })),
                 on_write_all: Some(Box::new(move |p, _buf, so_far| {
                     if p.file_name().is_some_and(|n| n == "s1.bin") && so_far >= 256 * 1024 {
@@ -3030,6 +3023,9 @@ mod tests {
                 on_remove: Some(Box::new(move |p| {
                     if p.file_name().is_some_and(|n| n == "s1.bin") {
                         rf_c.store(true, Ordering::Release);
+                        let (lk, cv) = &*s1_rm_s;
+                        *lk.lock().unwrap() = true;
+                        cv.notify_all();
                         return Some(Err(io::Error::new(
                             io::ErrorKind::PermissionDenied,
                             "simulated unlink EACCES",
