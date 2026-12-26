@@ -76,7 +76,8 @@ fn path() -> io::Result<PathBuf> {
     let base = env("XDG_CONFIG_HOME").or_else(|| env("HOME").map(|p| p.join(".config")));
     Ok(base
         .ok_or_else(|| io::Error::other("Missing user configuration directory"))?
-        .join("ziplyn/preferences.json"))
+        .join("ziplyn")
+        .join("preferences.json"))
 }
 impl Preferences {
     pub fn load() -> Self {

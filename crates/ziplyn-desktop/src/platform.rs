@@ -20,6 +20,15 @@ fn reveal_impl(path: &Path) -> Result<(), String> {
     shell_path(path, !path.is_dir())
 }
 
+#[cfg(any(windows, test))]
+fn encode_shell_path_wide(units: impl IntoIterator<Item = u16>) -> Vec<u16> {
+    units
+        .into_iter()
+        .map(|u| if u == b'/' as u16 { b'\\' as u16 } else { u })
+        .chain(std::iter::once(0))
+        .collect()
+}
+
 #[cfg(windows)]
 fn shell_path(path: &Path, select_in_explorer: bool) -> Result<(), String> {
     use std::os::windows::ffi::OsStrExt;
@@ -30,12 +39,6 @@ fn shell_path(path: &Path, select_in_explorer: bool) -> Result<(), String> {
         ILCreateFromPathW, ILFree, SHOpenFolderAndSelectItems, ShellExecuteW,
     };
 
-    let wide: Vec<u16> = path
-        .as_os_str()
-        .encode_wide()
-        .chain(std::iter::once(0))
-        .collect();
-
     unsafe {
         let hr_init = CoInitializeEx(
             std::ptr::null(),
@@ -44,6 +47,11 @@ fn shell_path(path: &Path, select_in_explorer: bool) -> Result<(), String> {
         let need_uninit = hr_init >= 0;
 
         let res = if !select_in_explorer {
+            let wide: Vec<u16> = path
+                .as_os_str()
+                .encode_wide()
+                .chain(std::iter::once(0))
+                .collect();
             let verb: Vec<u16> = "open\0".encode_utf16().collect();
             let code = ShellExecuteW(
                 std::ptr::null_mut(),
@@ -59,6 +67,9 @@ fn shell_path(path: &Path, select_in_explorer: bool) -> Result<(), String> {
                 Err(format!("ShellExecuteW failed with code {}", code as isize))
             }
         } else {
+            // ILCreateFromPathW rejects mixed forward slashes; normalize only for local shell PIDLs
+            // so ShellExecuteW URLs (e.g. open_release_url) keep their original slashes.
+            let wide = encode_shell_path_wide(path.as_os_str().encode_wide());
             let pidl = ILCreateFromPathW(wide.as_ptr());
             if pidl.is_null() {
                 Err("ILCreateFromPathW could not resolve path.".to_string())
@@ -421,6 +432,41 @@ pub(crate) fn open_document(path: &Path) -> std::io::Result<()> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn shell_path_wide_normalizes_forward_slashes() {
+        let wide = super::encode_shell_path_wide(
+            r"C:\Users\demo\AppData\Roaming\ziplyn/passwords.vault".encode_utf16(),
+        );
+        let expected: Vec<u16> = r"C:\Users\demo\AppData\Roaming\ziplyn\passwords.vault"
+            .encode_utf16()
+            .chain(std::iter::once(0))
+            .collect();
+        assert_eq!(wide, expected);
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn il_create_from_path_resolves_normalized_mixed_slash_path() {
+        use std::os::windows::ffi::OsStrExt;
+        use windows_sys::Win32::UI::Shell::{ILCreateFromPathW, ILFree};
+
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join("ziplyn")).unwrap();
+        let nested = dir.path().join("ziplyn").join("passwords.vault");
+        std::fs::write(&nested, b"ok").unwrap();
+        let mixed = dir.path().join("ziplyn/passwords.vault");
+
+        let wide = super::encode_shell_path_wide(mixed.as_os_str().encode_wide());
+        unsafe {
+            let pidl = ILCreateFromPathW(wide.as_ptr());
+            assert!(
+                !pidl.is_null(),
+                "ILCreateFromPathW failed for normalized path"
+            );
+            ILFree(pidl);
+        }
+    }
+
     #[test]
     fn runnable_entries_require_consent() {
         for name in [

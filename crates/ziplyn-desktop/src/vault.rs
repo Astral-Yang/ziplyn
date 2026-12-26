@@ -1370,7 +1370,8 @@ pub fn default_vault_path() -> io::Result<PathBuf> {
     let base = env("XDG_CONFIG_HOME").or_else(|| env("HOME").map(|p| p.join(".config")));
     Ok(base
         .ok_or_else(|| io::Error::other("Missing user configuration directory"))?
-        .join("ziplyn/passwords.vault"))
+        .join("ziplyn")
+        .join("passwords.vault"))
 }
 
 // ────────── Locked atomic file persistence ──────────
@@ -2353,6 +2354,16 @@ mod tests {
         let b2 = unique_backup_path(&orig);
         assert_ne!(b1, b2);
         assert_eq!(fs::read(&b1).unwrap(), b"first");
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn default_vault_path_uses_native_separators() {
+        let path = default_vault_path().unwrap();
+        assert!(
+            !path.as_os_str().to_string_lossy().contains('/'),
+            "expected backslash-only Windows vault path, got {path:?}"
+        );
     }
 
     #[cfg(target_os = "windows")]
