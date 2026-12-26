@@ -66,6 +66,8 @@ pub(crate) struct Integration {
     #[cfg(any(windows, test))]
     pub packaged: bool,
     #[cfg(windows)]
+    pub diagnostics: shell::windows::MenuDiagnostics,
+    #[cfg(windows)]
     pub last_assoc_report: Option<shell::windows::ApplyAssociationsReport>,
     #[cfg(any(windows, target_os = "macos", target_os = "linux"))]
     pub pending_assoc_notice: Option<AssocNotice>,
@@ -87,6 +89,8 @@ pub(crate) struct WorkerResult {
     unrevertable: Vec<&'static str>,
     #[cfg(windows)]
     packaged: bool,
+    #[cfg(windows)]
+    diagnostics: shell::windows::MenuDiagnostics,
     #[cfg(windows)]
     menu: Option<crate::menu::MenuPreferences>,
     #[cfg(windows)]
@@ -168,8 +172,9 @@ impl Integration {
                             .then(|| crate::menu::MenuPreferences::read(false).ok())
                             .flatten();
                         let prev_flat = prev.as_ref().is_some_and(|(p, _)| p.flat);
-                        let installed =
-                            !result.packaged && shell::status().is_ok_and(|s| s.installed);
+                        let installed = !result.packaged
+                            && !shell::windows::is_machine_install()
+                            && shell::status().is_ok_and(|s| s.installed);
                         let op = match prefs.save(zh, result.packaged) {
                             Ok(()) if installed && prev_flat != prefs.flat => {
                                 match shell::windows::install_localized(zh) {
@@ -242,6 +247,7 @@ impl Integration {
                 }
                 #[cfg(windows)]
                 {
+                    result.diagnostics = shell::windows::menu_diagnostics();
                     match crate::menu::MenuPreferences::load(result.packaged) {
                         Ok(prefs) => result.menu = Some(prefs),
                         Err(e) => {
@@ -254,7 +260,7 @@ impl Integration {
                             result.error.get_or_insert_with(|| e.to_string());
                         }
                     }
-                    if result.packaged {
+                    if result.packaged || result.diagnostics.machine_install {
                         result.registered = shell::windows::EXTENSIONS.to_vec();
                     } else {
                         match shell::windows::registered_extensions() {
@@ -315,6 +321,7 @@ impl Integration {
                     #[cfg(windows)]
                     {
                         self.packaged = result.packaged;
+                        self.diagnostics = result.diagnostics;
                         if let Some(prefs) = result.menu {
                             if self.pending_menu.is_none()
                                 && (self.menu == self.saved_menu
@@ -417,6 +424,8 @@ pub fn open_defaults() -> ziplark_core::Result<()> {
     use windows_sys::Win32::UI::Shell::ShellExecuteW;
     let target = if let Some(family) = ziplark_core::shell::windows::package_family() {
         format!("ms-settings:defaultapps?registeredAUMID={family}%21Ziplyn")
+    } else if ziplark_core::shell::windows::is_machine_install() {
+        "ms-settings:defaultapps?registeredAppMachine=Ziplyn".to_owned()
     } else if ziplark_core::shell::windows::registered_extensions()?.is_empty() {
         "ms-settings:defaultapps".to_owned()
     } else {

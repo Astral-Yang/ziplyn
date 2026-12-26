@@ -1,4 +1,4 @@
-//! Per-user Explorer verbs and application capabilities. Respects Windows UserChoice protection.
+//! Per-user Explorer verbs and application capabilities. Only NSIS owns machine registration.
 use super::{current_exe_string, Result, ShellStatus};
 use crate::{detect_by_extension, Format};
 use std::{
@@ -8,6 +8,12 @@ use windows_sys::Win32::UI::Shell::*;
 use winreg::{
     enums::{HKEY_CLASSES_ROOT, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, KEY_WRITE},
     RegKey,
+};
+
+#[path = "shell_windows_diagnostics.rs"]
+mod diagnostics;
+pub use diagnostics::{
+    is_machine_install, menu_diagnostics, MenuDiagnostics, MenuWarning, Registration,
 };
 
 // Only archive extensions, not every ZIP-based document the detector can inspect.
@@ -120,6 +126,15 @@ fn remove(path: &str, name: Option<&str>) -> io::Result<()> {
         other => other,
     }
 }
+fn remove_if_empty(path: &str) -> io::Result<()> {
+    let Ok(key) = root().open_subkey(path) else {
+        return Ok(());
+    };
+    if key.enum_keys().next().is_none() && key.enum_values().next().is_none() {
+        root().delete_subkey(path)?;
+    }
+    Ok(())
+}
 fn refresh() {
     // SHCNE_ASSOCCHANGED requires both item pointers to be null.
     unsafe {
@@ -182,10 +197,17 @@ fn explorer_prefers_flat() -> bool {
 
 fn remove_classic_menu(bin: &str) -> io::Result<()> {
     if owns_handler(bin)? {
-        if get(HANDLER, "")?.as_deref() == Some(CLASSIC_ID) {
-            remove(HANDLER, None)?;
+        if matches_class(get(HANDLER, "")?.as_deref()) {
+            remove(HANDLER, Some(""))?;
+            remove_if_empty(HANDLER)?;
         }
-        remove(CLASSIC_CLASS, None)?;
+        let server = format!(r"{CLASSIC_CLASS}\InprocServer32");
+        remove(&server, Some(""))?;
+        if get(&server, "ThreadingModel")?.is_some_and(|v| v.eq_ignore_ascii_case("Apartment")) {
+            remove(&server, Some("ThreadingModel"))?;
+        }
+        remove_if_empty(&server)?;
+        remove_if_empty(CLASSIC_CLASS)?;
     }
     Ok(())
 }
@@ -202,6 +224,9 @@ fn owns_handler(bin: &str) -> io::Result<bool> {
     let dll = menu_dll(bin)?;
     Ok(get(&format!(r"{CLASSIC_CLASS}\InprocServer32"), "")?
         .is_some_and(|v| v.eq_ignore_ascii_case(&dll)))
+}
+fn matches_class(id: Option<&str>) -> bool {
+    id.is_some_and(|v| v.eq_ignore_ascii_case(CLASSIC_ID))
 }
 fn write_menu(bin: &str) -> io::Result<()> {
     let dll = menu_dll(bin)?;
@@ -286,18 +311,23 @@ fn try_unregister_sparse_package(bin: &str) {
 const MSIX_PREFS: &str = r"Software\Ziplyn\MSIX";
 const HIDE_MENU: &str = "HideContextMenu";
 
-fn set_packaged_menu(visible: bool) -> Result<()> {
+const HIDE_MACHINE: &str = "HideMachineContextMenu";
+
+fn set_menu_visible(key: &str, name: &str, visible: bool) -> Result<()> {
     root()
-        .create_subkey(MSIX_PREFS)?
+        .create_subkey(key)?
         .0
-        .set_value(HIDE_MENU, &u32::from(!visible))?;
+        .set_value(name, &u32::from(!visible))?;
     refresh();
     Ok(())
 }
 
 pub fn install_localized(_zh: bool) -> Result<()> {
     if package_family().is_some() {
-        return set_packaged_menu(true);
+        return set_menu_visible(MSIX_PREFS, HIDE_MENU, true);
+    }
+    if is_machine_install() {
+        return set_menu_visible(EXPLORER_PREFS, HIDE_MACHINE, true);
     }
     let bin = current_exe_string()?;
     let flat = explorer_prefers_flat();
@@ -328,15 +358,13 @@ pub fn install() -> Result<()> {
 }
 pub fn uninstall() -> Result<()> {
     if package_family().is_some() {
-        return set_packaged_menu(false);
+        return set_menu_visible(MSIX_PREFS, HIDE_MENU, false);
+    }
+    if is_machine_install() {
+        return set_menu_visible(EXPLORER_PREFS, HIDE_MACHINE, false);
     }
     if let Ok(bin) = current_exe_string() {
-        if owns_handler(&bin)? {
-            if get(HANDLER, "")?.as_deref() == Some(CLASSIC_ID) {
-                remove(HANDLER, None)?;
-            }
-            remove(CLASSIC_CLASS, None)?;
-        }
+        remove_classic_menu(&bin)?;
         try_unregister_sparse_package(&bin);
     }
     remove(MENU, None)?;
@@ -345,10 +373,16 @@ pub fn uninstall() -> Result<()> {
     Ok(())
 }
 pub fn status() -> Result<ShellStatus> {
-    if package_family().is_some() {
+    let packaged = package_family().is_some();
+    if packaged || is_machine_install() {
+        let (key, name, platform) = if packaged {
+            (MSIX_PREFS, HIDE_MENU, "Windows Explorer (MSIX)")
+        } else {
+            (EXPLORER_PREFS, HIDE_MACHINE, "Windows Explorer (All users)")
+        };
         let installed = match root()
-            .open_subkey(MSIX_PREFS)
-            .and_then(|key| key.get_value::<u32, _>(HIDE_MENU))
+            .open_subkey(key)
+            .and_then(|key| key.get_value::<u32, _>(name))
         {
             Ok(flag) => flag != 1,
             Err(e) if e.kind() == io::ErrorKind::NotFound => true,
@@ -357,12 +391,12 @@ pub fn status() -> Result<ShellStatus> {
         return Ok(ShellStatus {
             supported: true,
             installed,
-            platform: "Windows Explorer (MSIX)",
+            platform,
             details: Vec::new(),
         });
     }
     let bin = current_exe_string()?;
-    let classic_installed = get(HANDLER, "")?.as_deref() == Some(CLASSIC_ID)
+    let classic_installed = matches_class(get(HANDLER, "")?.as_deref())
         && owns_handler(&bin)?
         && Path::new(&menu_dll(&bin)?).is_file();
     let sparse_installed = sparse_package_installed();
@@ -553,10 +587,10 @@ pub fn registered_extensions() -> Result<Vec<&'static str>> {
 /// Apply user-selected archive file associations without bypassing Windows UserChoice protection
 /// or overwriting other apps' associations.
 pub fn apply_associations(selected: &[&str]) -> Result<ApplyAssociationsReport> {
-    if package_family().is_some() {
+    if package_family().is_some() || is_machine_install() {
         return Err(io::Error::new(
             io::ErrorKind::Unsupported,
-            "MSIX file types are managed by Windows",
+            "File types are managed by Windows",
         )
         .into());
     }
@@ -638,7 +672,7 @@ pub fn apply_associations(selected: &[&str]) -> Result<ApplyAssociationsReport> 
 }
 
 pub fn register() -> Result<()> {
-    if package_family().is_some() {
+    if package_family().is_some() || is_machine_install() {
         return Ok(());
     }
     let bin = current_exe_string()?;
@@ -682,7 +716,7 @@ pub fn register() -> Result<()> {
     Ok(())
 }
 pub fn register_install() -> Result<()> {
-    if package_family().is_some() {
+    if package_family().is_some() || is_machine_install() {
         return Ok(());
     }
     register()?;
@@ -699,7 +733,7 @@ pub fn register_install() -> Result<()> {
     Ok(())
 }
 pub fn unregister() -> Result<()> {
-    if package_family().is_some() {
+    if package_family().is_some() || is_machine_install() {
         return Ok(());
     }
     let bin = current_exe_string()?;
@@ -760,17 +794,17 @@ pub fn unregister() -> Result<()> {
         }
     }
     remove(CAPS, None)?;
-    remove(EXPLORER_PREFS, None)?;
+    // Both scopes use the same per-user layout. The machine visibility flag
+    // belongs to the user even after a machine uninstall/reinstall.
+    if matches!(diagnostics::machine_directory(), Ok(None)) {
+        remove(EXPLORER_PREFS, Some("MenuPreferences"))?;
+        remove_if_empty(EXPLORER_PREFS)?;
+    }
     let _ = remove(r"Software\Ziplyn", Some(ASSOC_CONFIGURED));
     // MSI removes its shortcut marker before this action. Keep any user data.
-    let parent = r"Software\Ziplyn";
-    if let Ok(key) = root().open_subkey(parent) {
-        if key.enum_keys().next().is_none() && key.enum_values().next().is_none() {
-            root().delete_subkey(parent)?;
-        }
-    }
     remove(APP, None)?;
     remove(r"Software\Classes\Ziplyn.Archive", None)?;
+    remove_if_empty(r"Software\Ziplyn")?;
     refresh();
     Ok(())
 }
@@ -807,6 +841,15 @@ fn is_handler(
         }
         return progid.or(app_id).or(exe).map(|_| false);
     }
+    // HKCU and HKLM use the same ProgIDs. The resolved executable identifies
+    // which copy will actually open a file when both are registered.
+    if let Some(path) = exe.filter(|path| !path.is_empty()) {
+        return Some(
+            path.trim_matches('"')
+                .trim_start_matches(r"\\?\")
+                .eq_ignore_ascii_case(bin.trim_start_matches(r"\\?\")),
+        );
+    }
     if let Some(id) = progid {
         if id.eq_ignore_ascii_case("Ziplyn.Archive")
             || id
@@ -819,13 +862,6 @@ fn is_handler(
         {
             return Some(true);
         }
-    }
-    if let Some(path) = exe {
-        return Some(
-            path.trim_matches('"')
-                .trim_start_matches(r"\\?\")
-                .eq_ignore_ascii_case(bin.trim_start_matches(r"\\?\")),
-        );
     }
     progid.or(app_id).map(|_| false)
 }
@@ -882,6 +918,16 @@ pub fn defaults() -> Result<Vec<(&'static str, Option<bool>)>> {
 #[test]
 fn effective_handler_recognizes_packaged_and_classic_registrations() {
     let bin = r"C:\Ziplyn\ziplyn.exe";
+    assert_eq!(
+        is_handler(
+            Some("Ziplyn.zip"),
+            None,
+            Some(r"C:\Program Files\Ziplyn\ziplyn.exe"),
+            bin,
+            false
+        ),
+        Some(false)
+    );
     assert_eq!(
         is_handler(
             Some("AppX123"),

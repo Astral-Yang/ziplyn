@@ -1,5 +1,5 @@
 ; Ziplyn Windows NSIS installer (zero WebView2 / zero VC++ redistributable).
-; Invoke with: makensis /DVERSION=1.0.0 /DBIN_PATH=target\x86_64-pc-windows-msvc\release\ziplyn.exe /DOUT_FILE=dist\Ziplyn-1.0.0-x64-setup.exe packaging\windows\ziplyn.nsi
+; Invoke with: makensis /DVERSION=1.0.0 /DBIN_PATH=target\x86_64-pc-windows-msvc\release\ziplyn.exe /DDLL_PATH=target\x86_64-pc-windows-msvc\release\ziplyn_shell_ext.dll /DOUT_FILE=dist\Ziplyn-1.0.0-x64-setup.exe packaging\windows\ziplyn.nsi
 
 !include "MUI2.nsh"
 !define MUI_ICON "..\icons\icon.ico"
@@ -22,7 +22,13 @@ RequestExecutionLevel user
 Unicode true
 SetCompressor /SOLID lzma
 
+!ifndef DLL_PATH
+  !define DLL_PATH "..\..\target\x86_64-pc-windows-msvc\release\ziplyn_shell_ext.dll"
+!endif
+
 !insertmacro MUI_PAGE_WELCOME
+Page custom ChooseScope SaveScope
+!define MUI_PAGE_CUSTOMFUNCTION_PRE DirectoryPre
 !insertmacro MUI_PAGE_DIRECTORY
 !insertmacro MUI_PAGE_INSTFILES
 !insertmacro MUI_PAGE_FINISH
@@ -30,87 +36,222 @@ SetCompressor /SOLID lzma
 !insertmacro MUI_UNPAGE_INSTFILES
 !insertmacro MUI_LANGUAGE "English"
 !insertmacro MUI_LANGUAGE "SimpChinese"
+!include /CHARSET=UTF8 "scope.nsh"
+!include "machine.nsh"
+
+; Only names actually used by this and previous Ziplyn installers. A custom
+; directory can contain unrelated files with the same prefix.
+!macro CleanDllBackups flags
+  Delete ${flags} "$INSTDIR\ziplyn_shell_ext.dll.old"
+  Delete ${flags} "$INSTDIR\ziplyn_shell_ext.uninstall.old"
+  StrCpy $3 0
+  ${Do}
+    Delete ${flags} "$INSTDIR\ziplyn_shell_ext.$3.old"
+    IntOp $3 $3 + 1
+  ${LoopUntil} $3 > 10
+!macroend
 
 Section "Ziplyn"
-  SetOutPath "$INSTDIR"
-  File "${BIN_PATH}"
-!ifdef DLL_PATH
-  Delete "$INSTDIR\ziplyn_shell_ext*.old"
+  ${If} $Scope == "AllUsers"
+    StrCpy $INSTDIR "${MACHINE_DIR}"
+    ; Give the interactive parent a chance to explain conflicts. The elevated
+    ; child always repeats this check against its own 64-bit registry view.
+    Call CheckMachineOwnership
+    IfErrors conflict
+    System::Call 'shell32::IsUserAnAdmin() i .r0'
+    ${If} $0 != 1
+      StrCmp $MachineChild 1 failed
+      Call RunMachineSetup
+      IfErrors failed
+      Goto done
+    ${EndIf}
+    SetShellVarContext all
+    ; Ignore /D and all user-controlled locations on the privileged path.
+    ReadRegStr $0 HKLM "${ARP}" "InstallLocation"
+    ${If} $0 != ""
+      StrCmp $0 $INSTDIR 0 failed
+      ReadRegStr $0 HKLM "${ARP}" "InstallScope"
+      StrCmp $0 "AllUsers" 0 failed
+      CreateDirectory "$INSTDIR"
+    ${Else}
+      ; Do not take over a pre-existing, potentially writable folder.
+      System::Call 'kernel32::CreateDirectoryW(w "$INSTDIR", p 0) i.r0'
+      StrCmp $0 0 failed
+    ${EndIf}
+    System::Call 'kernel32::GetFileAttributesW(w "$INSTDIR") i.r0'
+    IntOp $0 $0 & 0x400
+    StrCmp $0 0 0 failed
+    ; Persist scope before extraction so a failed first install is repairable.
+    ClearErrors
+    WriteRegStr HKLM "${ARP}" "InstallLocation" "$INSTDIR"
+    WriteRegStr HKLM "${ARP}" "InstallScope" "$Scope"
+    IfErrors failed
+  ${Else}
+    !insertmacro CheckPersonalToken
+    System::Call 'kernel32::GetFullPathNameW(w "$INSTDIR", i ${NSIS_MAX_STRLEN}, w .r0, p 0) i.r1'
+    IntCmp $1 ${NSIS_MAX_STRLEN} failed +1 failed
+    StrCmp $1 0 failed
+    StrCpy $INSTDIR $0
+    StrCmp $INSTDIR "" failed
+    ${GetRoot} "$INSTDIR" $0
+    StrCmp $INSTDIR "$0\" failed
+    StrCmp $INSTDIR "$0" failed
+    StrCmp $INSTDIR "${MACHINE_DIR}" failed
+  ${EndIf}
+
+  ; Stage both binaries before changing either live file. Explorer can hold
+  ; the old DLL open across an upgrade. Never schedule the live name for deletion.
   ClearErrors
+  SetOutPath "$INSTDIR"
+  IfErrors failed
+  Delete "$INSTDIR\ziplyn.exe.new"
+  Delete "$INSTDIR\ziplyn_shell_ext.dll.new"
+  IfFileExists "$INSTDIR\ziplyn.exe.new" failed
+  IfFileExists "$INSTDIR\ziplyn_shell_ext.dll.new" failed
+  ClearErrors
+  SetOverwrite try
+  File "/oname=ziplyn.exe.new" "${BIN_PATH}"
+  File "/oname=ziplyn_shell_ext.dll.new" "${DLL_PATH}"
+  IfErrors failed
+  IfFileExists "$INSTDIR\ziplyn.exe.new" 0 failed
+  IfFileExists "$INSTDIR\ziplyn_shell_ext.dll.new" 0 failed
+  SetOverwrite on
+  !insertmacro CleanDllBackups ""
+  StrCpy $1 0
+  StrCpy $2 ""
   IfFileExists "$INSTDIR\ziplyn_shell_ext.dll" 0 dll_ready
-    Delete "$INSTDIR\ziplyn_shell_ext.dll"
-    IfFileExists "$INSTDIR\ziplyn_shell_ext.dll" 0 dll_ready
-    Rename "$INSTDIR\ziplyn_shell_ext.dll" "$INSTDIR\ziplyn_shell_ext.dll.old"
-    IfFileExists "$INSTDIR\ziplyn_shell_ext.dll" 0 dll_moved
-      StrCpy $1 1
-      dll_rename_loop:
-        Rename "$INSTDIR\ziplyn_shell_ext.dll" "$INSTDIR\ziplyn_shell_ext.$1.old"
-        IfFileExists "$INSTDIR\ziplyn_shell_ext.dll" 0 dll_moved_numbered
-        IntOp $1 $1 + 1
-        IntCmp $1 10 dll_rename_loop dll_rename_loop dll_ready
-      dll_moved_numbered:
-      Delete /REBOOTOK "$INSTDIR\ziplyn_shell_ext.$1.old"
-      Goto dll_ready
-    dll_moved:
-    Delete /REBOOTOK "$INSTDIR\ziplyn_shell_ext.dll.old"
+  dll_rename_loop:
+    StrCpy $2 "$INSTDIR\ziplyn_shell_ext.$1.old"
+    ClearErrors
+    Rename "$INSTDIR\ziplyn_shell_ext.dll" "$2"
+    IfErrors 0 dll_ready
+    IntOp $1 $1 + 1
+    IntCmp $1 10 failed dll_rename_loop failed
   dll_ready:
   ClearErrors
-  File "/oname=ziplyn_shell_ext.dll" "${DLL_PATH}"
-!endif
+  Rename "$INSTDIR\ziplyn_shell_ext.dll.new" "$INSTDIR\ziplyn_shell_ext.dll"
+  IfErrors rollback
+  System::Call 'kernel32::MoveFileExW(w "$INSTDIR\ziplyn.exe.new", w "$INSTDIR\ziplyn.exe", i 1) i.r0'
+  StrCmp $0 0 restore_dll
+  ${If} $2 != ""
+    Delete "$2"
+  ${EndIf}
 !ifdef SPARSE_MSIX_PATH
-  File "/oname=ZiplynShell.msix" "${SPARSE_MSIX_PATH}"
+  ${If} $Scope == "CurrentUser"
+    File "/oname=ZiplynShell.msix" "${SPARSE_MSIX_PATH}"
+  ${EndIf}
 !endif
   File "..\..\LICENSE"
   File "..\..\NOTICE"
   File "..\..\THIRD_PARTY_LICENSES.md"
 
+  ClearErrors
+  WriteUninstaller "$INSTDIR\Uninstall.exe"
+  IfErrors failed
+  WriteRegStr SHCTX "${ARP}" "InstallLocation" "$INSTDIR"
+  WriteRegStr SHCTX "${ARP}" "InstallScope" "$Scope"
+  WriteRegStr SHCTX "${ARP}" "DisplayName" "Ziplyn"
+  WriteRegStr SHCTX "${ARP}" "DisplayVersion" "${VERSION}"
+  WriteRegStr SHCTX "${ARP}" "Publisher" "Ziplyn"
+  WriteRegStr SHCTX "${ARP}" "DisplayIcon" "$INSTDIR\ziplyn.exe"
+  WriteRegStr SHCTX "${ARP}" "UninstallString" '"$INSTDIR\Uninstall.exe"'
+  IfErrors failed
   CreateDirectory "$SMPROGRAMS\Ziplyn"
   CreateShortcut "$SMPROGRAMS\Ziplyn\Ziplyn.lnk" "$INSTDIR\ziplyn.exe"
   CreateShortcut "$SMPROGRAMS\Ziplyn\Uninstall Ziplyn.lnk" "$INSTDIR\Uninstall.exe"
+  IfErrors failed
 
-  ClearErrors
-  ExecWait '"$INSTDIR\ziplyn.exe" --register' $0
-  IfErrors registrationFailed
-  StrCmp $0 0 registered
-  registrationFailed:
-    MessageBox MB_ICONSTOP "Ziplyn could not register Windows file types." /SD IDOK
+  ${If} $Scope == "AllUsers"
+    Call RegisterMachine
+    IfErrors failed
+    System::Call 'shell32::SHChangeNotify(i 0x8000000, i 0, p 0, p 0)'
+  ${Else}
+    ClearErrors
+    ExecWait '"$INSTDIR\ziplyn.exe" --register' $0
+    IfErrors failed
+    StrCmp $0 0 0 failed
+  ${EndIf}
+  Goto done
+  restore_dll:
+    Delete "$INSTDIR\ziplyn_shell_ext.dll"
+  rollback:
+    StrCmp $2 "" failed
+    Rename "$2" "$INSTDIR\ziplyn_shell_ext.dll"
+    Goto failed
+  conflict:
+    MessageBox MB_ICONSTOP "$(Conflict)" /SD IDOK
     SetErrorLevel 1
-  registered:
-
-  ; Add/Remove Programs metadata
-  WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\Ziplyn" "DisplayName" "Ziplyn"
-  WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\Ziplyn" "DisplayVersion" "${VERSION}"
-  WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\Ziplyn" "Publisher" "Ziplyn"
-  WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\Ziplyn" "DisplayIcon" "$INSTDIR\ziplyn.exe"
-  WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\Ziplyn" "UninstallString" '"$INSTDIR\Uninstall.exe"'
-  WriteUninstaller "$INSTDIR\Uninstall.exe"
+    Abort
+  failed:
+    MessageBox MB_ICONSTOP "$(Failed)" /SD IDOK
+    SetErrorLevel 1
+    Abort
+  done:
 SectionEnd
 
 Section "Uninstall"
-  StrCpy $1 "--unregister"
-  IfSilent +2
-  StrCpy $1 "--unregister-interactive"
+  ; Fail before unregistering if the application is busy or the extension
+  ; cannot be moved. Keep the uninstall record and original names for retry.
+  IfFileExists "$INSTDIR\ziplyn.exe" 0 check_dll
+  System::Call 'kernel32::CreateFileW(w "$INSTDIR\ziplyn.exe", i 0x10000, i 7, p 0, i 3, i 0, p 0) p.r0'
+  StrCmp $0 -1 failed
+  System::Call 'kernel32::CloseHandle(p r0)'
+  check_dll:
+  StrCpy $2 ""
+  IfFileExists "$INSTDIR\ziplyn_shell_ext.dll" 0 unregister
+  Delete "$INSTDIR\ziplyn_shell_ext.uninstall.old"
   ClearErrors
-  ExecWait '"$INSTDIR\ziplyn.exe" $1' $0
+  Rename "$INSTDIR\ziplyn_shell_ext.dll" "$INSTDIR\ziplyn_shell_ext.uninstall.old"
   IfErrors failed
-  StrCmp $0 0 cleaned
-  failed:
-    SetErrorLevel 1
-    Abort "Cannot remove Ziplyn integration."
-  cleaned:
+  StrCpy $2 "$INSTDIR\ziplyn_shell_ext.uninstall.old"
+  unregister:
+  ${If} $Scope == "AllUsers"
+    Call un.UnregisterMachine
+    IfErrors restore
+    System::Call 'shell32::SHChangeNotify(i 0x8000000, i 0, p 0, p 0)'
+  ${Else}
+    StrCpy $1 "--unregister"
+    IfSilent +2
+    StrCpy $1 "--unregister-interactive"
+    ClearErrors
+    ExecWait '"$INSTDIR\ziplyn.exe" $1' $0
+    IfErrors restore
+    StrCmp $0 0 0 restore
+    ReadRegStr $0 HKLM "${SERVER}" ""
+    ${If} $0 == "$INSTDIR\ziplyn_shell_ext.dll"
+      MessageBox MB_ICONEXCLAMATION "$(Residue)" /SD IDOK
+    ${EndIf}
+  ${EndIf}
   Delete "$INSTDIR\ziplyn.exe"
-  Delete /REBOOTOK "$INSTDIR\ziplyn_shell_ext.dll"
-  Delete /REBOOTOK "$INSTDIR\ziplyn_shell_ext*.old"
-  Delete "$INSTDIR\ZiplynShell.msix"
+  IfFileExists "$INSTDIR\ziplyn.exe" restore
+  Delete "$INSTDIR\ziplyn.exe.new"
+  Delete "$INSTDIR\ziplyn_shell_ext.dll.new"
+  ${If} $Scope == "AllUsers"
+    !insertmacro CleanDllBackups "/REBOOTOK"
+  ${Else}
+    Delete "$INSTDIR\ZiplynShell.msix"
+    !insertmacro CleanDllBackups ""
+  ${EndIf}
   Delete "$INSTDIR\LICENSE"
   Delete "$INSTDIR\NOTICE"
   Delete "$INSTDIR\THIRD_PARTY_LICENSES.md"
   Delete "$INSTDIR\Uninstall.exe"
-  RMDir /REBOOTOK "$INSTDIR"
-
+  ${If} $Scope == "AllUsers"
+    RMDir /REBOOTOK "$INSTDIR"
+  ${Else}
+    RMDir "$INSTDIR"
+  ${EndIf}
   Delete "$SMPROGRAMS\Ziplyn\Ziplyn.lnk"
   Delete "$SMPROGRAMS\Ziplyn\Uninstall Ziplyn.lnk"
   RMDir "$SMPROGRAMS\Ziplyn"
-
-  DeleteRegKey HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\Ziplyn"
+  DeleteRegKey SHCTX "${ARP}"
+  Goto done
+  restore:
+    StrCmp $2 "" failed
+    Rename "$2" "$INSTDIR\ziplyn_shell_ext.dll"
+  failed:
+    MessageBox MB_ICONSTOP "$(UnFailed)" /SD IDOK
+    SetErrorLevel 1
+    Abort
+  done:
 SectionEnd

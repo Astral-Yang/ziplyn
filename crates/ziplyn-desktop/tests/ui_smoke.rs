@@ -755,7 +755,7 @@ fn explorer_menu_switch_is_package_only() {
     }
     assert_eq!(
         harness.find(Role::Switch, label).is_some(),
-        family.is_some()
+        family.is_some() || shell::windows::is_machine_install()
     );
     if family
         .as_deref()

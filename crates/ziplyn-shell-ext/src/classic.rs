@@ -470,6 +470,10 @@ impl IContextMenu_Impl for ClassicMenu_Impl {
         if flags & CMF_DEFAULTONLY != 0 {
             return S_OK;
         }
+        // A machine registration belongs to the installer. Users only hide their own menu.
+        if machine_menu_hidden() {
+            return S_OK;
+        }
         match self.populate(menu, index, first, last) {
             Ok(count) => HRESULT(count as i32),
             Err(e) => e.code(),

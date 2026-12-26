@@ -63,6 +63,14 @@ A fast, minimal, cross-platform native desktop archive manager built in pure Rus
 
 ---
 
+### Windows EXE installation scope and context menu
+
+- New installations default to **Only for me** without elevation. Install your personal menu in Ziplyn's context menu settings. On Windows 11, look under **Show more options** for the classic menu.
+- **For all users** requires administrator rights and uses a fixed `Program Files\Ziplyn` directory. It registers the classic menu without Sparse MSIX. Each user can hide the menu and choose default apps in Windows Settings independently.
+- Upgrades retain the existing scope and directory. Uninstall before switching scope. For silent installation use `/S` with optional `/CurrentUser` or `/AllUsers`. Silent all-users installation and removal also require administrator rights. MSI remains per-user.
+- Start personal setup or removal normally, without **Run as administrator**. If both EXE installation scopes already exist, choose which copy to upgrade. The default is your personal copy. If setup reports a conflicting machine registration, ask an administrator to review the existing installation. Setup preserves registrations pointing to another copy.
+- “Registered” confirms configuration only. Check the settings page for policy warnings if the menu is missing. With UAC disabled, Explorer running as administrator can ignore per-user COM registrations. Restore UAC and restart Windows or use the all-users installer option. Avoid registering DLLs from a user profile in HKLM. Per-user removal leaves manual machine registrations untouched.
+
 ## CLI & MCP Server
 
 Ziplyn ships the full CLI (`ziplark`) and MCP server (`ziplark-mcp`) built atop `ziplark-core`:

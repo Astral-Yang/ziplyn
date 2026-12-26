@@ -19,6 +19,42 @@ const HASH_ALGO_OPTIONS: [(HashAlgorithm, &str); 3] = [
     (HashAlgorithm::Crc32, "CRC32"),
 ];
 
+#[cfg(windows)]
+fn menu_diagnostics(ui: &mut Ui<'_>, d: &ziplark_core::shell::windows::MenuDiagnostics, zh: bool) {
+    use ziplark_core::shell::windows::{MenuWarning::*, Registration};
+    let mut note = |cn: &str, en: &str| {
+        ui.text(if zh { cn } else { en }).text_sm();
+    };
+    if d.machine_install {
+        note(
+            "所有用户版 · 仅更改你的菜单显示偏好。",
+            "All users · This switch only affects your account.",
+        );
+    } else if d.machine == Registration::ThisCopy {
+        note(
+            "检测到计算机级注册。移除个人菜单不会删除它。",
+            "Machine registration detected. Removing your menu leaves it in place.",
+        );
+    }
+    for warning in &d.warnings {
+        match warning {
+            UacDisabled => note("UAC 已关闭，Windows 可能忽略个人菜单。建议恢复 UAC 并重启计算机。",
+                "With UAC off, Windows may ignore your per-user menu. Enable UAC and restart Windows."),
+            ApprovalRequired => note("系统策略限制扩展，未找到批准记录。请联系管理员。",
+                "Extension approval may be required. No approval found. Contact your administrator."),
+            Blocked => note("发现 Windows 对经典菜单扩展的阻止记录。请联系管理员。",
+                "Windows lists the classic menu extension as blocked. Contact your administrator."),
+            Conflict => note("经典菜单指向另一份 Ziplyn，请检查安装路径。",
+                "The classic menu points to another copy of Ziplyn. Check the installation path."),
+            Incomplete => note("经典菜单注册不完整或 DLL 缺失。请修复对应的安装。",
+                "The classic registration is incomplete or its DLL is missing. Repair the affected installation."),
+            MachineInProfile => note("计算机级扩展指向用户目录，存在安全风险。请联系管理员。",
+                "The machine extension points inside your profile. Ask an administrator to review this security risk."),
+            Unknown => note("部分经典菜单配置无法读取，未能完成检查。", "Some classic menu settings could not be checked."),
+        }
+    }
+}
+
 pub fn render_overlays(app: &mut ZiplynApp, ui: &mut Ui<'_>) {
     open_pending_overlays(app, ui);
     render_settings_sheet(app, ui);
@@ -890,7 +926,7 @@ fn render_settings_sheet(app: &mut ZiplynApp, ui: &mut Ui<'_>) {
                             ui.column().w_fill().gap(10).children(|ui| {
                                         ui.text(lbl_shell).font_medium().text_sm();
                                         #[cfg(windows)]
-                                        let managed = app.integration.packaged;
+                                        let managed = app.integration.packaged || app.integration.diagnostics.machine_install;
                                         #[cfg(not(windows))]
                                         let managed = false;
                                         if managed {
@@ -936,7 +972,26 @@ fn render_settings_sheet(app: &mut ZiplynApp, ui: &mut Ui<'_>) {
                                                     };
                                                     ui.text(label).text_sm();
                                                     ui.spacer();
-                                                    ui.badge(if *installed { lbl_enabled } else { lbl_off });
+                                                    let badge = if *installed { lbl_enabled } else { lbl_off };
+                                                    #[cfg(windows)]
+                                                    let badge = match (item.as_str(), *installed, zh) {
+                                                        ("Ziplyn (IContextMenu)", _, _) => {
+                                                            use ziplark_core::shell::windows::Registration::*;
+                                                            let d = &app.integration.diagnostics;
+                                                            match d.user {
+                                                                Incomplete => text("注册异常", "Incomplete"),
+                                                                Unknown => text("无法确认", "Unknown"),
+                                                                OtherCopy => text("其他版本", "Another copy"),
+                                                                ThisCopy if !d.warnings.is_empty() => text("可能受限", "May be restricted"),
+                                                                ThisCopy => text("已注册", "Registered"),
+                                                                Absent if d.machine == ThisCopy => text("计算机级", "All users"),
+                                                                Absent => text("未注册", "Not registered"),
+                                                            }
+                                                        }
+                                                        ("Ziplyn (Modern)" | "Ziplyn (legacy)", true, _) => text("已注册", "Registered"),
+                                                        _ => badge,
+                                                    };
+                                                    ui.badge(badge);
                                                 });
                                             }
                                             if st.supported {
@@ -950,6 +1005,8 @@ fn render_settings_sheet(app: &mut ZiplynApp, ui: &mut Ui<'_>) {
                                                 });
                                             }
                                         }
+                                        #[cfg(windows)]
+                                        menu_diagnostics(ui, &app.integration.diagnostics, zh);
                                     });
 
                             #[cfg(windows)]
@@ -1040,7 +1097,7 @@ fn render_file_associations(
     let (all_exts, common_exts, packaged, show_default_markers) = (
         ziplark_core::shell::windows::EXTENSIONS.to_vec(),
         ziplark_core::shell::windows::COMMON_EXTENSIONS,
-        app.integration.packaged,
+        app.integration.packaged || app.integration.diagnostics.machine_install,
         true,
     );
     #[cfg(target_os = "macos")]
@@ -1097,8 +1154,8 @@ fn render_file_associations(
 
         #[cfg(windows)]
         let hint = match (packaged, zh) {
-            (true, true) => "MSIX 版由 Windows 管理文件关联，请在系统设置中勾选默认格式。",
-            (true, false) => "Windows manages MSIX file types. Choose defaults in Windows Settings.",
+            (true, true) => "文件关联由 Windows 管理，请在系统设置中选择你的默认格式。",
+            (true, false) => "Windows manages file types. Choose your defaults in Windows Settings.",
             (false, true) => "勾选格式并点击“应用注册”：尚未关联的格式会直接设为默认；已有默认程序的格式需在 Windows 设置中确认。",
             (false, false) => "Select formats and click Apply: unclaimed types become default immediately; protected types need confirmation in Windows Settings.",
         };
@@ -2790,9 +2847,21 @@ mod association_tests {
 
     #[cfg(windows)]
     #[test]
+    fn machine_panel_is_read_only_and_links_to_system_defaults() {
+        managed_association_panel(false);
+    }
+
+    #[cfg(windows)]
+    #[test]
     fn msix_panel_is_read_only_and_links_to_system_defaults() {
+        managed_association_panel(true);
+    }
+
+    #[cfg(windows)]
+    fn managed_association_panel(packaged: bool) {
         let mut panel = Panel::default();
-        panel.app.integration.packaged = true;
+        panel.app.integration.packaged = packaged;
+        panel.app.integration.diagnostics.machine_install = !packaged;
         panel.app.integration.defaults = vec![(".zip", Some(true)), (".rar", Some(false))];
         let mut harness = Harness::new(panel);
         assert!(harness.all(Role::CheckBox).is_empty());

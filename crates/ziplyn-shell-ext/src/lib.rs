@@ -125,6 +125,33 @@ mod win_com {
         Some(exe_path.to_string_lossy().into_owned())
     }
 
+    fn machine_menu_hidden() -> bool {
+        use winreg::{
+            enums::{HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE},
+            RegKey,
+        };
+        if !RegKey::predef(HKEY_CURRENT_USER)
+            .open_subkey(r"Software\Ziplyn\Explorer")
+            .and_then(|k| k.get_value::<u32, _>("HideMachineContextMenu"))
+            .is_ok_and(|v| v == 1)
+        {
+            return false;
+        }
+        let Ok(key) = RegKey::predef(HKEY_LOCAL_MACHINE)
+            .open_subkey(r"Software\Microsoft\Windows\CurrentVersion\Uninstall\Ziplyn")
+        else {
+            return false;
+        };
+        key.get_value::<String, _>("InstallScope")
+            .is_ok_and(|v| v == "AllUsers")
+            && key
+                .get_value::<String, _>("InstallLocation")
+                .is_ok_and(|dir| {
+                    resolve_ziplyn_exe()
+                        .is_some_and(|exe| exe.eq_ignore_ascii_case(&format!(r"{dir}\ziplyn.exe")))
+                })
+    }
+
     fn selection(array: &IShellItemArray) -> windows_core::Result<Vec<(String, bool)>> {
         let count = unsafe { array.GetCount()? };
         let mut out = Vec::new();
