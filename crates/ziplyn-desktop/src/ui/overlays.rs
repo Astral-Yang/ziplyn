@@ -3174,13 +3174,11 @@ mod association_tests {
 
         // While restarting Explorer, button shows "正在重启…" and menu editor does NOT show "正在保存…".
         let (_tx, rx) = std::sync::mpsc::channel();
-        h.app.app.integration.pending = Some(rx);
-        h.app.app.integration.pending_op = Some(crate::integration::PendingOp::RestartExplorer);
+        h.app.app.integration.pending = Some((crate::integration::PendingOp::RestartExplorer, rx));
         h.frame();
         assert!(h.find(Role::Button, "正在重启…").is_some());
         assert!(h.find(Role::Label, "正在保存…").is_none());
         h.app.app.integration.pending = None;
-        h.app.app.integration.pending_op = None;
         drop(_tx);
         h.frame();
 

@@ -733,7 +733,7 @@ impl TaskRunner {
                     limits: ExtractLimits::default(),
                 };
                 let mut on_progress = make_progress_cb(id, &cancel, &tx, &waker);
-                core_extract(&req.archive, &opts, Some(&mut on_progress))
+                extract_request(&req.archive, &opts, &mut on_progress, &cancel)
             });
 
             let event = match outcome {
@@ -870,8 +870,15 @@ impl TaskRunner {
     }
 
     pub fn spawn_create(&mut self, req: CreateRequest) -> ActiveTask {
-        let (task, cancel, tx, waker) =
-            self.alloc_task(TaskKind::Create, TaskKind::Create.default_label());
+        self.spawn_create_with_label(req, TaskKind::Create.default_label())
+    }
+
+    pub(crate) fn spawn_create_with_label(
+        &mut self,
+        req: CreateRequest,
+        label: &str,
+    ) -> ActiveTask {
+        let (task, cancel, tx, waker) = self.alloc_task(TaskKind::Create, label);
         let id = task.id;
 
         thread::spawn(move || {
@@ -1467,6 +1474,21 @@ impl TaskRunner {
     }
 }
 
+fn extract_request(
+    path: &Path,
+    opts: &ExtractOptions,
+    progress: ziplark_core::ProgressFn<'_>,
+    cancel: &AtomicBool,
+) -> ziplark_core::Result<ExtractReport> {
+    if opts.smart && opts.include.is_empty() {
+        // Preserve extract's format check before creating staging directories.
+        ziplark_core::detect(path)
+            .ok_or_else(|| Error::UnsupportedFormat(Some(path.to_owned())))?;
+        return ziplark_core::extract_smart_with_cancel(path, opts, Some(progress), cancel);
+    }
+    core_extract(path, opts, Some(progress))
+}
+
 pub(crate) fn make_progress_cb<'a>(
     id: u64,
     cancel: &'a AtomicBool,
@@ -1557,6 +1579,40 @@ mod tests {
             writer.write_all(&payload).unwrap();
         }
         writer.finish().unwrap();
+    }
+
+    #[test]
+    fn smart_cancel_after_last_progress_prevents_publication() {
+        let dir = tempfile::tempdir().unwrap();
+        let archive = dir.path().join("one.zip");
+        make_test_zip(&archive, 1, 16);
+        let opts = ExtractOptions {
+            dest: dir.path().join("out"),
+            smart: true,
+            include: vec![],
+            match_mode: MatchMode::Auto,
+            password: None,
+            encoding: None,
+            overwrite: false,
+            keep_broken: false,
+            limits: ExtractLimits::default(),
+        };
+        let cancel = AtomicBool::new(false);
+        let mut calls = 0;
+        let result = extract_request(
+            &archive,
+            &opts,
+            &mut |_| {
+                calls += 1;
+                cancel.store(true, Ordering::Relaxed);
+                true
+            },
+            &cancel,
+        );
+        assert_eq!(calls, 1);
+        assert!(matches!(result, Err(Error::Cancelled)));
+        assert!(!opts.dest.exists());
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
     }
 
     #[test]

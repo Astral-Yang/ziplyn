@@ -323,7 +323,8 @@ impl RemoveOptions {
 pub struct ConvertOptions {
     /// Password for unlocking the source archive, if encrypted.
     pub read_password: Option<String>,
-    /// Options for creating the destination archive.
+    /// Options for creating the destination archive. Conversion writes one file,
+    /// so use `None` or `Some(0)` for `split_size`. Use [`create`] for split output.
     pub create: CreateOptions,
 }
 
@@ -1197,54 +1198,82 @@ pub fn add(
     // For 7z and tar variants: unpack existing entries into a clean temporary
     // staging directory, overlay `inputs`, and re-pack atomically (or overwrite
     // in place when running inside a sandbox without parent-dir write access).
-    let stage = std::env::temp_dir().join(format!(
-        "ziplark-add-{}-{}",
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_nanos())
-            .unwrap_or(0)
-    ));
-    std::fs::create_dir_all(&stage)?;
+    let stage = unpack_stage("ziplark-add-", archive, opts.password.clone(), None)?;
 
-    let result = (|| -> Result<CreateReport> {
-        let mut ex_opts = ExtractOptions::new(&stage);
-        ex_opts.overwrite = true;
-        ex_opts.password = opts.password.clone();
-        extract(archive, &ex_opts, None)?;
+    // Copy each new input into `stage/<file_name>`.
+    for input in inputs {
+        let name = input
+            .file_name()
+            .ok_or_else(|| Error::other(format!("invalid input path: {}", input.display())))?;
+        let dst = stage.path().join(name);
+        copy_tree(input, &dst)?;
+    }
 
-        // Copy each new input into `stage/<file_name>`.
-        for input in inputs {
-            let name = input
-                .file_name()
-                .ok_or_else(|| Error::other(format!("invalid input path: {}", input.display())))?;
-            let dst = stage.join(name);
-            copy_tree(input, &dst)?;
-        }
-
-        let mut merged_inputs = Vec::new();
-        for entry in std::fs::read_dir(&stage)? {
-            let entry = entry?;
-            merged_inputs.push(entry.path());
-        }
-        merged_inputs.sort();
-
-        let (tmp_archive, tmp_file) = formats::zip::create_temp_for(archive, "add.tmp")?;
-        drop(tmp_file);
-        let create_opts = CreateOptions {
+    let mut rep = repack_stage(
+        stage.path(),
+        archive,
+        "add.tmp",
+        &CreateOptions {
             format: fmt,
             level: opts.level,
             password: opts.password.clone(),
             split_size: None,
-        };
-        let mut rep = create(&tmp_archive, &merged_inputs, &create_opts, Some(progress))?;
-        formats::zip::replace_archive_file(&tmp_archive, archive)?;
-        rep.output = archive.to_path_buf();
-        Ok(rep)
-    })();
+        },
+        progress,
+    )?;
+    rep.output = archive.to_path_buf();
+    Ok(rep)
+}
 
-    let _ = std::fs::remove_dir_all(&stage);
-    result
+fn unpack_stage(
+    prefix: &str,
+    archive: &Path,
+    password: Option<String>,
+    progress: Option<ProgressFn<'_>>,
+) -> Result<tempfile::TempDir> {
+    let mut builder = tempfile::Builder::new();
+    builder.prefix(prefix);
+    let stage = match builder.tempdir() {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            // The previous create_dir_all also created a missing temp root.
+            std::fs::create_dir_all(std::env::temp_dir())?;
+            builder.tempdir()?
+        }
+        result => result?,
+    };
+    let mut opts = ExtractOptions::new(stage.path());
+    opts.overwrite = true;
+    opts.password = password;
+    extract(archive, &opts, progress)?;
+    Ok(stage)
+}
+
+fn repack_stage(
+    stage: &Path,
+    output: &Path,
+    tag: &str,
+    opts: &CreateOptions,
+    progress: ProgressFn<'_>,
+) -> Result<CreateReport> {
+    let mut inputs = Vec::new();
+    for entry in std::fs::read_dir(stage)? {
+        inputs.push(entry?.path());
+    }
+    inputs.sort();
+
+    let (tmp, file) = formats::zip::create_temp_for(output, tag)?;
+    drop(file);
+    create(&tmp, &inputs, opts, Some(progress))
+        .and_then(|report| {
+            formats::zip::replace_archive_file(&tmp, output)?;
+            Ok(report)
+        })
+        .map_err(|err| match formats::file_remove(&tmp) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+                formats::attach_cleanup_error(err, &tmp, e)
+            }
+            _ => err,
+        })
 }
 
 fn copy_tree(src: &Path, dst: &Path) -> Result<()> {
@@ -1359,78 +1388,50 @@ pub fn remove(
         });
     }
 
-    let stage = std::env::temp_dir().join(format!(
-        "ziplark-rm-{}-{}",
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_nanos())
-            .unwrap_or(0)
-    ));
-    std::fs::create_dir_all(&stage)?;
+    let stage = unpack_stage("ziplark-rm-", archive, opts.password.clone(), None)?;
 
-    let result = (|| -> Result<RemoveReport> {
-        let mut ex_opts = ExtractOptions::new(&stage);
-        ex_opts.overwrite = true;
-        ex_opts.password = opts.password.clone();
-        extract(archive, &ex_opts, None)?;
+    // Delete matched paths inside `stage` (deepest paths first so children
+    // are removed before parents).
+    let mut matched_paths: Vec<String> = info
+        .entries
+        .iter()
+        .filter(|e| selector.matches(&e.path))
+        .map(|e| e.path.clone())
+        .collect();
+    matched_paths.sort_by_key(|path| std::cmp::Reverse(path.len()));
 
-        // Delete matched paths inside `stage` (deepest paths first so children
-        // are removed before parents).
-        let mut matched_paths: Vec<String> = info
-            .entries
-            .iter()
-            .filter(|e| selector.matches(&e.path))
-            .map(|e| e.path.clone())
-            .collect();
-        matched_paths.sort_by_key(|path| std::cmp::Reverse(path.len()));
-
-        for rel in &matched_paths {
-            if let Ok(target) = formats::safe_join(&stage, rel) {
-                if let Ok(md) = std::fs::symlink_metadata(&target) {
-                    if md.file_type().is_dir() && !md.file_type().is_symlink() {
-                        let _ = std::fs::remove_dir_all(&target);
-                    } else {
-                        let _ = std::fs::remove_file(&target);
-                    }
+    for rel in &matched_paths {
+        if let Ok(target) = formats::safe_join(stage.path(), rel) {
+            if let Ok(md) = std::fs::symlink_metadata(&target) {
+                if md.file_type().is_dir() && !md.file_type().is_symlink() {
+                    let _ = std::fs::remove_dir_all(&target);
+                } else {
+                    let _ = std::fs::remove_file(&target);
                 }
             }
         }
+    }
 
-        let mut remaining_inputs = Vec::new();
-        for entry in std::fs::read_dir(&stage)? {
-            let entry = entry?;
-            remaining_inputs.push(entry.path());
-        }
-        remaining_inputs.sort();
-
-        let (tmp_archive, tmp_file) = formats::zip::create_temp_for(archive, "rm.tmp")?;
-        drop(tmp_file);
-        let create_opts = CreateOptions {
+    let rep = repack_stage(
+        stage.path(),
+        archive,
+        "rm.tmp",
+        &CreateOptions {
             format: fmt,
             level: opts.level,
             password: opts.password.clone(),
             split_size: None,
-        };
-        let rep = create(
-            &tmp_archive,
-            &remaining_inputs,
-            &create_opts,
-            Some(progress),
-        )?;
-        formats::zip::replace_archive_file(&tmp_archive, archive)?;
-        let bytes_out = std::fs::metadata(archive)?.len();
-        Ok(RemoveReport {
-            output: archive.to_path_buf(),
-            format: fmt,
-            entries_removed,
-            entries_remaining: rep.entries_added,
-            bytes_out,
-        })
-    })();
-
-    let _ = std::fs::remove_dir_all(&stage);
-    result
+        },
+        progress,
+    )?;
+    let bytes_out = std::fs::metadata(archive)?.len();
+    Ok(RemoveReport {
+        output: archive.to_path_buf(),
+        format: fmt,
+        entries_removed,
+        entries_remaining: rep.entries_added,
+        bytes_out,
+    })
 }
 
 /// Convert an archive from any supported readable format (including RAR, 7z,
@@ -1441,6 +1442,11 @@ pub fn convert(
     opts: &ConvertOptions,
     progress: Option<ProgressFn<'_>>,
 ) -> Result<ConvertReport> {
+    if opts.create.split_size.is_some_and(|size| size > 0) {
+        return Err(Error::other(
+            "split output is not supported for archive conversion; use create instead",
+        ));
+    }
     let source = source.as_ref();
     let output = output.as_ref();
     let source_format =
@@ -1459,48 +1465,25 @@ pub fn convert(
             let _ = std::fs::create_dir_all(out_parent);
         }
     }
-    let stage = std::env::temp_dir().join(format!(
-        "ziplark-conv-{}-{}",
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_nanos())
-            .unwrap_or(0)
-    ));
-    std::fs::create_dir_all(&stage)?;
+    let stage = unpack_stage(
+        "ziplark-conv-",
+        source,
+        opts.read_password.clone(),
+        Some(progress),
+    )?;
 
-    let result = (|| -> Result<ConvertReport> {
-        let mut ex_opts = ExtractOptions::new(&stage);
-        ex_opts.overwrite = true;
-        ex_opts.password = opts.read_password.clone();
-        extract(source, &ex_opts, Some(progress))?;
+    let rep = repack_stage(stage.path(), output, "conv.tmp", &opts.create, progress)?;
+    let bytes_out = std::fs::metadata(output)?.len();
 
-        let mut inputs = Vec::new();
-        for entry in std::fs::read_dir(&stage)? {
-            let entry = entry?;
-            inputs.push(entry.path());
-        }
-        inputs.sort();
-
-        let (tmp_output, tmp_file) = formats::zip::create_temp_for(output, "conv.tmp")?;
-        drop(tmp_file);
-        let rep = create(&tmp_output, &inputs, &opts.create, Some(progress))?;
-        formats::zip::replace_archive_file(&tmp_output, output)?;
-        let bytes_out = std::fs::metadata(output)?.len();
-
-        Ok(ConvertReport {
-            source: source.to_path_buf(),
-            source_format,
-            output: output.to_path_buf(),
-            output_format: opts.create.format,
-            entries_converted: rep.entries_added,
-            bytes_in: rep.bytes_in,
-            bytes_out,
-        })
-    })();
-
-    let _ = std::fs::remove_dir_all(&stage);
-    result
+    Ok(ConvertReport {
+        source: source.to_path_buf(),
+        source_format,
+        output: output.to_path_buf(),
+        output_format: opts.create.format,
+        entries_converted: rep.entries_added,
+        bytes_in: rep.bytes_in,
+        bytes_out,
+    })
 }
 
 /// Search for text matching `pattern` across files inside an archive without
@@ -1738,64 +1721,36 @@ pub fn rename(
         )));
     }
 
-    let stage = std::env::temp_dir().join(format!(
-        "ziplark-mv-{}-{}",
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_nanos())
-            .unwrap_or(0)
-    ));
-    std::fs::create_dir_all(&stage)?;
+    let stage = unpack_stage("ziplark-mv-", archive, opts.password.clone(), None)?;
 
-    let result = (|| -> Result<RenameReport> {
-        let mut ex_opts = ExtractOptions::new(&stage);
-        ex_opts.overwrite = true;
-        ex_opts.password = opts.password.clone();
-        extract(archive, &ex_opts, None)?;
+    let src_path = formats::safe_join(stage.path(), from_clean)?;
+    let dst_path = formats::safe_join(stage.path(), to_clean)?;
+    if let Some(parent) = dst_path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    std::fs::rename(&src_path, &dst_path)?;
 
-        let src_path = formats::safe_join(&stage, from_clean)?;
-        let dst_path = formats::safe_join(&stage, to_clean)?;
-        if let Some(parent) = dst_path.parent() {
-            std::fs::create_dir_all(parent)?;
-        }
-        std::fs::rename(&src_path, &dst_path)?;
-
-        let mut remaining_inputs = Vec::new();
-        for entry in std::fs::read_dir(&stage)? {
-            let entry = entry?;
-            remaining_inputs.push(entry.path());
-        }
-        remaining_inputs.sort();
-
-        let (tmp_archive, tmp_file) = formats::zip::create_temp_for(archive, "mv.tmp")?;
-        drop(tmp_file);
-        let create_opts = CreateOptions {
+    repack_stage(
+        stage.path(),
+        archive,
+        "mv.tmp",
+        &CreateOptions {
             format: fmt,
             level: opts.level,
             password: opts.password.clone(),
             split_size: None,
-        };
-        create(
-            &tmp_archive,
-            &remaining_inputs,
-            &create_opts,
-            Some(progress),
-        )?;
-        formats::zip::replace_archive_file(&tmp_archive, archive)?;
-        let bytes_out = std::fs::metadata(archive)?.len();
-        Ok(RenameReport {
-            output: archive.to_path_buf(),
-            format: fmt,
-            from: from_clean.to_string(),
-            to: to_clean.to_string(),
-            entries_renamed,
-            bytes_out,
-        })
-    })();
-
-    let _ = std::fs::remove_dir_all(&stage);
-    result
+        },
+        progress,
+    )?;
+    let bytes_out = std::fs::metadata(archive)?.len();
+    Ok(RenameReport {
+        output: archive.to_path_buf(),
+        format: fmt,
+        from: from_clean.to_string(),
+        to: to_clean.to_string(),
+        entries_renamed,
+        bytes_out,
+    })
 }
 
 /// Compute cryptographic or CRC32 digests for all matching files inside an

@@ -42,42 +42,17 @@ pub(crate) enum AssocNotice {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum PendingOp {
-    Query,
+    Other,
     #[cfg(windows)]
     ApplyMenu,
-    Install,
-    Remove,
-    #[cfg(any(windows, target_os = "macos", target_os = "linux"))]
-    ApplyAssociations,
-    #[cfg(windows)]
-    OpenSystemDefaults,
     #[cfg(windows)]
     RestartExplorer,
-}
-
-impl Action {
-    fn op(&self) -> PendingOp {
-        match self {
-            Self::Query => PendingOp::Query,
-            #[cfg(windows)]
-            Self::ApplyMenu(_) => PendingOp::ApplyMenu,
-            Self::Install => PendingOp::Install,
-            Self::Remove => PendingOp::Remove,
-            #[cfg(any(windows, target_os = "macos", target_os = "linux"))]
-            Self::ApplyAssociations(_) => PendingOp::ApplyAssociations,
-            #[cfg(windows)]
-            Self::OpenSystemDefaults => PendingOp::OpenSystemDefaults,
-            #[cfg(windows)]
-            Self::RestartExplorer => PendingOp::RestartExplorer,
-        }
-    }
 }
 
 #[derive(Default)]
 pub(crate) struct Integration {
     pub status: Option<ShellStatus>,
-    pub pending: Option<Receiver<WorkerResult>>,
-    pub pending_op: Option<PendingOp>,
+    pub pending: Option<(PendingOp, Receiver<WorkerResult>)>,
     pub error: Option<String>,
     pub focused: bool,
     pub category: usize,
@@ -150,7 +125,7 @@ impl Integration {
     pub fn is_saving_menu(&self) -> bool {
         #[cfg(windows)]
         {
-            self.pending_op == Some(PendingOp::ApplyMenu)
+            matches!(self.pending, Some((PendingOp::ApplyMenu, _)))
         }
         #[cfg(not(windows))]
         {
@@ -160,7 +135,8 @@ impl Integration {
 
     #[cfg(windows)]
     pub fn is_restarting_explorer(&self) -> bool {
-        self.pending_op == Some(PendingOp::RestartExplorer) || self.pending_restart_explorer
+        matches!(self.pending, Some((PendingOp::RestartExplorer, _)))
+            || self.pending_restart_explorer
     }
 
     #[cfg(windows)]
@@ -202,9 +178,16 @@ impl Integration {
             return;
         }
         self.refresh_pending = false;
-        self.pending_op = Some(action.op());
+        #[cfg(not(windows))]
+        let op = PendingOp::Other;
+        #[cfg(windows)]
+        let op = match &action {
+            Action::ApplyMenu(_) => PendingOp::ApplyMenu,
+            Action::RestartExplorer => PendingOp::RestartExplorer,
+            _ => PendingOp::Other,
+        };
         let (tx, rx) = mpsc::channel();
-        self.pending = Some(rx);
+        self.pending = Some((op, rx));
         self.error = None;
         std::thread::spawn(move || {
             let mut result = WorkerResult::default();
@@ -367,11 +350,10 @@ impl Integration {
     }
 
     pub fn update(&mut self) {
-        if let Some(rx) = &self.pending {
+        if let Some((_, rx)) = &self.pending {
             match rx.try_recv() {
                 Ok(result) => {
                     self.pending = None;
-                    self.pending_op = None;
                     self.status = result.status;
                     self.error = result.error;
                     // An Apply already queried the platform. A focus event from a
@@ -499,7 +481,6 @@ impl Integration {
                 }
                 Err(mpsc::TryRecvError::Disconnected) => {
                     self.pending = None;
-                    self.pending_op = None;
                     self.error = Some("Integration worker stopped".into());
                 }
                 Err(mpsc::TryRecvError::Empty) => {}
@@ -543,7 +524,7 @@ mod tests {
         state.selected_exts.insert(".rar");
         assert!(state.dirty());
         let (tx, rx) = mpsc::channel();
-        state.pending = Some(rx);
+        state.pending = Some((PendingOp::Other, rx));
         state.start(Action::Query, Lang::En, None);
         assert!(state.refresh_pending);
         tx.send(WorkerResult {
@@ -559,7 +540,7 @@ mod tests {
 
     fn deliver(state: &mut Integration, result: WorkerResult) {
         let (tx, rx) = mpsc::channel();
-        state.pending = Some(rx);
+        state.pending = Some((PendingOp::Other, rx));
         tx.send(result).unwrap();
         state.update();
     }
@@ -760,8 +741,7 @@ mod tests {
 
         // Simulate an in-flight ApplyMenu: RestartExplorer must queue instead of dropping.
         let (tx, rx) = mpsc::channel();
-        state.pending = Some(rx);
-        state.pending_op = Some(PendingOp::ApplyMenu);
+        state.pending = Some((PendingOp::ApplyMenu, rx));
         assert!(state.is_saving_menu());
         assert!(!state.is_restarting_explorer());
 
@@ -779,13 +759,11 @@ mod tests {
         // PendingOp::RestartExplorer is mutually exclusive with ApplyMenu.
         state.pending_restart_explorer = false;
         let (_tx2, rx2) = mpsc::channel();
-        state.pending = Some(rx2);
-        state.pending_op = Some(PendingOp::RestartExplorer);
+        state.pending = Some((PendingOp::RestartExplorer, rx2));
         assert!(state.is_restarting_explorer());
         assert!(!state.is_saving_menu());
         drop(_tx2);
         state.pending = None;
-        state.pending_op = None;
 
         // Same `.old` change_time stays suppressed after restart; a newer `.old` re-arms warning.
         state.diagnostics.latest_old_change_time = Some(t1);

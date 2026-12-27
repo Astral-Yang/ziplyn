@@ -536,9 +536,6 @@ impl Quick {
 
     fn start(&mut self) {
         if let Mode::Compress { separate, format } = self.mode {
-            let (task, cancel, tx, waker) = self.runner.alloc_task(TaskKind::Create, self.title);
-            let id = task.id;
-            self.active = Some(task);
             let inputs = self.paths.clone();
             let output = if separate {
                 PathBuf::new()
@@ -560,16 +557,7 @@ impl Quick {
                 password: None,
                 split_size: None,
             };
-            std::thread::spawn(move || {
-                let result = crate::compression::execute(req, id, &cancel, |event| {
-                    send_and_wake(&tx, &waker, event);
-                });
-                let event = match result {
-                    Ok(report) => TaskEvent::Created { id, report },
-                    Err(e) => map_task_error(id, TaskKind::Create, e),
-                };
-                send_and_wake(&tx, &waker, event);
-            });
+            self.active = Some(self.runner.spawn_create_with_label(req, self.title));
             return;
         }
         let kind = match self.mode {

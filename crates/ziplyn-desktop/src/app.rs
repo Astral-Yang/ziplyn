@@ -956,7 +956,16 @@ impl ZiplynApp {
         }
     }
 
-    fn prepare_password_plan(&mut self, explicit: Option<&str>, force_saved: bool) {
+    fn prepare_password_plan(&mut self, explicit: Option<&str>) {
+        let plan = self.password_plan(explicit, false);
+        self.runner.set_password_plan(plan);
+    }
+
+    fn password_plan(
+        &mut self,
+        explicit: Option<&str>,
+        force_saved: bool,
+    ) -> crate::task::PasswordPlan {
         self.request_vault_reload_if_changed();
         self.pending_vault_retry = None;
         self.task_started_during_vault_init = if self.vault.is_initializing() {
@@ -967,17 +976,21 @@ impl ZiplynApp {
         let include_saved = force_saved || self.preferences.auto_try_saved_passwords;
         let candidates = self.vault.candidates(explicit, include_saved);
         let is_auto_try = force_saved || explicit.is_none() || candidates.len() > 1;
-        self.runner.set_password_plan(crate::task::PasswordPlan {
+        crate::task::PasswordPlan {
             try_none_first: explicit.is_none() && !force_saved,
             is_auto_try,
             candidates,
-        });
+        }
     }
 
-    fn prepare_exact_password_plan(&mut self, pw: &str, saved_id: Option<u64>) {
+    fn prepare_exact_password_plan(
+        &mut self,
+        pw: &str,
+        saved_id: Option<u64>,
+    ) -> crate::task::PasswordPlan {
         self.pending_vault_retry = None;
         self.task_started_during_vault_init = None;
-        self.runner.set_password_plan(crate::task::PasswordPlan {
+        crate::task::PasswordPlan {
             try_none_first: false,
             is_auto_try: false,
             candidates: vec![crate::vault::VaultCandidate {
@@ -985,7 +998,7 @@ impl ZiplynApp {
                 saved_id,
                 label: None,
             }],
-        });
+        }
     }
 
     pub(crate) fn commit_pending_save_password(&mut self) {
@@ -1247,7 +1260,7 @@ impl ZiplynApp {
             archive_folder,
             encoding: encoding.clone(),
         });
-        self.prepare_password_plan(password.as_deref(), false);
+        self.prepare_password_plan(password.as_deref());
         self.active_task = Some(self.runner.spawn_stage_drag_out(
             path,
             entries,
@@ -1699,7 +1712,7 @@ impl ZiplynApp {
             path: path.clone(),
             encoding: encoding.clone(),
         });
-        self.prepare_password_plan(password.as_deref(), false);
+        self.prepare_password_plan(password.as_deref());
         self.active_task = Some(self.runner.spawn_open(path, password, encoding));
     }
 
@@ -1719,7 +1732,7 @@ impl ZiplynApp {
             entry: entry.clone(),
             encoding: encoding.clone(),
         });
-        self.prepare_password_plan(password.as_deref(), false);
+        self.prepare_password_plan(password.as_deref());
         self.active_task =
             Some(
                 self.runner
@@ -1758,7 +1771,7 @@ impl ZiplynApp {
         }
         self.last_extract_req = Some(req.clone());
         self.last_retry_context = Some(PasswordRetry::Extract(req.clone()));
-        self.prepare_password_plan(req.password.as_deref(), false);
+        self.prepare_password_plan(req.password.as_deref());
         self.active_task = Some(self.runner.spawn_extract(req));
     }
 
@@ -1777,7 +1790,7 @@ impl ZiplynApp {
             encoding: encoding.clone(),
             keep_broken,
         });
-        self.prepare_password_plan(password.as_deref(), false);
+        self.prepare_password_plan(password.as_deref());
         self.active_task =
             Some(
                 self.runner
@@ -1799,7 +1812,7 @@ impl ZiplynApp {
             path: path.clone(),
             encoding: encoding.clone(),
         });
-        self.prepare_password_plan(password.as_deref(), false);
+        self.prepare_password_plan(password.as_deref());
         self.active_task = Some(self.runner.spawn_verify(path, password, encoding));
     }
 
@@ -1855,7 +1868,7 @@ impl ZiplynApp {
             entry: entry.clone(),
             encoding: encoding.clone(),
         });
-        self.prepare_password_plan(password.as_deref(), false);
+        self.prepare_password_plan(password.as_deref());
         self.active_task = Some(
             self.runner
                 .spawn_open_file(path, entry, size, password, encoding),
@@ -1878,7 +1891,7 @@ impl ZiplynApp {
             pattern: pattern.clone(),
             case_insensitive: ci,
         });
-        self.prepare_password_plan(password.as_deref(), false);
+        self.prepare_password_plan(password.as_deref());
         self.active_task = Some(self.runner.spawn_grep(path, pattern, ci, password));
     }
 
@@ -1896,7 +1909,7 @@ impl ZiplynApp {
             path: path.clone(),
             algorithm,
         });
-        self.prepare_password_plan(password.as_deref(), false);
+        self.prepare_password_plan(password.as_deref());
         self.active_task = Some(self.runner.spawn_hash(path, algorithm, password));
     }
 
@@ -1920,7 +1933,7 @@ impl ZiplynApp {
             right_password: None,
             ask_right,
         });
-        self.prepare_password_plan(None, false);
+        self.prepare_password_plan(None);
         self.active_task = Some(self.runner.spawn_diff(
             left,
             right,
@@ -1948,7 +1961,7 @@ impl ZiplynApp {
             format,
             level: Level::Default,
         });
-        self.prepare_password_plan(password.as_deref(), false);
+        self.prepare_password_plan(password.as_deref());
         self.active_task =
             Some(
                 self.runner
@@ -2013,7 +2026,7 @@ impl ZiplynApp {
             format,
             inputs: inputs.clone(),
         });
-        self.prepare_password_plan(password.as_deref(), false);
+        self.prepare_password_plan(password.as_deref());
         self.active_task = Some(self.runner.spawn_add(archive, format, inputs, password));
     }
 
@@ -2030,7 +2043,7 @@ impl ZiplynApp {
             archive: archive.clone(),
             entries: entries.clone(),
         });
-        self.prepare_password_plan(password.as_deref(), false);
+        self.prepare_password_plan(password.as_deref());
         self.active_task = Some(self.runner.spawn_remove(archive, entries, password));
     }
 
@@ -2048,7 +2061,7 @@ impl ZiplynApp {
             from: from.clone(),
             to: to.clone(),
         });
-        self.prepare_password_plan(password.as_deref(), false);
+        self.prepare_password_plan(password.as_deref());
         self.active_task = Some(self.runner.spawn_rename(archive, from, to, password));
     }
 
@@ -2767,12 +2780,12 @@ impl ZiplynApp {
             }
             return;
         }
-        self.prepare_password_plan(None, true);
-        let Some(first) = self.vault.candidates(None, true).into_iter().next() else {
+        let plan = self.password_plan(None, true);
+        let Some(first) = plan.candidates.first() else {
             self.force_saved_for_current_retry = false;
             return;
         };
-        self.dispatch_password_retry_inner(retry, first.secret.as_str().to_string(), None, true);
+        self.dispatch_password_retry_inner(retry, first.secret.as_str().to_string(), plan);
     }
 
     pub(crate) fn dispatch_password_retry_saved(&mut self, retry: PasswordRetry, saved_id: u64) {
@@ -2794,12 +2807,8 @@ impl ZiplynApp {
             return;
         }
         self.skip_auto_for_current_retry = false;
-        self.dispatch_password_retry_inner(
-            retry,
-            secret.as_str().to_string(),
-            Some(saved_id),
-            false,
-        );
+        let plan = self.prepare_exact_password_plan(secret.as_str(), Some(saved_id));
+        self.dispatch_password_retry_inner(retry, secret.as_str().to_string(), plan);
     }
 
     pub(crate) fn dispatch_password_retry(&mut self, retry: PasswordRetry, pw: String) {
@@ -2811,32 +2820,28 @@ impl ZiplynApp {
             self.request_inline_preview_open(entry);
             return;
         }
-        self.dispatch_password_retry_inner(retry, pw, None, false);
+        let plan = self.prepare_exact_password_plan(&pw, None);
+        self.dispatch_password_retry_inner(retry, pw, plan);
     }
 
     fn dispatch_password_retry_inner(
         &mut self,
         retry: PasswordRetry,
         pw: String,
-        saved_id: Option<u64>,
-        force_saved: bool,
+        plan: crate::task::PasswordPlan,
     ) {
         // Do NOT mutate `arc.password` here before verification succeeds; `record_vault_match`
         // and `commit_pending_save_password` update it only after the archive unlocks.
-        let prep = |this: &mut Self, exact_pw: &str| {
-            if force_saved {
-                this.prepare_password_plan(None, true);
-            } else {
-                this.prepare_exact_password_plan(exact_pw, saved_id);
-            }
-        };
+        let auto_try_right = plan.is_auto_try;
+        if !matches!(retry, PasswordRetry::InlinePreview { .. }) {
+            self.runner.set_password_plan(plan);
+        }
         match retry {
             PasswordRetry::Open { path, encoding } => {
                 self.last_retry_context = Some(PasswordRetry::Open {
                     path: path.clone(),
                     encoding: encoding.clone(),
                 });
-                prep(self, &pw);
                 self.active_task = Some(self.runner.spawn_open(path, Some(pw), encoding));
             }
             PasswordRetry::OpenNested {
@@ -2849,7 +2854,6 @@ impl ZiplynApp {
                     entry: entry.clone(),
                     encoding: encoding.clone(),
                 });
-                prep(self, &pw);
                 self.active_task =
                     Some(
                         self.runner
@@ -2860,7 +2864,6 @@ impl ZiplynApp {
                 req.password = Some(pw.clone());
                 self.last_extract_req = Some(req.clone());
                 self.last_retry_context = Some(PasswordRetry::Extract(req.clone()));
-                prep(self, &pw);
                 self.active_task = Some(self.runner.spawn_extract(req));
             }
             PasswordRetry::ExtractHere {
@@ -2873,7 +2876,6 @@ impl ZiplynApp {
                     encoding: encoding.clone(),
                     keep_broken,
                 });
-                prep(self, &pw);
                 self.active_task =
                     Some(
                         self.runner
@@ -2885,7 +2887,6 @@ impl ZiplynApp {
                     path: path.clone(),
                     encoding: encoding.clone(),
                 });
-                prep(self, &pw);
                 self.active_task = Some(self.runner.spawn_verify(path, Some(pw), encoding));
             }
             PasswordRetry::OpenFile {
@@ -2900,7 +2901,6 @@ impl ZiplynApp {
                     entry: entry.clone(),
                     encoding: encoding.clone(),
                 });
-                prep(self, &pw);
                 self.active_task =
                     Some(
                         self.runner
@@ -2920,7 +2920,6 @@ impl ZiplynApp {
                     pattern: pattern.clone(),
                     case_insensitive,
                 });
-                prep(self, &pw);
                 self.active_task =
                     Some(
                         self.runner
@@ -2932,7 +2931,6 @@ impl ZiplynApp {
                     path: path.clone(),
                     algorithm,
                 });
-                prep(self, &pw);
                 self.active_task = Some(self.runner.spawn_hash(path, algorithm, Some(pw)));
             }
             PasswordRetry::Convert {
@@ -2947,7 +2945,6 @@ impl ZiplynApp {
                     format,
                     level,
                 });
-                prep(self, &pw);
                 self.active_task =
                     Some(
                         self.runner
@@ -2964,7 +2961,6 @@ impl ZiplynApp {
                     format,
                     inputs: inputs.clone(),
                 });
-                prep(self, &pw);
                 self.active_task = Some(self.runner.spawn_add(archive, format, inputs, Some(pw)));
             }
             PasswordRetry::Remove { archive, entries } => {
@@ -2972,7 +2968,6 @@ impl ZiplynApp {
                     archive: archive.clone(),
                     entries: entries.clone(),
                 });
-                prep(self, &pw);
                 self.active_task = Some(self.runner.spawn_remove(archive, entries, Some(pw)));
             }
             PasswordRetry::Rename { archive, from, to } => {
@@ -2981,7 +2976,6 @@ impl ZiplynApp {
                     from: from.clone(),
                     to: to.clone(),
                 });
-                prep(self, &pw);
                 self.active_task = Some(self.runner.spawn_rename(archive, from, to, Some(pw)));
             }
             PasswordRetry::Diff {
@@ -3006,8 +3000,6 @@ impl ZiplynApp {
                     right_password: rp.clone(),
                     ask_right,
                 });
-                prep(self, &pw);
-                let auto_try_right = force_saved;
                 self.active_task =
                     Some(
                         self.runner
@@ -3026,7 +3018,6 @@ impl ZiplynApp {
                     archive_folder,
                     encoding: encoding.clone(),
                 });
-                prep(self, &pw);
                 self.active_task = Some(self.runner.spawn_stage_drag_out(
                     archive,
                     entries,

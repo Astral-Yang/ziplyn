@@ -2677,11 +2677,11 @@ pub(crate) fn create_temp_for(target: &Path, tag: &str) -> Result<(std::path::Pa
         .map(|d| d.as_nanos())
         .unwrap_or(0);
     let sibling = target.with_extension(format!("{tag}.{pid}.{nanos}"));
-    if let Ok(f) = File::create(&sibling) {
+    if let Ok(f) = File::create_new(&sibling) {
         return Ok((sibling, f));
     }
     let fallback = std::env::temp_dir().join(format!("ziplark-{tag}-{pid}-{nanos}.tmp"));
-    let f = File::create(&fallback)?;
+    let f = File::create_new(&fallback)?;
     Ok((fallback, f))
 }
 
