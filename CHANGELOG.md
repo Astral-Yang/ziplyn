@@ -5,31 +5,26 @@ This project adheres to [Semantic Versioning](https://semver.org).
 
 ## [Unreleased]
 
-### Added
-- **On-Demand All-Users Windows NSIS Installer & Scope Isolation** (`0ef9254`): Added an installation scope step (`Only for me` / `For all users`) to the Windows NSIS installer while keeping personal installs unelevated by default. All-users setup elevates on demand to install into `Program Files\Ziplyn` (classic context menu without Sparse MSIX), checks machine registration ownership to avoid hijacking conflicting copies, preserves existing scope and directory across upgrades, supports silent `/S` with `/CurrentUser` or `/AllUsers`, isolates per-user menu preferences and visibility toggles, and adds lifecycle/diagnostic tests (`scripts/test-nsis.py`).
-- **Windows Explorer Menu Diagnostics** (`0ef9254`): Added read-only registry and policy diagnostics (`menu_diagnostics`) across the Settings UI and CLI (`ziplark shell status`) to surface `HKCU`/`HKLM` registration conflicts, incomplete entries, UAC-disabled / `EnforceShellExtensionSecurity` / `Blocked` warnings, and user-profile DLL warnings in `HKLM`.
-- **Pending Shell-Extension DLL Reload Detection & Restart Explorer** (`4fcc23e`): Detects when a whitelisted `ziplyn_shell_ext*.old` backup file created during an NSIS upgrade is newer than the current session's `explorer.exe` start time (or system boot time fallback), shows a reload banner with a confirmation dialog in Settings, safely restarts current-session Explorer (relying on Winlogon auto-restart before spawning explicitly, cleaning up unlocked `.old` backups best-effort), and tracks restart state independently from menu saves.
+### Changed
+- **Archive Staging & Desktop Task Orchestration Refactor** (`b87fbe1`): Consolidated archive staging, repacking, and failure cleanup in `ziplark-core`; reused background compression tasks for quick actions; and simplified password retry planning and shell-integration state handling.
 
 ### Fixed
-- **NTFS `ChangeTime` Reload Detection** (`4fcc23e`): Read NTFS `FILE_BASIC_INFO.change_time` via `CreateFileW(FILE_READ_ATTRIBUTES)` + `GetFileInformationByHandleEx` (falling back to `modified()` when unavailable) instead of `mtime`, since same-volume NTFS renames during NSIS upgrades preserve the old DLL's `LastWriteTime` and previously prevented reload hints from triggering.
-- **NSIS Upgrade `/REBOOTOK` Scope & Reboot Prompt** (`4fcc23e`): Restricted `Delete /REBOOTOK` for locked `.old` DLL backups in `packaging/windows/ziplyn.nsi` to `AllUsers` installs and immediately cleared `RebootFlag` (`SetRebootFlag false`) so per-user upgrades do not set spurious error flags and all-users upgrades do not force a reboot wizard page.
-- **Explorer Restart Race & Pending UI State** (`4fcc23e`): Skipped `ERROR_INVALID_PARAMETER` (`87`) when an `explorer.exe` exits between snapshot enumeration and `OpenProcess`, treated `TerminateProcess` failures with `WAIT_OBJECT_0` as already exited, replaced `shell_is_running()` with `shell_has_restarted(old_pids)` so lingering old PIDs cannot falsely report recovery, and included `pending_restart_explorer` in `is_restarting_explorer()` so queued restarts immediately reflect **Restarting…**.
+- **Smart Extraction Cancellation & Unsupported Split Conversion** (`b87fbe1`): Preserved cancellation propagation through smart extraction publication, rejected unsupported split archive conversion before performing filesystem operations, and added regression tests for cancellation and temporary file cleanup.
 
 ### 中文说明
 
-#### 新增
-- **Windows NSIS 按需全用户安装与作用域隔离**（`0ef9254`）：在 Windows NSIS 安装器中加入安装范围选择（**仅为我安装** / **为所有用户安装**），个人安装默认不提权；全用户安装按需提权至 `Program Files\Ziplyn`（注册经典右键菜单，不含 Sparse MSIX），升级时保留既有作用域与目录，校验机器级注册归属避免覆盖冲突副本，支持 `/S` 静默参数搭配 `/CurrentUser` 或 `/AllUsers`，各用户可独立隐藏菜单与配置偏好，并新增 `scripts/test-nsis.py` 生命周期与诊断测试。
-- **Windows 资源管理器菜单诊断**（`0ef9254`）：在设置界面与 CLI（`ziplark shell status`）新增只读注册表与策略诊断（`menu_diagnostics`），报告 `HKCU`/`HKLM` 注册冲突、残缺项、UAC 关闭 / `EnforceShellExtensionSecurity` / `Blocked` 警告以及 `HKLM` 指向用户目录 DLL 的风险。
-- **右键菜单扩展 DLL 更新检测与重启资源管理器**（`4fcc23e`）：通过比较白名单 `ziplyn_shell_ext*.old` 备份文件与当前会话 `explorer.exe` 启动时间（回退至系统启动时间）检测待加载的新版扩展，在设置页展示提示与二次确认对话框，安全重启当前会话资源管理器（优先等待 Winlogon 自动拉起，尽力清理未占用的 `.old` 备份），并将重启状态与菜单保存状态独立追踪。
+#### 变更
+- **归档暂存与桌面端任务编排重构**（`b87fbe1`）：在 `ziplark-core` 中合并归档暂存、重打包与失败清理逻辑，快捷操作复用后台压缩任务，并简化密码重试规划与系统集成状态管理。
 
 #### 修复
-- **NTFS `ChangeTime` 更新检测**（`4fcc23e`）：改用 `CreateFileW(FILE_READ_ATTRIBUTES)` + `GetFileInformationByHandleEx` 读取 `FILE_BASIC_INFO.change_time`（不可用时回退 `modified()`），修复 NSIS 升级同卷 `Rename` 保留旧 DLL `LastWriteTime` 导致更新提示恒不触发的问题。
-- **NSIS 升级 `/REBOOTOK` 作用域与重启向导副作用**（`4fcc23e`）：将 `packaging/windows/ziplyn.nsi` 中锁定 `.old` 备份的 `Delete /REBOOTOK` 限制在 `AllUsers` 安装，并立即执行 `SetRebootFlag false`，避免个人非提权安装产生错误标志以及安装结束页强迫用户重启电脑。
-- **重启资源管理器竞态与排队按钮状态**（`4fcc23e`）：`OpenProcess` 遇到 `ERROR_INVALID_PARAMETER`（`87`）时直接跳过，`TerminateProcess` 失败但 `WaitForSingleObject == WAIT_OBJECT_0` 时视为已退出；将 `shell_is_running()` 替换为 `shell_has_restarted(old_pids)` 以防未退完的旧 PID 误判 Shell 已恢复；`is_restarting_explorer()` 纳入 `pending_restart_explorer`，使排队中的重启操作下一帧立即显示“正在重启…”。
+- **智能解压取消传递与不支持的分卷转换校验**（`b87fbe1`）：在智能解压发布阶段保留取消信号传递，在执行文件系统操作前拒绝不支持的分卷转换，并补充取消与临时文件清理回归测试。
 
 ## [1.1.1] — 2026-12
 
 ### Added
+- **On-Demand All-Users Windows NSIS Installer & Scope Isolation** (`0ef9254`): Added an installation scope step (`Only for me` / `For all users`) to the Windows NSIS installer while keeping personal installs unelevated by default. All-users setup elevates on demand to install into `Program Files\Ziplyn` (classic context menu without Sparse MSIX), checks machine registration ownership to avoid hijacking conflicting copies, preserves existing scope and directory across upgrades, supports silent `/S` with `/CurrentUser` or `/AllUsers`, isolates per-user menu preferences and visibility toggles, and adds lifecycle/diagnostic tests (`scripts/test-nsis.py`).
+- **Windows Explorer Menu Diagnostics** (`0ef9254`): Added read-only registry and policy diagnostics (`menu_diagnostics`) across the Settings UI and CLI (`ziplark shell status`) to surface `HKCU`/`HKLM` registration conflicts, incomplete entries, UAC-disabled / `EnforceShellExtensionSecurity` / `Blocked` warnings, and user-profile DLL warnings in `HKLM`.
+- **Pending Shell-Extension DLL Reload Detection & Restart Explorer** (`4fcc23e`): Detects when a whitelisted `ziplyn_shell_ext*.old` backup file created during an NSIS upgrade is newer than the current session's `explorer.exe` start time (or system boot time fallback), shows a reload banner with a confirmation dialog in Settings, safely restarts current-session Explorer (relying on Winlogon auto-restart before spawning explicitly, cleaning up unlocked `.old` backups best-effort), and tracks restart state independently from menu saves.
 - **Opt-In Explorer Context Menu Archive Preview** ([#11](https://github.com/Astral-Yang/ziplyn/pull/11)): Added an opt-in archive preview submenu to both Windows 11 modern (`IExplorerCommand`) and classic (`IContextMenu`) Explorer shell extensions, powered by a helper invocation (`--menu-preview`) with sanitized entry summaries and a Settings toggle (disabled by default for legacy menu configurations).
 
 ### Performance
@@ -40,6 +35,9 @@ This project adheres to [Semantic Versioning](https://semver.org).
   - Compacted `TreeNode` from `128 B` to `48 B` (~36% lower 100k-entry memory) and moved oversized drag-out exports (`> 128 MiB` or `> 512` entries) to non-blocking background staging with cancellation and temp cleanup. *(Note: `TreeNode` removes 8 previously `pub` fields in favor of accessor methods on `TreeNode` / `ArchiveTree`.)*
 
 ### Fixed
+- **NTFS `ChangeTime` Reload Detection** (`4fcc23e`): Read NTFS `FILE_BASIC_INFO.change_time` via `CreateFileW(FILE_READ_ATTRIBUTES)` + `GetFileInformationByHandleEx` (falling back to `modified()` when unavailable) instead of `mtime`, since same-volume NTFS renames during NSIS upgrades preserve the old DLL's `LastWriteTime` and previously prevented reload hints from triggering.
+- **NSIS Upgrade `/REBOOTOK` Scope & Reboot Prompt** (`4fcc23e`): Restricted `Delete /REBOOTOK` for locked `.old` DLL backups in `packaging/windows/ziplyn.nsi` to `AllUsers` installs and immediately cleared `RebootFlag` (`SetRebootFlag false`) so per-user upgrades do not set spurious error flags and all-users upgrades do not force a reboot wizard page.
+- **Explorer Restart Race & Pending UI State** (`4fcc23e`): Skipped `ERROR_INVALID_PARAMETER` (`87`) when an `explorer.exe` exits between snapshot enumeration and `OpenProcess`, treated `TerminateProcess` failures with `WAIT_OBJECT_0` as already exited, replaced `shell_is_running()` with `shell_has_restarted(old_pids)` so lingering old PIDs cannot falsely report recovery, and included `pending_restart_explorer` in `is_restarting_explorer()` so queued restarts immediately reflect **Restarting…**.
 - **Quick Extract Password Prompt & Blank-Screen Hang**: Added the saved-password picker dropdown to standalone shell-job prompts (*Smart extract*, *Extract here*, *Extract to…*, etc.) with a scrollable form body so action buttons remain visible at minimum size and Comfortable density; immediately start the worker and wake the event loop when submitting a password, trying saved passwords, or skipping an archive so the progress window never freezes on a blank screen.
 - **Saved-Password Selection, Fill & Cold-Start Vault Race**: Kept the selected saved entry visible in the password dialog dropdown, filled the masked password field (enabling **Unlock** and allowing edits or one-click unlock without duplicate saving), isolated select widget IDs with `ui.key(...)`, and deferred cold-start encrypted archive prompts until asynchronous `VaultWorker` initialization finishes (clearing stale pending retries when switching to Create mode or starting another task).
 - **Accurate Manual Password Error Message & Buffer Scrubbing**: Distinguished single explicit/picked password attempts from automatic saved-password batches via `PasswordPlan::is_auto_try` so wrong manual passwords display *"Incorrect password."* instead of *"Tried 1 saved password(s)"*; zeroized sensitive password inputs on `Drop` for `ZiplynApp` and `QuickPasswordState`.
@@ -52,6 +50,9 @@ This project adheres to [Semantic Versioning](https://semver.org).
 ### 中文说明
 
 #### 新增
+- **Windows NSIS 按需全用户安装与作用域隔离**（`0ef9254`）：在 Windows NSIS 安装器中加入安装范围选择（**仅为我安装** / **为所有用户安装**），个人安装默认不提权；全用户安装按需提权至 `Program Files\Ziplyn`（注册经典右键菜单，不含 Sparse MSIX），升级时保留既有作用域与目录，校验机器级注册归属避免覆盖冲突副本，支持 `/S` 静默参数搭配 `/CurrentUser` 或 `/AllUsers`，各用户可独立隐藏菜单与配置偏好，并新增 `scripts/test-nsis.py` 生命周期与诊断测试。
+- **Windows 资源管理器菜单诊断**（`0ef9254`）：在设置界面与 CLI（`ziplark shell status`）新增只读注册表与策略诊断（`menu_diagnostics`），报告 `HKCU`/`HKLM` 注册冲突、残缺项、UAC 关闭 / `EnforceShellExtensionSecurity` / `Blocked` 警告以及 `HKLM` 指向用户目录 DLL 的风险。
+- **右键菜单扩展 DLL 更新检测与重启资源管理器**（`4fcc23e`）：通过比较白名单 `ziplyn_shell_ext*.old` 备份文件与当前会话 `explorer.exe` 启动时间（回退至系统启动时间）检测待加载的新版扩展，在设置页展示提示与二次确认对话框，安全重启当前会话资源管理器（优先等待 Winlogon 自动拉起，尽力清理未占用的 `.old` 备份），并将重启状态与菜单保存状态独立追踪。
 - **可选开启的 Explorer 右键菜单压缩包预览**（[#11](https://github.com/Astral-Yang/ziplyn/pull/11)）：在 Windows 11 现代菜单（`IExplorerCommand`）与经典菜单（`IContextMenu`）中支持可选开启的压缩包内容预览子菜单，通过桌面端 `--menu-preview` 辅助模式返回经净化的条目摘要，并在设置中提供开关（旧配置默认关闭）。
 
 #### 性能优化
@@ -62,6 +63,9 @@ This project adheres to [Semantic Versioning](https://semver.org).
   - 将 `TreeNode` 从 `128 B` 压缩至 `48 B`（100k 条目内存下降约 36%），并将超阈值拖出（`> 128 MiB` 或 `> 512` 项）改为不阻塞 UI 的后台暂存（支持取消与临时目录自动清理）。*（注意：`TreeNode` 移除了 8 个原 `pub` 字段，改为通过 `TreeNode` / `ArchiveTree` 方法访问。）*
 
 #### 修复
+- **NTFS `ChangeTime` 更新检测**（`4fcc23e`）：改用 `CreateFileW(FILE_READ_ATTRIBUTES)` + `GetFileInformationByHandleEx` 读取 `FILE_BASIC_INFO.change_time`（不可用时回退 `modified()`），修复 NSIS 升级同卷 `Rename` 保留旧 DLL `LastWriteTime` 导致更新提示恒不触发的问题。
+- **NSIS 升级 `/REBOOTOK` 作用域与重启向导副作用**（`4fcc23e`）：将 `packaging/windows/ziplyn.nsi` 中锁定 `.old` 备份的 `Delete /REBOOTOK` 限制在 `AllUsers` 安装，并立即执行 `SetRebootFlag false`，避免个人非提权安装产生错误标志以及安装结束页强迫用户重启电脑。
+- **重启资源管理器竞态与排队按钮状态**（`4fcc23e`）：`OpenProcess` 遇到 `ERROR_INVALID_PARAMETER`（`87`）时直接跳过，`TerminateProcess` 失败但 `WaitForSingleObject == WAIT_OBJECT_0` 时视为已退出；将 `shell_is_running()` 替换为 `shell_has_restarted(old_pids)` 以防未退完的旧 PID 误判 Shell 已恢复；`is_restarting_explorer()` 纳入 `pending_restart_explorer`，使排队中的重启操作下一帧立即显示“正在重启…”。
 - **快捷解压密码弹窗与白屏卡死**：为独立外壳任务（智能解压、解压到当前目录、解压到…等）的密码提示框补上已保存密码下拉选择器并启用可滚动表单，保证最小窗口尺寸与舒适密度下操作按钮始终可见；提交密码、尝试已保存密码或跳过归档时立即启动工作线程并唤醒事件循环，避免进度窗口白屏卡住。
 - **已保存密码选中回填与冷启动密码本竞态**：保持密码对话框下拉框中已选条目可见，自动填充掩码密码框（启用**解锁**按钮，支持编辑或一键解锁且不重复保存），使用 `ui.key(...)` 隔离选择器 ID，并将冷启动加密压缩包弹窗延迟至异步 `VaultWorker` 初始化完成后触发（切换创建模式或发起新任务时清理过期重试状态）。
 - **手动输入错误密码提示与内存擦除**：通过 `PasswordPlan::is_auto_try` 区分手动/点选单次密码尝试与自动批量尝试，使手动输错密码准确显示“密码不正确”（而非“已尝试 1 个已保存密码”）；在 `ZiplynApp` 与 `QuickPasswordState` 的 `Drop` 中对敏感密码缓冲执行 `zeroize` 擦除。
@@ -94,6 +98,66 @@ This project adheres to [Semantic Versioning](https://semver.org).
 - **Password Retry, Dialog Layout & AE-2 Diff Fixes**: Fixed password vault dialog overflow (changed fixed `500px` inner width to `w_fill()` with long plaintext truncation), added background auto-try for direct drag-out (preserving `ArchiveFolder` cache keys and busy-task guards), fixed `Diff` `ask_right` flipping and left-side data-encrypted unlocking (plus `ziplark-core::diff` byte comparison for AE-2 AES-256 ZIP entries with `crc32 = 0`), ensured `InlinePreview` saved-password picks update `arc.password` and increment `use_count` once without unintended auto-looping on wrong selection, and eliminated Windows NTFS cancel test flakiness.
 - **Window Activation, Menu Rollback & Default Naming**: Fixed safe foreground window activation and initial main window sizing, prevented stale context-menu overwrites by rolling back failed applies, and aligned default archive naming for single and multi-select compression.
 - **Extraction & Session Edge Cases**: Prevented `Demo/Demo.zip` target escape and case-insensitive / clutter-triggered double nesting in `extract-folder`, synchronized multi-window session password vault clearing, made Quick compression use the lightweight progress window with working auto-close, and ensured temporary/split artifacts are cleaned up on cancellation or failure.
+
+## [1.0.9] — 2026-12
+
+### Fixed
+- **Platform-Illegal Entry Name Sanitization**: Sanitize platform-illegal archive entry names instead of rejecting them during extraction.
+
+### Changed
+- **Test & CI Reliability**: Speed up dev codec builds, relax audit timeouts, and make the desktop cancellation test deterministic with fast codecs.
+
+## [1.0.8] — 2026-12
+
+### Fixed
+- **macOS Finder-Safe ICNS Icons**: Build Finder-safe `.icns` icons via `iconutil` and validate output against the `iconutil` reference.
+
+### Changed
+- **Extractor Test Helper**: Share the broken-pipe-before-cancel helper across extractors.
+
+## [1.0.7] — 2026-12
+
+### Added
+- **macOS & Linux File Associations**: Added archive file associations and default handler selection on macOS (including splitting AppKit linkage) and Linux, and reworked default handler handling.
+- **Status Bar Version Display**: Show the current app version in the desktop status bar.
+
+### Fixed
+- **macOS Finder Open With**: Open archives handed over from Finder *Open With* events.
+
+## [1.0.6] — 2026-12
+
+### Fixed
+- **Windows MSIX Package Identity & Icons**: Handle MSIX package identity for shell integration, and build `resources.pri` alongside unplated MSIX logo icons.
+
+## [1.0.5] — 2026-12
+
+### Added
+- **Windows 11 Context Menu & Store/Sparse MSIX**: Added the Rust Windows 11 `IExplorerCommand` COM shell extension, Microsoft Store and Sparse MSIX packaging/shell registration, and `compress-to` / `extract-to` context menu verbs with desktop hand-over, folder picker, and live verification tests.
+- **Windows NSIS Setup EXE**: Added CI release builds and publishing for the Windows NSIS installer.
+- **Code Signing Policy**: Added SignPath Foundation and Microsoft Store code signing policy docs and optional SignPath release signing.
+
+### Performance
+- **Multi-Core Engine & Codec Optimization**: Added a multi-core ZIP/7z/TAR/stream engine with unified budgets and error collection, enabled `opt-level=3` codecs, SIMD `zlib-rs`, and `zstdmt`, and added throughput benchmarks and audit regression suites (with recorded round 1–4 audit results).
+
+### Fixed
+- **Cancel Status & Test Stability**: Preserved cancel status and surfaced cleanup warnings across tasks and quick batch jobs, and stabilized parallel-extract / user-cancel fault-injection test races.
+
+## [1.0.3] — 2026-12
+
+### Added
+- **In-App Update Check & Tag-Triggered Publishing**: Added startup and on-demand update checks from GitHub Releases and split tag-triggered release publishing in CI.
+- **System Handler File Opening**: Open individual archive entries in external system applications via private temporary copies.
+
+### Fixed
+- **Windows MSI Shell Registration**: Run shell registration through MSI actions and harden uninstall cleanup.
+
+## [1.0.2] — 2026-12
+
+### Added
+- **Per-Format Archive File Icons**: Added per-format archive file icons across Windows, macOS, and Linux packaging.
+
+### Changed
+- **macOS CI & Release Runner**: Run macOS CI and arm64 builds on `macos-26-intel`.
 
 ## [1.0.1] — 2026-12
 
