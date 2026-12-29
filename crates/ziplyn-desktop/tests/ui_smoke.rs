@@ -1021,6 +1021,7 @@ fn password_dialog_pick_saved_selects_fills_and_unlocks() {
             level: ziplark_core::Level::Store,
             password: Some("pw123456".to_string()),
             split_size: None,
+            filter: ziplark_core::CreateFilter::default(),
         },
         None,
     )

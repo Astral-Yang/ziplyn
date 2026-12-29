@@ -491,6 +491,7 @@ pub struct CreateRequest {
     pub level: Level,
     pub password: Option<String>,
     pub split_size: Option<String>,
+    pub filter: ziplark_core::CreateFilter,
 }
 
 /// Events sent from background worker threads back to the UI thread.
@@ -1048,6 +1049,7 @@ impl TaskRunner {
         format: Format,
         inputs: Vec<PathBuf>,
         password: Option<String>,
+        filter: ziplark_core::CreateFilter,
     ) -> ActiveTask {
         let (task, cancel, tx, waker) =
             self.alloc_task(TaskKind::Add, TaskKind::Add.default_label());
@@ -1062,6 +1064,7 @@ impl TaskRunner {
                     level: Level::Default,
                     password: pw,
                     split_size: None,
+                    filter: filter.clone(),
                 };
                 let mut on_progress = make_progress_cb(id, &cancel, &tx, &waker);
                 core_add(&archive, &inputs, &opts, Some(&mut on_progress))
@@ -1231,6 +1234,7 @@ impl TaskRunner {
                         level,
                         password: None,
                         split_size: None,
+                        filter: ziplark_core::CreateFilter::default(),
                     },
                 };
                 let mut on_progress = make_progress_cb(id, &cancel, &tx, &waker);
@@ -2566,6 +2570,7 @@ mod tests {
             level: Level::Default,
             password: Some("MatchMe#2026".into()),
             split_size: None,
+            filter: ziplark_core::CreateFilter::default(),
         };
         ziplark_core::create(&archive, &[src], &opts, None).unwrap();
 

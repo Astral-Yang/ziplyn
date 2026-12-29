@@ -130,8 +130,8 @@ pub fn run(mode: Mode, paths: Vec<PathBuf>) -> Result<(), cpui::Error> {
             failures: Vec::new(),
             cleanup_warnings: Vec::new(),
             options: JobOptions {
-                settings: prefs.settings,
-                last_saved: prefs.settings,
+                settings: prefs.settings.clone(),
+                last_saved: prefs.settings.clone(),
                 input: initial.to_string_lossy().into_owned(),
                 ..JobOptions::default()
             },
@@ -494,18 +494,16 @@ impl Quick {
     fn save_options(&mut self) {
         if let Some(writer) = &self.options.writer {
             let before = Preferences {
-                settings: self.options.last_saved,
+                settings: self.options.last_saved.clone(),
                 lang: self.lang,
                 appearance: cpui::Appearance::System,
             };
-            if writer.send(
-                before,
-                Preferences {
-                    settings: self.options.settings,
-                    ..before
-                },
-            ) {
-                self.options.last_saved = self.options.settings;
+            let after = Preferences {
+                settings: self.options.settings.clone(),
+                ..before
+            };
+            if writer.send(before, after) {
+                self.options.last_saved = self.options.settings.clone();
             } else {
                 self.cleanup_warnings
                     .push("Could not save preferences".to_string());
@@ -557,6 +555,7 @@ impl Quick {
                 level: core::Level::Default,
                 password: None,
                 split_size: None,
+                filter: self.options.settings.compression_filter.to_filter(),
             };
             self.active = Some(self.runner.spawn_create_with_label(req, self.title));
             return;
@@ -2411,6 +2410,7 @@ mod tests {
                 level: core::Level::Default,
                 password: Some(pw.into()),
                 split_size: None,
+                filter: core::CreateFilter::default(),
             };
             core::create(&arc, &[src], &opts, None).unwrap();
             arc
@@ -2521,6 +2521,7 @@ mod tests {
                 level: core::Level::Store,
                 password: Some("RightPw#9".into()),
                 split_size: None,
+                filter: core::CreateFilter::default(),
             },
             None,
         )
@@ -2651,6 +2652,7 @@ mod tests {
                 level: core::Level::Store,
                 password: Some("Correct#42".into()),
                 split_size: None,
+                filter: core::CreateFilter::default(),
             },
             None,
         )

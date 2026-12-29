@@ -871,6 +871,7 @@ fn render_settings_sheet(app: &mut ZiplynApp, ui: &mut Ui<'_>) {
             let tabs = [
                 text("常规与外观", "General"),
                 text("解压", "Extraction"),
+                text("压缩", "Compression"),
                 text("任务进度", "Progress"),
                 text("右键菜单", "Context menu"),
                 text("文件关联", "File associations"),
@@ -893,14 +894,14 @@ fn render_settings_sheet(app: &mut ZiplynApp, ui: &mut Ui<'_>) {
             ui.separator();
             ui.scroll().fill().children(|ui| {
                 ui.column().w_fill().pr(18).py(6).gap(14).children(|ui| {
-                    if app.integration.category >= 3 {
+                    if app.integration.category >= 4 {
                         if let Some(error) = &app.integration.error {
                             let danger = ui.theme().danger;
                             ui.text(error).text_sm().text_color(danger);
                         }
                         // Only show the top banner on File associations; Context menu shows
                         // saving state in-place beside "Restore defaults" to prevent layout jumps.
-                        if app.integration.category == 4 && busy {
+                        if app.integration.category == 5 && busy {
                             ui.text(text("正在更新…", "Updating…")).muted().text_sm();
                         }
                     }
@@ -1004,6 +1005,136 @@ fn render_settings_sheet(app: &mut ZiplynApp, ui: &mut Ui<'_>) {
                             });
                         }
                         2 => {
+                            let cf = &mut app.preferences.compression_filter;
+                            ui.text(text(
+                                "以下过滤规则统一应用于「新建压缩」和右键快捷压缩。显式选中的顶层文件或文件夹不会被静默排空。",
+                                "These rules apply to both Create Archive and right-click quick compression. Explicitly selected top-level items are never silently dropped.",
+                            ))
+                            .muted()
+                            .text_sm();
+
+                            ui.switch(
+                                &mut cf.respect_gitignore,
+                                text("遵循 .gitignore", "Respect .gitignore"),
+                            );
+                            ui.text(text(
+                                "递归扫描目录时按层级加载各级 .gitignore，支持注释、锚定路径、通配符及 ! 反选规则。",
+                                "Loads nested .gitignore files per directory with comments, anchored paths, wildcards, and ! negation.",
+                            ))
+                            .muted()
+                            .text_sm();
+
+                            ui.separator();
+                            ui.text(text("常用排除预设", "Exclude presets"))
+                                .font_medium()
+                                .text_sm();
+
+                            ui.switch(
+                                &mut cf.exclude_os_clutter,
+                                text("系统垃圾文件", "OS clutter"),
+                            );
+                            ui.text(".DS_Store, __MACOSX, Thumbs.db, desktop.ini, ._*")
+                                .muted()
+                                .text_sm();
+
+                            ui.switch(
+                                &mut cf.exclude_frontend,
+                                text("前端构建与依赖", "Frontend build & deps"),
+                            );
+                            ui.text("node_modules, dist, build, .next, .nuxt, .vite, .turbo, .cache, coverage")
+                                .muted()
+                                .text_sm();
+
+                            ui.switch(
+                                &mut cf.exclude_vcs,
+                                text("版本控制目录", "Version control"),
+                            );
+                            ui.text(".git, .svn, .hg")
+                                .muted()
+                                .text_sm();
+
+                            ui.switch(
+                                &mut cf.exclude_build_artifacts,
+                                text("通用构建缓存", "Build artifacts & caches"),
+                            );
+                            ui.text("target, __pycache__, *.pyc, .venv, venv, .gradle, out, bin, obj")
+                                .muted()
+                                .text_sm();
+
+                            ui.switch(
+                                &mut cf.exclude_ide,
+                                text("IDE 配置与交换文件", "IDE configuration"),
+                            );
+                            ui.text(".idea, .vscode, *.swp")
+                                .muted()
+                                .text_sm();
+
+                            ui.separator();
+                            ui.column().w_fill().gap(6).children(|ui| {
+                                ui.text(text("自定义排除规则", "Custom exclude patterns"))
+                                    .font_medium()
+                                    .text_sm();
+                                ui.textarea(&mut cf.custom_excludes)
+                                    .multiline(4)
+                                    .mono()
+                                    .w_fill()
+                                    .placeholder(text(
+                                        "例如：*.log\nbuild/\nsrc/**/temp\n!important.log",
+                                        "e.g. *.log\nbuild/\nsrc/**/temp\n!important.log",
+                                    ));
+                                ui.text(text(
+                                    "支持按换行、中英文逗号或分号分隔；支持 *、?、** 通配符、目录斜杠后缀 / 以及 ! 反选。",
+                                    "Separate entries with newlines, commas, or semicolons. Supports *, ?, **, trailing /, and ! negation.",
+                                ))
+                                .muted()
+                                .text_sm();
+                            });
+
+                            let is_default = cf.is_default();
+                            ui.row().w_fill().gap(8).items_center().children(|ui| {
+                                if ui
+                                    .button(text("恢复默认", "Restore defaults"))
+                                    .outline()
+                                    .small()
+                                    .disabled(is_default)
+                                    .clicked()
+                                    && !is_default
+                                {
+                                    *cf = Default::default();
+                                }
+                                ui.spacer();
+                                let n_presets = cf.preset_count();
+                                let n_custom = cf.custom_patterns().len();
+                                ui.text(if is_default {
+                                    text("未启用过滤", "No filters enabled").to_string()
+                                } else if zh {
+                                    format!(
+                                        "{} 组预设 · {} 条自定义{}",
+                                        n_presets,
+                                        n_custom,
+                                        if cf.respect_gitignore {
+                                            " · .gitignore"
+                                        } else {
+                                            ""
+                                        }
+                                    )
+                                } else {
+                                    format!(
+                                        "{} preset(s) · {} custom{}",
+                                        n_presets,
+                                        n_custom,
+                                        if cf.respect_gitignore {
+                                            " · .gitignore"
+                                        } else {
+                                            ""
+                                        }
+                                    )
+                                })
+                                .muted()
+                                .text_sm();
+                            });
+                        }
+                        3 => {
                             ui.switch(
                                 &mut app.preferences.auto_close_progress,
                                 text("成功后自动关闭进度窗口", "Close progress window on success"),
@@ -1015,7 +1146,7 @@ fn render_settings_sheet(app: &mut ZiplynApp, ui: &mut Ui<'_>) {
                             .muted()
                             .text_sm();
                         }
-                        3 => {
+                        4 => {
                             ui.column().w_fill().gap(10).children(|ui| {
                                         ui.text(lbl_shell).font_medium().text_sm();
                                         #[cfg(windows)]
@@ -3297,7 +3428,7 @@ mod association_tests {
 
         let mut app = ZiplynApp::default();
         app.lang = Lang::ZhCn;
-        app.integration.category = 3;
+        app.integration.category = 4;
         app.integration.status = Some(ziplark_core::shell::ShellStatus {
             supported: true,
             installed: true,

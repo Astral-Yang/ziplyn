@@ -8,10 +8,11 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use ziplark_core::{
     add, convert, create, detect, detect_by_extension, diff, extract, grep, hash, list,
-    parse_byte_size, read_entry, remove, rename, shell, test, ArchiveInfo, ConvertOptions,
-    CreateOptions, DiffOptions, DiffStatus, ExtractOptions, Format, GrepOptions, HashAlgorithm,
-    HashOptions, Level, ListOptions, MatchMode, Progress, ReadOptions, RemoveOptions,
-    RenameOptions, DEFAULT_GREP_MAX_FILE_SIZE, DEFAULT_GREP_MAX_MATCHES, DEFAULT_READ_MAX_BYTES,
+    parse_byte_size, read_entry, remove, rename, resolve_presets, shell, test, ArchiveInfo,
+    ConvertOptions, CreateFilter, CreateOptions, DiffOptions, DiffStatus, ExtractOptions, Format,
+    GrepOptions, HashAlgorithm, HashOptions, Level, ListOptions, MatchMode, Progress, ReadOptions,
+    RemoveOptions, RenameOptions, DEFAULT_GREP_MAX_FILE_SIZE, DEFAULT_GREP_MAX_MATCHES,
+    DEFAULT_READ_MAX_BYTES,
 };
 
 mod shell_integration;
@@ -63,6 +64,12 @@ COMMON OPTIONS:
         --max-bytes <N>   Maximum bytes to read in `cat` (default: 4 MiB)
         --offset <N>      Byte offset to start reading from in `cat` (default: 0)
         --level <L>       store | fast | default | best (create / add / convert)
+        --exclude <PAT>   Exclude matching files/dirs when creating (repeatable;
+                          supports globs *, ?, **, trailing /, and ! negation)
+        --gitignore       Respect .gitignore files recursively when creating
+        --exclude-preset <NAME>
+                          Apply a built-in exclude preset (repeatable):
+                          os_clutter | frontend | vcs | build_artifacts | ide
         --encoding <ENC>  Force filename encoding (auto, utf-8, gbk, big5, shift_jis, euc-kr, cp1252, ...)
         --json            Machine-readable JSON output
     -h, --help            Show this help
@@ -148,6 +155,9 @@ struct Parsed {
     smart: bool,
     ignore_case: bool,
     include: Vec<String>,
+    exclude: Vec<String>,
+    gitignore: bool,
+    exclude_presets: Vec<String>,
     exact: bool,
     keep_broken: bool,
     max_matches: Option<usize>,
@@ -187,6 +197,11 @@ fn parse(args: &[String]) -> anyhow::Result<Parsed> {
             "--overwrite" | "-f" => p.overwrite = true,
             "--smart" | "-s" => p.smart = true,
             "--include" => p.include.push(next(args, &mut i, "--include")?),
+            "--exclude" => p.exclude.push(next(args, &mut i, "--exclude")?),
+            "--gitignore" => p.gitignore = true,
+            "--exclude-preset" => p
+                .exclude_presets
+                .push(next(args, &mut i, "--exclude-preset")?),
             "--exact" => p.exact = true,
             "--keep-broken" | "--keep" => p.keep_broken = true,
             "--max-matches" => {
@@ -454,11 +469,15 @@ fn cmd_create(args: &[String]) -> anyhow::Result<ExitCode> {
         Some(s) => Some(parse_byte_size(s)?),
         None => None,
     };
+    let mut filter = CreateFilter::new().with_gitignore(p.gitignore);
+    filter.extend_presets(resolve_presets(&p.exclude_presets)?);
+    filter.extend_excludes(p.exclude);
     let opts = CreateOptions {
         format: fmt,
         level: parse_level(&p.level)?,
         password: p.password,
         split_size,
+        filter,
     };
     let mut pr = progress_printer();
     let report = create(&output, &inputs, &opts, Some(&mut pr))?;
@@ -505,11 +524,15 @@ fn cmd_add(args: &[String]) -> anyhow::Result<ExitCode> {
     let inputs: Vec<PathBuf> = p.positionals[1..].iter().map(PathBuf::from).collect();
     let fmt = resolve_create_format(&archive, &p.positionals[0])?;
     let json = p.json;
+    let mut filter = CreateFilter::new().with_gitignore(p.gitignore);
+    filter.extend_presets(resolve_presets(&p.exclude_presets)?);
+    filter.extend_excludes(p.exclude);
     let opts = CreateOptions {
         format: fmt,
         level: parse_level(&p.level)?,
         password: p.password,
         split_size: None,
+        filter,
     };
     let mut pr = progress_printer();
     let report = add(&archive, &inputs, &opts, Some(&mut pr))?;
@@ -579,6 +602,7 @@ fn cmd_convert(args: &[String]) -> anyhow::Result<ExitCode> {
             level: parse_level(&p.level)?,
             password: None,
             split_size: None,
+            filter: CreateFilter::default(),
         },
     };
     let mut pr = progress_printer();
@@ -862,4 +886,46 @@ fn cmd_compress_zip(args: &[String]) -> anyhow::Result<ExitCode> {
         report.entries_added
     );
     Ok(ExitCode::SUCCESS)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_create_filter_flags() {
+        let args: Vec<String> = [
+            "out.zip",
+            "./src",
+            "--gitignore",
+            "--exclude",
+            "*.log",
+            "--exclude",
+            "build/",
+            "--exclude-preset",
+            "frontend",
+            "--exclude-preset",
+            "vcs",
+        ]
+        .into_iter()
+        .map(String::from)
+        .collect();
+        let p = parse(&args).unwrap();
+        assert!(p.gitignore);
+        assert_eq!(p.exclude, vec!["*.log", "build/"]);
+        assert_eq!(p.exclude_presets, vec!["frontend", "vcs"]);
+        assert_eq!(
+            resolve_presets(&p.exclude_presets).unwrap(),
+            vec![
+                ziplark_core::ExcludePreset::Frontend,
+                ziplark_core::ExcludePreset::Vcs
+            ]
+        );
+    }
+
+    #[test]
+    fn invalid_exclude_preset_errors_clearly() {
+        let err = resolve_presets(&["no_such_preset".to_string()]).unwrap_err();
+        assert!(err.to_string().contains("unknown exclude preset"));
+    }
 }

@@ -1,7 +1,7 @@
 use crate::encoding::NameDecoder;
 use crate::error::{Error, Result};
 use crate::formats::{
-    before_prealloc_hook, collect_inputs, copy_watched_limited_with_buf, create_file,
+    before_prealloc_hook, collect_inputs_filtered, copy_watched_limited_with_buf, create_file,
     create_symlink, file_set_len, file_write_all, path_conflict_key, prepare_dir, read_bounded,
     report, restore_file_metadata_handle, worker_threads, AtomicExtractBudget, DestGuard,
     ExtractBudget, ExtractErrorCollector, InputKind, COPY_CHUNK, IO_BUF_BYTES,
@@ -1595,7 +1595,7 @@ pub fn create(
     opts: &CreateOptions,
     progress: ProgressFn,
 ) -> Result<CreateReport> {
-    let files = collect_inputs(inputs)?;
+    let files = collect_inputs_filtered(inputs, &opts.filter)?;
 
     // Global archive-path uniqueness check across ALL entries before creating
     // output or launching parallel batches (prevents `merge_archive()` overwrites).
@@ -2375,7 +2375,7 @@ pub fn add(
     opts: &CreateOptions,
     progress: ProgressFn,
 ) -> Result<CreateReport> {
-    let files = collect_inputs(inputs)?;
+    let files = collect_inputs_filtered(inputs, &opts.filter)?;
     let new_names: HashSet<String> = files
         .iter()
         .map(|f| f.rel.trim_end_matches('/').to_string())

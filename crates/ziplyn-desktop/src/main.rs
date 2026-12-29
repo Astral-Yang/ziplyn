@@ -89,14 +89,14 @@ fn main() -> Result<(), cpui::Error> {
     let command = initial_command_from_args();
     if let LaunchCommand::Association(_) = &command {
         let settings = ziplyn_desktop::preferences::Preferences::load().settings;
-        if let Some(initial_paths) = command.smart_extract_paths(settings) {
+        if let Some(initial_paths) = command.smart_extract_paths(&settings) {
             let mut paths = initial_paths.to_vec();
             // Drain any queued activations that raced in before releasing the desktop lock.
             let mut leftover = Vec::new();
             if let Some(instance) = &single_instance {
                 for act in instance.activations() {
                     let next = parse_launch_command(act.cwd(), act.args());
-                    if let Some(more) = next.smart_extract_paths(settings) {
+                    if let Some(more) = next.smart_extract_paths(&settings) {
                         for p in more {
                             if !paths.contains(p) {
                                 paths.push(p.clone());

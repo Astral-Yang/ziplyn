@@ -58,6 +58,7 @@ fn grep_searches_across_zip_7z_tar_and_skips_binaries() {
                 level: Level::Fast,
                 password: None,
                 split_size: None,
+                filter: ziplark_core::CreateFilter::default(),
             },
             None,
         )
@@ -160,6 +161,7 @@ fn unmatched_and_cancelled_tar_removal_leave_original_bytes_intact() {
         level: Level::Fast,
         password: None,
         split_size: None,
+        filter: ziplark_core::CreateFilter::default(),
     };
     create(&archive, &[keep, drop_file], &opts, None).unwrap();
     let original = std::fs::read(&archive).unwrap();
@@ -224,6 +226,7 @@ fn conversion_rejects_split_output_before_io_and_accepts_zero() {
         level: Level::Fast,
         password: None,
         split_size: None,
+        filter: ziplark_core::CreateFilter::default(),
     };
     create(&source, std::slice::from_ref(&input), &opts, None).unwrap();
     let original = std::fs::read(&source).unwrap();
@@ -311,6 +314,7 @@ fn remove_deletes_entries_from_zip_7z_and_tar_gz() {
                 level: Level::Fast,
                 password: None,
                 split_size: None,
+                filter: ziplark_core::CreateFilter::default(),
             },
             None,
         )
@@ -362,6 +366,7 @@ fn convert_transforms_rar_to_tar_zst_and_zip_to_7z() {
                 level: Level::Fast,
                 password: None,
                 split_size: None,
+                filter: ziplark_core::CreateFilter::default(),
             },
         },
         None,
@@ -383,6 +388,7 @@ fn convert_transforms_rar_to_tar_zst_and_zip_to_7z() {
                 level: Level::Fast,
                 password: None,
                 split_size: None,
+                filter: ziplark_core::CreateFilter::default(),
             },
         },
         None,

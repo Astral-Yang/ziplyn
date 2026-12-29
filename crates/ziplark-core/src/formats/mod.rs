@@ -827,7 +827,24 @@ pub struct Input {
 /// a much larger archive, and quietly breaking macOS `.app` bundles, which are
 /// held together by links — and a link that points back up its own tree would
 /// send the walk round forever.
+#[allow(dead_code)]
 pub fn collect_inputs(inputs: &[PathBuf]) -> Result<Vec<Input>> {
+    collect_inputs_filtered(inputs, &crate::CreateFilter::default())
+}
+
+/// Walk a set of input files/dirs into the entries an archive should contain,
+/// applying `filter` (custom excludes, presets, and hierarchical `.gitignore`)
+/// to children discovered during recursive traversal.
+///
+/// Top-level input paths passed explicitly by the caller are protected from
+/// being silently dropped by filter rules; originally non-empty directories
+/// whose children are all filtered out do not emit empty directory shells.
+pub fn collect_inputs_filtered(
+    inputs: &[PathBuf],
+    filter: &crate::CreateFilter,
+) -> Result<Vec<Input>> {
+    let mut filter_state = crate::filter::FilterState::new(filter);
+    let filter_active = filter_state.is_active();
     let mut out = Vec::new();
     for input in inputs {
         let input = input.as_path();
@@ -848,7 +865,16 @@ pub fn collect_inputs(inputs: &[PathBuf]) -> Result<Vec<Input>> {
                 size: 0,
             });
         } else if ty.is_dir() {
-            walk_dir(input, &rel, &mut out)?;
+            walk_dir(
+                input,
+                &rel,
+                "",
+                &mut filter_state,
+                false,
+                false,
+                false,
+                &mut out,
+            )?;
         } else {
             out.push(Input {
                 path: input.to_path_buf(),
@@ -858,49 +884,111 @@ pub fn collect_inputs(inputs: &[PathBuf]) -> Result<Vec<Input>> {
             });
         }
     }
+    if filter_active && out.is_empty() {
+        return Err(Error::other(
+            "all inputs were excluded by compression filter rules",
+        ));
+    }
     Ok(out)
 }
 
-fn walk_dir(dir: &Path, prefix: &str, out: &mut Vec<Input>) -> Result<()> {
+#[allow(clippy::too_many_arguments)]
+fn walk_dir(
+    dir: &Path,
+    prefix: &str,
+    scan_prefix: &str,
+    filter: &mut crate::filter::FilterState,
+    parent_custom_excluded: bool,
+    parent_gi_excluded: bool,
+    descended_for_negation: bool,
+    out: &mut Vec<Input>,
+) -> Result<()> {
     let mut entries: Vec<_> = std::fs::read_dir(dir)?.collect::<std::result::Result<_, _>>()?;
     entries.sort_by_key(|e| e.file_name());
     if entries.is_empty() {
-        out.push(Input {
-            path: dir.to_path_buf(),
-            rel: format!("{prefix}/"),
-            kind: InputKind::EmptyDir,
-            size: 0,
-        });
-        return Ok(());
-    }
-    for entry in entries {
-        let name = entry.file_name();
-        let name = name.to_string_lossy();
-        let rel = format!("{prefix}/{name}");
-        let child = entry.path();
-        // A DirEntry's file_type does not follow symlinks, which is what stops
-        // a link pointing back up the tree from recursing forever.
-        let ty = entry.file_type()?;
-        if ty.is_symlink() {
+        if !descended_for_negation {
             out.push(Input {
-                path: child,
-                rel,
-                kind: InputKind::Symlink,
+                path: dir.to_path_buf(),
+                rel: format!("{prefix}/"),
+                kind: InputKind::EmptyDir,
                 size: 0,
             });
-        } else if ty.is_dir() {
-            walk_dir(&child, &rel, out)?;
-        } else {
-            let size = entry.metadata().map(|m| m.len()).unwrap_or(0);
-            out.push(Input {
-                path: child,
-                rel,
-                kind: InputKind::File,
-                size,
-            });
         }
+        return Ok(());
     }
-    Ok(())
+
+    let pushed = filter.push_dir_gitignore(dir, scan_prefix);
+    let walk_res = (|| -> Result<()> {
+        for entry in entries {
+            let name = entry.file_name();
+            let name = name.to_string_lossy();
+            let rel = format!("{prefix}/{name}");
+            let scan_rel = if scan_prefix.is_empty() {
+                name.into_owned()
+            } else {
+                format!("{scan_prefix}/{name}")
+            };
+            let child = entry.path();
+            // A DirEntry's file_type does not follow symlinks, which is what stops
+            // a link pointing back up the tree from recursing forever.
+            let ty = entry.file_type()?;
+            if ty.is_symlink() {
+                if filter.is_file_excluded(&scan_rel, parent_custom_excluded, parent_gi_excluded) {
+                    continue;
+                }
+                out.push(Input {
+                    path: child,
+                    rel,
+                    kind: InputKind::Symlink,
+                    size: 0,
+                });
+            } else if ty.is_dir() {
+                let (action, child_custom_ex, child_gi_ex) =
+                    filter.classify_dir(&scan_rel, parent_custom_excluded, parent_gi_excluded);
+                match action {
+                    crate::filter::DirAction::Prune => continue,
+                    crate::filter::DirAction::DescendForNegation => {
+                        walk_dir(
+                            &child,
+                            &rel,
+                            &scan_rel,
+                            filter,
+                            child_custom_ex,
+                            child_gi_ex,
+                            true,
+                            out,
+                        )?;
+                    }
+                    crate::filter::DirAction::Enter => {
+                        walk_dir(
+                            &child,
+                            &rel,
+                            &scan_rel,
+                            filter,
+                            child_custom_ex,
+                            child_gi_ex,
+                            false,
+                            out,
+                        )?;
+                    }
+                }
+            } else {
+                if filter.is_file_excluded(&scan_rel, parent_custom_excluded, parent_gi_excluded) {
+                    continue;
+                }
+                let size = entry.metadata().map(|m| m.len()).unwrap_or(0);
+                out.push(Input {
+                    path: child,
+                    rel,
+                    kind: InputKind::File,
+                    size,
+                });
+            }
+        }
+        Ok(())
+    })();
+    filter.pop_rules(pushed);
+    walk_res
 }
 
 /// Create a symlink at `link` pointing to `target`.

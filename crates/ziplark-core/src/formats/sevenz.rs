@@ -1,7 +1,7 @@
 use crate::error::{Error, Result};
 use crate::formats::async_writer::{AsyncFileWriter, WriteJob, ASYNC_MAX_FILE_BYTES};
 use crate::formats::{
-    attach_cleanup_error, before_prealloc_hook, collect_inputs, copy_watched,
+    attach_cleanup_error, before_prealloc_hook, collect_inputs_filtered, copy_watched,
     copy_watched_limited_with_buf, create_file, create_symlink, file_remove, file_set_len,
     file_write_all, path_conflict_key, prepare_dir, prepare_leaf, read_bounded, report,
     restore_file_metadata_handle, worker_threads, AtomicExtractBudget, DestGuard, ExtractBudget,
@@ -1207,7 +1207,7 @@ pub fn create(
     opts: &CreateOptions,
     progress: ProgressFn,
 ) -> Result<CreateReport> {
-    let files = collect_inputs(inputs)?;
+    let files = collect_inputs_filtered(inputs, &opts.filter)?;
     let out = BufWriter::with_capacity(IO_BUF_BYTES, File::create(output)?);
     let mut writer = ArchiveWriter::new(out).map_err(map_err)?;
     writer.set_content_methods(content_methods(opts));

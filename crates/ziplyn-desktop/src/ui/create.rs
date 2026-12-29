@@ -196,6 +196,7 @@ pub fn render_create_workspace(app: &mut ZiplynApp, ui: &mut Ui<'_>) {
     let mut want_clear = false;
     let mut remove_idx: Option<usize> = None;
     let mut want_save = false;
+    let mut want_open_filter_settings = false;
 
     ui.row().fill().children(|ui| {
         // Left pane: staged input paths
@@ -382,6 +383,56 @@ pub fn render_create_workspace(app: &mut ZiplynApp, ui: &mut Ui<'_>) {
                         ui.select(&mut app.create.split, &split_opts);
                     });
 
+                    ui.separator();
+                    ui.column().w_fill().gap(4).children(|ui| {
+                        let cf = &app.preferences.compression_filter;
+                        let custom_count = cf.custom_patterns().len();
+                        let preset_count = cf.preset_count();
+                        let summary = if cf.is_default() {
+                            if zh {
+                                "未启用（压缩全部内容）".to_string()
+                            } else {
+                                "None (include everything)".to_string()
+                            }
+                        } else {
+                            let mut parts: Vec<String> = Vec::new();
+                            if cf.respect_gitignore {
+                                parts.push(".gitignore".to_string());
+                            }
+                            if preset_count > 0 {
+                                parts.push(if zh {
+                                    format!("{preset_count} 组预设")
+                                } else {
+                                    format!("{preset_count} preset(s)")
+                                });
+                            }
+                            if custom_count > 0 {
+                                parts.push(if zh {
+                                    format!("{custom_count} 条自定义")
+                                } else {
+                                    format!("{custom_count} custom")
+                                });
+                            }
+                            parts.join(" · ")
+                        };
+                        ui.row().w_fill().items_center().children(|ui| {
+                            ui.text(if zh { "过滤规则" } else { "Exclude filter" })
+                                .muted()
+                                .text_sm();
+                            ui.spacer();
+                            if ui
+                                .button(if zh { "去设置" } else { "Configure" })
+                                .ghost()
+                                .small()
+                                .disabled(busy)
+                                .clicked()
+                            {
+                                want_open_filter_settings = true;
+                            }
+                        });
+                        ui.text(summary).text_sm().muted();
+                    });
+
                     if app.create.format.supports_password() {
                         ui.separator();
                         ui.column().w_fill().gap(4).children(|ui| {
@@ -419,6 +470,10 @@ pub fn render_create_workspace(app: &mut ZiplynApp, ui: &mut Ui<'_>) {
 
     if let Some(i) = remove_idx {
         app.create.remove_at(i);
+    }
+    if want_open_filter_settings {
+        app.integration.category = 2;
+        app.need_open_settings_sheet = true;
     }
     if want_clear {
         app.create.clear_inputs();

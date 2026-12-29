@@ -329,6 +329,7 @@ pub enum PasswordRetry {
         archive: PathBuf,
         format: Format,
         inputs: Vec<PathBuf>,
+        filter: ziplark_core::CreateFilter,
     },
     Remove {
         archive: PathBuf,
@@ -2181,6 +2182,7 @@ impl ZiplynApp {
             level: self.create.level.to_core(),
             password,
             split_size: self.create.split.as_str(),
+            filter: self.preferences.compression_filter.to_filter(),
         };
         self.create.current_job = None;
         self.create.result = None;
@@ -2208,13 +2210,18 @@ impl ZiplynApp {
         let archive = arc.info.path.clone();
         let format = arc.info.format;
         let password = arc.password.clone();
+        let filter = self.preferences.compression_filter.to_filter();
         self.last_retry_context = Some(PasswordRetry::Add {
             archive: archive.clone(),
             format,
             inputs: inputs.clone(),
+            filter: filter.clone(),
         });
         self.prepare_password_plan(password.as_deref());
-        self.active_task = Some(self.runner.spawn_add(archive, format, inputs, password));
+        self.active_task = Some(
+            self.runner
+                .spawn_add(archive, format, inputs, password, filter),
+        );
     }
 
     pub fn start_remove_entries(&mut self, entries: Vec<String>) {
@@ -3226,13 +3233,18 @@ impl ZiplynApp {
                 archive,
                 format,
                 inputs,
+                filter,
             } => {
                 self.last_retry_context = Some(PasswordRetry::Add {
                     archive: archive.clone(),
                     format,
                     inputs: inputs.clone(),
+                    filter: filter.clone(),
                 });
-                self.active_task = Some(self.runner.spawn_add(archive, format, inputs, Some(pw)));
+                self.active_task = Some(
+                    self.runner
+                        .spawn_add(archive, format, inputs, Some(pw), filter),
+                );
             }
             PasswordRetry::Remove { archive, entries } => {
                 self.last_retry_context = Some(PasswordRetry::Remove {
@@ -3759,6 +3771,7 @@ mod tests {
                 level: Level::Store,
                 password: Some("ziplyn2026".to_string()),
                 split_size: None,
+                filter: ziplark_core::CreateFilter::default(),
             },
             None,
         )
@@ -4085,6 +4098,7 @@ mod tests {
                 level: Level::Store,
                 password: Some("second-saved-pw".to_string()),
                 split_size: None,
+                filter: ziplark_core::CreateFilter::default(),
             },
             None,
         )
@@ -4143,6 +4157,7 @@ mod tests {
                 level: Level::Store,
                 password: Some("drag-pw-2".to_string()),
                 split_size: None,
+                filter: ziplark_core::CreateFilter::default(),
             },
             None,
         )
@@ -4226,6 +4241,7 @@ mod tests {
                 level: Level::Store,
                 password: Some("picked-pw".to_string()),
                 split_size: None,
+                filter: ziplark_core::CreateFilter::default(),
             },
             None,
         )
@@ -4287,6 +4303,7 @@ mod tests {
                 level: Level::Store,
                 password: Some("right-inline-pw".to_string()),
                 split_size: None,
+                filter: ziplark_core::CreateFilter::default(),
             },
             None,
         )
@@ -4414,6 +4431,7 @@ mod tests {
                     level: Level::Store,
                     password: pw.map(str::to_string),
                     split_size: None,
+                    filter: ziplark_core::CreateFilter::default(),
                 },
                 None,
             )
@@ -4583,6 +4601,7 @@ mod tests {
                 level: Level::Store,
                 password: Some("init-race-pw".to_string()),
                 split_size: None,
+                filter: ziplark_core::CreateFilter::default(),
             },
             None,
         )
@@ -4652,6 +4671,7 @@ mod tests {
                 level: Level::Store,
                 password: Some("init-pw".to_string()),
                 split_size: None,
+                filter: ziplark_core::CreateFilter::default(),
             },
             None,
         )
@@ -4739,6 +4759,7 @@ mod tests {
                 level: Level::Store,
                 password: Some("right-pw".to_string()),
                 split_size: None,
+                filter: ziplark_core::CreateFilter::default(),
             },
             None,
         )

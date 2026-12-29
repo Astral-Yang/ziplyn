@@ -21,6 +21,7 @@
 mod detect;
 mod encoding;
 mod error;
+mod filter;
 mod formats;
 mod matcher;
 mod model;
@@ -29,6 +30,7 @@ pub mod volumes;
 
 pub use detect::{detect, detect_by_extension};
 pub use error::{Error, Result};
+pub use filter::{resolve_presets, CreateFilter, ExcludePreset};
 #[doc(hidden)]
 pub use formats::with_worker_threads;
 pub use matcher::{MatchMode, Selector};
@@ -196,6 +198,8 @@ pub struct CreateOptions {
     /// the created archive exceeds `split_size`, the output is sliced into
     /// `<output>.001`, `<output>.002`, … volume files.
     pub split_size: Option<u64>,
+    /// Optional exclude / `.gitignore` filter applied while scanning input directories.
+    pub filter: CreateFilter,
 }
 
 impl CreateOptions {
@@ -205,6 +209,7 @@ impl CreateOptions {
             level: Level::Default,
             password: None,
             split_size: None,
+            filter: CreateFilter::default(),
         }
     }
 }
@@ -1196,17 +1201,33 @@ pub fn add(
     }
 
     // For 7z and tar variants: unpack existing entries into a clean temporary
-    // staging directory, overlay `inputs`, and re-pack atomically (or overwrite
-    // in place when running inside a sandbox without parent-dir write access).
+    // staging directory, overlay filtered `inputs`, and re-pack atomically (or
+    // overwrite in place when running inside a sandbox without parent-dir write access).
     let stage = unpack_stage("ziplark-add-", archive, opts.password.clone(), None)?;
 
-    // Copy each new input into `stage/<file_name>`.
-    for input in inputs {
-        let name = input
-            .file_name()
-            .ok_or_else(|| Error::other(format!("invalid input path: {}", input.display())))?;
-        let dst = stage.path().join(name);
-        copy_tree(input, &dst)?;
+    // Copy each new (filtered) input entry into `stage/<rel>` so existing archive
+    // entries are never dropped by `opts.filter`.
+    let collected = formats::collect_inputs_filtered(inputs, &opts.filter)?;
+    for item in &collected {
+        let dst = formats::safe_join(stage.path(), item.rel.trim_end_matches('/'))?;
+        match item.kind {
+            formats::InputKind::EmptyDir => {
+                std::fs::create_dir_all(&dst)?;
+            }
+            formats::InputKind::Symlink => {
+                if let Some(p) = dst.parent() {
+                    std::fs::create_dir_all(p)?;
+                }
+                let target = std::fs::read_link(&item.path)?;
+                if std::fs::symlink_metadata(&dst).is_ok() {
+                    let _ = std::fs::remove_file(&dst);
+                }
+                formats::create_symlink(&target.to_string_lossy(), &dst)?;
+            }
+            formats::InputKind::File => {
+                copy_tree(&item.path, &dst)?;
+            }
+        }
     }
 
     let mut rep = repack_stage(
@@ -1218,6 +1239,7 @@ pub fn add(
             level: opts.level,
             password: opts.password.clone(),
             split_size: None,
+            filter: CreateFilter::default(),
         },
         progress,
     )?;
@@ -1421,6 +1443,7 @@ pub fn remove(
             level: opts.level,
             password: opts.password.clone(),
             split_size: None,
+            filter: CreateFilter::default(),
         },
         progress,
     )?;
@@ -1739,6 +1762,7 @@ pub fn rename(
             level: opts.level,
             password: opts.password.clone(),
             split_size: None,
+            filter: CreateFilter::default(),
         },
         progress,
     )?;

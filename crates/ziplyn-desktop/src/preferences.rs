@@ -28,7 +28,115 @@ impl Density {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct CompressionFilterSettings {
+    pub respect_gitignore: bool,
+    pub exclude_os_clutter: bool,
+    pub exclude_frontend: bool,
+    pub exclude_vcs: bool,
+    pub exclude_build_artifacts: bool,
+    pub exclude_ide: bool,
+    pub custom_excludes: String,
+}
+
+impl CompressionFilterSettings {
+    /// Split `custom_excludes` by newlines, ASCII/Chinese commas, or semicolons,
+    /// trimming whitespace and dropping empty entries.
+    pub fn custom_patterns(&self) -> Vec<String> {
+        self.custom_excludes
+            .split(['\n', '\r', ',', '，', ';', '；'])
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(String::from)
+            .collect()
+    }
+
+    /// Convert desktop compression filter preferences into a `ziplark_core::CreateFilter`.
+    pub fn to_filter(&self) -> ziplark_core::CreateFilter {
+        use ziplark_core::ExcludePreset;
+        let mut filter = ziplark_core::CreateFilter::new().with_gitignore(self.respect_gitignore);
+        if self.exclude_os_clutter {
+            filter.extend_preset(ExcludePreset::OsClutter);
+        }
+        if self.exclude_frontend {
+            filter.extend_preset(ExcludePreset::Frontend);
+        }
+        if self.exclude_vcs {
+            filter.extend_preset(ExcludePreset::Vcs);
+        }
+        if self.exclude_build_artifacts {
+            filter.extend_preset(ExcludePreset::BuildArtifacts);
+        }
+        if self.exclude_ide {
+            filter.extend_preset(ExcludePreset::Ide);
+        }
+        filter.extend_excludes(self.custom_patterns());
+        filter
+    }
+
+    /// Count how many filter groups/rules are currently enabled (for summary UI).
+    pub fn preset_count(&self) -> usize {
+        usize::from(self.exclude_os_clutter)
+            + usize::from(self.exclude_frontend)
+            + usize::from(self.exclude_vcs)
+            + usize::from(self.exclude_build_artifacts)
+            + usize::from(self.exclude_ide)
+    }
+
+    pub fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
+
+    fn parse_json(value: &serde_json::Value) -> Self {
+        let d = Self::default();
+        Self {
+            respect_gitignore: value["respect_gitignore"]
+                .as_bool()
+                .unwrap_or(d.respect_gitignore),
+            exclude_os_clutter: value["exclude_os_clutter"]
+                .as_bool()
+                .unwrap_or(d.exclude_os_clutter),
+            exclude_frontend: value["exclude_frontend"]
+                .as_bool()
+                .unwrap_or(d.exclude_frontend),
+            exclude_vcs: value["exclude_vcs"].as_bool().unwrap_or(d.exclude_vcs),
+            exclude_build_artifacts: value["exclude_build_artifacts"]
+                .as_bool()
+                .unwrap_or(d.exclude_build_artifacts),
+            exclude_ide: value["exclude_ide"].as_bool().unwrap_or(d.exclude_ide),
+            custom_excludes: value["custom_excludes"]
+                .as_str()
+                .map(String::from)
+                .unwrap_or(d.custom_excludes),
+        }
+    }
+
+    fn merge_into(latest: &mut Self, old: &Self, new: &Self) {
+        if old.respect_gitignore != new.respect_gitignore {
+            latest.respect_gitignore = new.respect_gitignore;
+        }
+        if old.exclude_os_clutter != new.exclude_os_clutter {
+            latest.exclude_os_clutter = new.exclude_os_clutter;
+        }
+        if old.exclude_frontend != new.exclude_frontend {
+            latest.exclude_frontend = new.exclude_frontend;
+        }
+        if old.exclude_vcs != new.exclude_vcs {
+            latest.exclude_vcs = new.exclude_vcs;
+        }
+        if old.exclude_build_artifacts != new.exclude_build_artifacts {
+            latest.exclude_build_artifacts = new.exclude_build_artifacts;
+        }
+        if old.exclude_ide != new.exclude_ide {
+            latest.exclude_ide = new.exclude_ide;
+        }
+        if old.custom_excludes != new.custom_excludes {
+            latest.custom_excludes = new.custom_excludes.clone();
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
 pub struct Settings {
     pub double_click_smart_extract: bool,
     pub open_after_extract: bool,
@@ -39,6 +147,7 @@ pub struct Settings {
     pub auto_try_saved_passwords: bool,
     pub auto_try_clipboard_password: bool,
     pub password_save_mode: PasswordSaveMode,
+    pub compression_filter: CompressionFilterSettings,
 }
 
 impl Default for Settings {
@@ -53,11 +162,12 @@ impl Default for Settings {
             auto_try_saved_passwords: true,
             auto_try_clipboard_password: true,
             password_save_mode: PasswordSaveMode::Session,
+            compression_filter: CompressionFilterSettings::default(),
         }
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct Preferences {
     pub lang: Lang,
     pub appearance: Appearance,
@@ -156,10 +266,13 @@ impl Preferences {
                     .unwrap_or(defaults.auto_try_clipboard_password),
                 password_save_mode: serde_json::from_value(settings["password_save_mode"].clone())
                     .unwrap_or(defaults.password_save_mode),
+                compression_filter: CompressionFilterSettings::parse_json(
+                    &settings["compression_filter"],
+                ),
             },
         }
     }
-    fn save(self, path: &Path) -> io::Result<()> {
+    fn save(&self, path: &Path) -> io::Result<()> {
         let dir = path.parent().unwrap();
         fs::create_dir_all(dir)?;
         let mut tmp = tempfile::NamedTempFile::new_in(dir)?;
@@ -204,7 +317,7 @@ fn save_changes(file: &Path, before: Preferences, after: Preferences) -> io::Res
     lock.lock()?;
     let mut latest = match fs::read(file) {
         Ok(bytes) => Preferences::parse(&bytes),
-        Err(e) if e.kind() == io::ErrorKind::NotFound => before,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => before.clone(),
         Err(e) => return Err(e),
     };
     if before.lang != after.lang {
@@ -239,7 +352,29 @@ fn save_changes(file: &Path, before: Preferences, after: Preferences) -> io::Res
     if old.password_save_mode != new.password_save_mode {
         latest.settings.password_save_mode = new.password_save_mode;
     }
+    CompressionFilterSettings::merge_into(
+        &mut latest.settings.compression_filter,
+        &old.compression_filter,
+        &new.compression_filter,
+    );
     latest.save(file)
+}
+
+fn drain_save_batch(
+    rx: &mpsc::Receiver<Request>,
+    mut after: Preferences,
+) -> (Preferences, Option<mpsc::Sender<io::Result<Preferences>>>) {
+    loop {
+        match rx.try_recv() {
+            Ok(Request::Save(_, next_after)) => {
+                after = next_after;
+            }
+            Ok(Request::Reload(reply)) => {
+                return (after, Some(reply));
+            }
+            Err(_) => return (after, None),
+        }
+    }
 }
 
 // Ordered reads see all earlier local changes. Drain on process shutdown.
@@ -253,11 +388,16 @@ impl Writer {
         let (tx, rx) = mpsc::channel();
         let (err, errors) = mpsc::channel();
         let worker = thread::spawn(move || {
-            for request in rx {
+            while let Ok(request) = rx.recv() {
                 match request {
                     Request::Save(before, after) => {
+                        let (after, pending_reload) = drain_save_batch(&rx, after);
                         if let Err(e) = path().and_then(|file| save_changes(&file, before, after)) {
                             let _ = err.send(format!("Preferences: {e}"));
+                            waker.wake();
+                        }
+                        if let Some(reply) = pending_reload {
+                            let _ = reply.send(Preferences::load_checked());
                             waker.wake();
                         }
                     }
@@ -309,22 +449,29 @@ mod tests {
         let file = dir.path().join("preferences.json");
         let initial = Preferences::parse(b"{}");
         initial.save(&file).unwrap();
-        let mut desktop = initial;
+        let mut desktop = initial.clone();
         desktop.settings.open_after_extract = false;
         desktop.settings.density = Density::Comfortable;
         desktop.settings.auto_try_clipboard_password = false;
+        desktop.settings.compression_filter.exclude_frontend = true;
+        desktop.settings.compression_filter.custom_excludes = "*.log".into();
         desktop.appearance = Appearance::Dark;
-        let mut quick = initial;
+        let mut quick = initial.clone();
         quick.settings.auto_close_progress = true;
         quick.settings.password_save_mode = PasswordSaveMode::Permanent;
+        quick.settings.compression_filter.respect_gitignore = true;
+        quick.settings.compression_filter.exclude_vcs = true;
         std::thread::scope(|scope| {
-            for edited in [quick, desktop] {
+            for edited in [quick, desktop.clone()] {
                 let path = &file;
-                scope.spawn(move || save_changes(path, initial, edited).unwrap());
+                let init = initial.clone();
+                scope.spawn(move || save_changes(path, init, edited).unwrap());
             }
         });
         desktop.settings.auto_close_progress = true;
         desktop.settings.password_save_mode = PasswordSaveMode::Permanent;
+        desktop.settings.compression_filter.respect_gitignore = true;
+        desktop.settings.compression_filter.exclude_vcs = true;
         assert_eq!(Preferences::parse(&fs::read(file).unwrap()), desktop);
     }
 
@@ -366,6 +513,15 @@ mod tests {
                 auto_try_saved_passwords: false,
                 auto_try_clipboard_password: false,
                 password_save_mode: PasswordSaveMode::Permanent,
+                compression_filter: CompressionFilterSettings {
+                    respect_gitignore: true,
+                    exclude_os_clutter: true,
+                    exclude_frontend: true,
+                    exclude_vcs: true,
+                    exclude_build_artifacts: false,
+                    exclude_ide: true,
+                    custom_excludes: "*.log\n*.tmp，build/；cache".into(),
+                },
             },
         };
         prefs.save(&file).unwrap();
@@ -451,18 +607,87 @@ mod tests {
             });
 
             for i in 0..80 {
-                let mut after = initial;
+                let mut after = initial.clone();
                 after.appearance = if i % 2 == 0 {
                     Appearance::Dark
                 } else {
                     Appearance::Light
                 };
-                save_changes(&file, initial, after).unwrap();
+                save_changes(&file, initial.clone(), after.clone()).unwrap();
                 initial = after;
             }
             done.store(true, std::sync::atomic::Ordering::Relaxed);
             let reads = reader.join().unwrap();
             assert!(reads > 0);
         });
+    }
+
+    #[test]
+    fn compression_filter_splitting_and_independent_fallback() {
+        let prefs = Preferences::parse(
+            r#"{"settings":{"compression_filter":{
+                "respect_gitignore":true,
+                "exclude_os_clutter":"yes",
+                "exclude_frontend":true,
+                "exclude_vcs":123,
+                "exclude_build_artifacts":true,
+                "exclude_ide":false,
+                "custom_excludes":" *.log , *.tmp，build/ ; cache；\n  dist/  \r\n"
+            }}}"#
+            .as_bytes(),
+        );
+        let cf = &prefs.settings.compression_filter;
+        assert!(cf.respect_gitignore);
+        assert!(!cf.exclude_os_clutter);
+        assert!(cf.exclude_frontend);
+        assert!(!cf.exclude_vcs);
+        assert!(cf.exclude_build_artifacts);
+        assert!(!cf.exclude_ide);
+        assert_eq!(
+            cf.custom_patterns(),
+            vec!["*.log", "*.tmp", "build/", "cache", "dist/"]
+        );
+
+        let filter = cf.to_filter();
+        assert!(filter.respect_gitignore);
+        assert!(filter.exclude.contains(&"node_modules".to_string()));
+        assert!(filter.exclude.contains(&"target".to_string()));
+        assert!(filter.exclude.contains(&"*.log".to_string()));
+        assert!(filter.exclude.contains(&"cache".to_string()));
+        assert!(!filter.exclude.contains(&".git".to_string()));
+        assert!(!filter.exclude.contains(&".DS_Store".to_string()));
+    }
+
+    #[test]
+    fn writer_coalesces_consecutive_saves_and_flushes_before_reload() {
+        let (tx, rx) = mpsc::channel();
+        let p0 = Preferences::parse(b"{}");
+        let mut p1 = p0.clone();
+        p1.settings.compression_filter.custom_excludes = "*".into();
+        let mut p2 = p1.clone();
+        p2.settings.compression_filter.custom_excludes = "*.l".into();
+        let mut p3 = p2.clone();
+        p3.settings.compression_filter.custom_excludes = "*.log".into();
+        let (reload_tx, _reload_rx) = mpsc::channel();
+
+        tx.send(Request::Save(p1.clone(), p2.clone())).unwrap();
+        tx.send(Request::Save(p2, p3.clone())).unwrap();
+        tx.send(Request::Reload(reload_tx)).unwrap();
+
+        let (merged_after, pending_reload) = drain_save_batch(&rx, p1);
+        assert_eq!(merged_after, p3);
+        assert!(pending_reload.is_some());
+        assert!(rx.try_recv().is_err());
+
+        // Merge with an external change keeps both the coalesced edit and external toggle.
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("preferences.json");
+        let mut external = p0.clone();
+        external.settings.open_after_extract = false;
+        external.save(&file).unwrap();
+        save_changes(&file, p0, merged_after).unwrap();
+        let on_disk = Preferences::parse(&fs::read(&file).unwrap());
+        assert!(!on_disk.settings.open_after_extract);
+        assert_eq!(on_disk.settings.compression_filter.custom_excludes, "*.log");
     }
 }

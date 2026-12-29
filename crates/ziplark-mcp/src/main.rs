@@ -7,10 +7,10 @@
 
 use ziplark_core::{
     add, convert, create, detect, detect_by_extension, diff, extract, grep, hash, list,
-    parse_byte_size, read_entry, remove, rename, test, ConvertOptions, CreateOptions, DiffOptions,
-    ExtractOptions, Format, GrepOptions, HashAlgorithm, HashOptions, Level, ListOptions, MatchMode,
-    ReadOptions, RemoveOptions, RenameOptions, Selector, DEFAULT_GREP_MAX_FILE_SIZE,
-    DEFAULT_GREP_MAX_MATCHES,
+    parse_byte_size, read_entry, remove, rename, resolve_presets, test, ConvertOptions,
+    CreateFilter, CreateOptions, DiffOptions, ExtractOptions, Format, GrepOptions, HashAlgorithm,
+    HashOptions, Level, ListOptions, MatchMode, ReadOptions, RemoveOptions, RenameOptions,
+    Selector, DEFAULT_GREP_MAX_FILE_SIZE, DEFAULT_GREP_MAX_MATCHES,
 };
 use serde_json::{json, Value};
 use std::io::{BufRead, Write};
@@ -240,7 +240,13 @@ readable files out of a damaged archive, or out of a volume set with a volume mi
                     "format": { "type": "string", "description": "zip|7z|tar|tar.gz|tar.bz2|tar.xz|tar.zst|tar.lz4|gz|bz2|xz|zst|lz4" },
                     "level": { "type": "string", "description": "store|fast|default|best" },
                     "password": pw.clone(),
-                    "split_size": { "type": "string", "description": "Optional volume split size, e.g. '100M', '700M', '2G'" }
+                    "split_size": { "type": "string", "description": "Optional volume split size, e.g. '100M', '700M', '2G'" },
+                    "exclude": { "type": "array", "items": { "type": "string" },
+                        "description": "Exclude patterns (bare names, trailing `/` for dirs, *, ?, ** globs, and `!` negation)" },
+                    "respect_gitignore": { "type": "boolean",
+                        "description": "Recursively load and apply `.gitignore` files inside input directories" },
+                    "exclude_presets": { "type": "array", "items": { "type": "string" },
+                        "description": "Built-in exclude presets: os_clutter, frontend, vcs, build_artifacts, ide" }
                 } }
         }));
         tools.push(json!({
@@ -251,7 +257,13 @@ readable files out of a damaged archive, or out of a volume set with a volume mi
                     "archive": { "type": "string" },
                     "inputs": { "type": "array", "items": { "type": "string" } },
                     "level": { "type": "string", "description": "store|fast|default|best" },
-                    "password": pw.clone()
+                    "password": pw.clone(),
+                    "exclude": { "type": "array", "items": { "type": "string" },
+                        "description": "Exclude patterns (bare names, trailing `/` for dirs, *, ?, ** globs, and `!` negation)" },
+                    "respect_gitignore": { "type": "boolean",
+                        "description": "Recursively load and apply `.gitignore` files inside input directories" },
+                    "exclude_presets": { "type": "array", "items": { "type": "string" },
+                        "description": "Built-in exclude presets: os_clutter, frontend, vcs, build_artifacts, ide" }
                 } }
         }));
         tools.push(json!({
@@ -619,6 +631,27 @@ fn call_extract(args: &Value) -> Result<String, String> {
     jsonify(&out)
 }
 
+fn parse_filter(args: &Value) -> Result<CreateFilter, String> {
+    let exclude: Vec<String> = args
+        .get("exclude")
+        .and_then(|v| v.as_array())
+        .map(|a| a.iter().filter_map(|x| x.as_str().map(String::from)).collect())
+        .unwrap_or_default();
+    let preset_names: Vec<String> = args
+        .get("exclude_presets")
+        .and_then(|v| v.as_array())
+        .map(|a| a.iter().filter_map(|x| x.as_str().map(String::from)).collect())
+        .unwrap_or_default();
+    let respect_gitignore = args
+        .get("respect_gitignore")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    let mut filter = CreateFilter::new().with_gitignore(respect_gitignore);
+    filter.extend_presets(resolve_presets(&preset_names).map_err(|e| e.to_string())?);
+    filter.extend_excludes(exclude);
+    Ok(filter)
+}
+
 fn call_create(args: &Value) -> Result<String, String> {
     let output = str_arg(args, "output")?;
     let inputs: Vec<PathBuf> = args
@@ -639,11 +672,13 @@ fn call_create(args: &Value) -> Result<String, String> {
         Some(s) if !s.trim().is_empty() => Some(parse_byte_size(&s).map_err(|e| e.to_string())?),
         _ => None,
     };
+    let filter = parse_filter(args)?;
     let opts = CreateOptions {
         format: fmt,
         level: parse_level(opt_str(args, "level").as_deref()),
         password: opt_str(args, "password"),
         split_size,
+        filter,
     };
     let report = create(output, &inputs, &opts, None).map_err(|e| e.to_string())?;
     jsonify(&report)
@@ -717,11 +752,13 @@ fn call_add(args: &Value) -> Result<String, String> {
     let fmt = detect(std::path::Path::new(archive))
         .or_else(|| format_from_name(archive))
         .ok_or_else(|| format!("cannot infer archive format from '{archive}'"))?;
+    let filter = parse_filter(args)?;
     let opts = CreateOptions {
         format: fmt,
         level: parse_level(opt_str(args, "level").as_deref()),
         password: opt_str(args, "password"),
         split_size: None,
+        filter,
     };
     let report = add(archive, &inputs, &opts, None).map_err(|e| e.to_string())?;
     jsonify(&report)
@@ -797,6 +834,7 @@ fn call_convert(args: &Value) -> Result<String, String> {
             level: parse_level(opt_str(args, "level").as_deref()),
             password: None,
             split_size: None,
+            filter: CreateFilter::default(),
         },
     };
     let report = convert(source, output, &opts, None).map_err(|e| e.to_string())?;
@@ -927,6 +965,7 @@ mod tests {
                 level: Level::Fast,
                 password: None,
                 split_size: None,
+                filter: CreateFilter::default(),
             },
             None,
         )
@@ -1336,5 +1375,75 @@ mod tests {
                 .unwrap();
         assert_eq!(hash_val["files_hashed"], json!(2));
         assert_eq!(hash_val["entries"].as_array().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn create_tool_schema_and_filter_options_work() {
+        let tools = tool_defs(true);
+        let create_tool = tools
+            .iter()
+            .find(|t| t["name"] == "ziplark_create")
+            .expect("ziplark_create tool missing");
+        let props = &create_tool["inputSchema"]["properties"];
+        assert!(props.get("exclude").is_some());
+        assert!(props.get("respect_gitignore").is_some());
+        assert!(props.get("exclude_presets").is_some());
+
+        let dir = tmpdir("mcp-filter");
+        let proj = dir.join("proj");
+        std::fs::create_dir_all(proj.join("src")).unwrap();
+        std::fs::create_dir_all(proj.join("node_modules/pkg")).unwrap();
+        std::fs::write(proj.join(".gitignore"), b"ignored.tmp\n").unwrap();
+        std::fs::write(proj.join("src/main.rs"), b"fn main() {}").unwrap();
+        std::fs::write(proj.join("ignored.tmp"), b"skip").unwrap();
+        std::fs::write(proj.join("app.log"), b"skip").unwrap();
+        std::fs::write(proj.join("node_modules/pkg/index.js"), b"skip").unwrap();
+
+        let archive = dir.join("filtered.zip");
+        call(
+            "ziplark_create",
+            json!({
+                "output": archive.to_str().unwrap(),
+                "inputs": [proj.to_str().unwrap()],
+                "exclude": ["*.log"],
+                "respect_gitignore": true,
+                "exclude_presets": ["frontend"]
+            }),
+        );
+        let info = list(&archive, &ListOptions::default()).unwrap();
+        let mut names: Vec<String> = info.entries.into_iter().map(|e| e.path).collect();
+        names.sort();
+        assert_eq!(names, vec!["proj/.gitignore", "proj/src/main.rs"]);
+
+        let add_tool = tools
+            .iter()
+            .find(|t| t["name"] == "ziplark_add")
+            .expect("ziplark_add tool missing");
+        let add_props = &add_tool["inputSchema"]["properties"];
+        assert!(add_props.get("exclude").is_some());
+        assert!(add_props.get("respect_gitignore").is_some());
+        assert!(add_props.get("exclude_presets").is_some());
+
+        let extra = dir.join("extra");
+        std::fs::create_dir_all(extra.join("dist")).unwrap();
+        std::fs::write(extra.join("keep.txt"), b"keep").unwrap();
+        std::fs::write(extra.join("drop.log"), b"skip").unwrap();
+        std::fs::write(extra.join("dist/out.js"), b"skip").unwrap();
+        call(
+            "ziplark_add",
+            json!({
+                "archive": archive.to_str().unwrap(),
+                "inputs": [extra.to_str().unwrap()],
+                "exclude": ["*.log"],
+                "exclude_presets": ["frontend"]
+            }),
+        );
+        let info = list(&archive, &ListOptions::default()).unwrap();
+        let mut names: Vec<String> = info.entries.into_iter().map(|e| e.path).collect();
+        names.sort();
+        assert_eq!(
+            names,
+            vec!["extra/keep.txt", "proj/.gitignore", "proj/src/main.rs"]
+        );
     }
 }

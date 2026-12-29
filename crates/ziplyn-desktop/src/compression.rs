@@ -272,6 +272,7 @@ pub(crate) fn execute(
         level: req.level,
         password: req.password.filter(|s| !s.is_empty()),
         split_size: req.split_size.as_deref().map(parse_byte_size).transpose()?,
+        filter: req.filter,
     };
     let total = if req.separate { req.inputs.len() } else { 1 };
     let mut batch = BatchReport::default();
@@ -341,6 +342,7 @@ mod tests {
             level: Level::Default,
             password: None,
             split_size: None,
+            filter: ziplark_core::CreateFilter::default(),
         }
     }
 
@@ -512,5 +514,30 @@ mod tests {
             OsString::from("Archive.zip")
         );
         assert_eq!(output_name(&[], "zip"), OsString::from("Archive.zip"));
+    }
+
+    #[test]
+    fn execute_applies_compression_filter_to_archive() {
+        let dir = tempfile::tempdir().unwrap();
+        let proj = dir.path().join("project");
+        fs::create_dir_all(proj.join("src")).unwrap();
+        fs::create_dir_all(proj.join("node_modules/pkg")).unwrap();
+        fs::write(proj.join("src/main.rs"), b"fn main() {}").unwrap();
+        fs::write(proj.join("debug.log"), b"noise").unwrap();
+        fs::write(proj.join("node_modules/pkg/index.js"), b"dep").unwrap();
+
+        let out_dir = dir.path().join("out");
+        let mut req = request(vec![proj], out_dir.clone());
+        let mut filter = ziplark_core::CreateFilter::new()
+            .with_preset(ziplark_core::ExcludePreset::Frontend);
+        filter.extend_excludes(vec!["*.log".into()]);
+        req.filter = filter;
+
+        let report = execute(req, 9, &AtomicBool::new(false), |_| {}).unwrap();
+        assert!(report.success(), "{report:?}");
+        let info = ziplark_core::list(&report.completed[0].output, &ziplark_core::ListOptions::default())
+            .unwrap();
+        let names: Vec<String> = info.entries.into_iter().map(|e| e.path).collect();
+        assert_eq!(names, vec!["project/src/main.rs"]);
     }
 }

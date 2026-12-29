@@ -99,6 +99,7 @@ pub fn compress_zip_batch(
         level,
         password,
         split_size: None,
+        filter: crate::CreateFilter::default(),
     };
     let report = create(&out, &inputs, &opts, None)?;
     notify(

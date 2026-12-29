@@ -3,7 +3,7 @@ use crate::error::{Error, Result};
 use crate::formats::async_writer::{AsyncFileWriter, WriteJob, ASYNC_MAX_FILE_BYTES};
 use crate::formats::par_gzip::ParGzEncoder;
 use crate::formats::{
-    collect_inputs, copy_watched_limited_with_buf, create_file, prepare_dir, read_bounded, report,
+    collect_inputs_filtered, copy_watched_limited_with_buf, create_file, prepare_dir, read_bounded, report,
     restore_file_metadata_handle, unpack_link, worker_threads, DestGuard, ExtractBudget, Input,
     InputKind, COPY_CHUNK, IO_BUF_BYTES,
 };
@@ -459,7 +459,7 @@ pub fn create(
     opts: &CreateOptions,
     progress: ProgressFn,
 ) -> Result<CreateReport> {
-    let files = collect_inputs(inputs)?;
+    let files = collect_inputs_filtered(inputs, &opts.filter)?;
     let out = BufWriter::with_capacity(IO_BUF_BYTES, File::create(output)?);
     let threads = worker_threads();
 

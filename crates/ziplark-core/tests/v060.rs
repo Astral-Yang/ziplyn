@@ -265,6 +265,7 @@ fn create_with_split_size_produces_volumes_and_roundtrips() {
                 level: Level::Store,
                 password: None,
                 split_size: Some(64 * 1024), // 64 KiB per volume -> ~4 volumes
+                filter: ziplark_core::CreateFilter::default(),
             },
             None,
         )

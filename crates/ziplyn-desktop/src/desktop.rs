@@ -79,7 +79,7 @@ pub enum LaunchCommand {
 
 impl LaunchCommand {
     /// Only a file association may turn a request to browse into a shell job.
-    pub fn smart_extract_paths(&self, settings: Settings) -> Option<&[PathBuf]> {
+    pub fn smart_extract_paths(&self, settings: &Settings) -> Option<&[PathBuf]> {
         match self {
             Self::Association(paths)
                 if settings.double_click_smart_extract && !paths.is_empty() =>
@@ -241,7 +241,7 @@ impl ZiplynDesktop {
             appearance,
             settings,
         } = Preferences::load();
-        main_app.preferences = settings;
+        main_app.preferences = settings.clone();
         main_app.set_lang(lang);
         main_app.set_appearance(appearance);
         main_app.start_vault_init();
@@ -302,7 +302,7 @@ impl ZiplynDesktop {
         let win = Window::named(("archive", id));
         let title = title_for_path(initial.as_deref());
         let mut state = ZiplynApp::new(initial);
-        state.preferences = self.shared_settings;
+        state.preferences = self.shared_settings.clone();
         state.set_appearance(self.shared_appearance);
         state.set_lang(self.shared_lang);
         self.restore_window_vault(&mut state);
@@ -325,7 +325,7 @@ impl ZiplynDesktop {
                 app.focus_window_with_token(first_win, token);
             } else {
                 let mut state = ZiplynApp::new(None);
-                state.preferences = self.shared_settings;
+                state.preferences = self.shared_settings.clone();
                 state.set_appearance(self.shared_appearance);
                 state.set_lang(self.shared_lang);
                 self.restore_window_vault(&mut state);
@@ -396,7 +396,7 @@ impl ZiplynDesktop {
         token: Option<&str>,
         app: &mut AppControl<'_>,
     ) {
-        if let Some(paths) = command.smart_extract_paths(self.shared_settings) {
+        if let Some(paths) = command.smart_extract_paths(&self.shared_settings) {
             // CPUI already owns the event loop. Start the same shell job as a cold launch.
             let launched = std::env::current_exe().and_then(|exe| {
                 std::process::Command::new(exe)
@@ -499,9 +499,9 @@ impl ZiplynDesktop {
         if let Some(rx) = &self.refresh {
             match rx.try_recv() {
                 Ok(Ok(prefs)) => {
-                    self.shared_settings = prefs.settings;
+                    self.shared_settings = prefs.settings.clone();
                     for state in self.windows.values_mut() {
-                        state.preferences = prefs.settings;
+                        state.preferences = prefs.settings.clone();
                     }
                     self.refresh = None;
                 }
@@ -535,12 +535,12 @@ impl ZiplynDesktop {
         let previous = Preferences {
             lang: self.shared_lang,
             appearance: self.shared_appearance,
-            settings: self.shared_settings,
+            settings: self.shared_settings.clone(),
         };
         let app_changed = src.appearance() != self.shared_appearance;
         let lang_changed = src.lang() != self.shared_lang;
         let settings_changed = src.preferences != self.shared_settings;
-        self.shared_settings = src.preferences;
+        self.shared_settings = src.preferences.clone();
         let src_pws = src.vault_snapshot();
         let vault_changed = src_pws != self.shared_vault_snapshot;
 
@@ -575,7 +575,7 @@ impl ZiplynDesktop {
                     Preferences {
                         lang: self.shared_lang,
                         appearance: self.shared_appearance,
-                        settings: self.shared_settings,
+                        settings: self.shared_settings.clone(),
                     },
                 )
             });
@@ -602,7 +602,7 @@ impl ZiplynDesktop {
                     state.set_lang(self.shared_lang);
                 }
                 if settings_changed {
-                    state.preferences = self.shared_settings;
+                    state.preferences = self.shared_settings.clone();
                 }
                 if vault_changed {
                     state.sync_vault_snapshot(&self.shared_vault_snapshot);
@@ -655,7 +655,7 @@ impl App for ZiplynDesktop {
         // 3. Handle macOS Dock icon clicks when all windows were closed.
         if app.reopened() && app.windows().is_empty() {
             let mut state = ZiplynApp::new(None);
-            state.preferences = self.shared_settings;
+            state.preferences = self.shared_settings.clone();
             state.set_appearance(self.shared_appearance);
             state.set_lang(self.shared_lang);
             self.restore_window_vault(&mut state);
@@ -789,7 +789,7 @@ mod tests {
         let mut desktop = ZiplynDesktop::new(vec![], None);
         desktop.shared_settings.auto_close_progress = false;
         let state = desktop.windows.get_mut(&Window::MAIN).unwrap();
-        state.preferences = desktop.shared_settings;
+        state.preferences = desktop.shared_settings.clone();
         state.create.show_progress = true;
         desktop.completions.push((
             Window::MAIN,
@@ -859,23 +859,23 @@ mod tests {
         let parse =
             |action: &str| parse_launch_command(cwd.path(), &[action.into(), "文件 1.zip".into()]);
         let associated = parse("--association");
-        assert_eq!(associated.smart_extract_paths(Settings::default()), None);
+        assert_eq!(associated.smart_extract_paths(&Settings::default()), None);
         assert_eq!(
-            associated.smart_extract_paths(on),
+            associated.smart_extract_paths(&on),
             Some(std::slice::from_ref(&archive))
         );
         assert_eq!(
             parse("open-archive"),
             LaunchCommand::OpenArchives(vec![archive.clone()])
         );
-        assert_eq!(parse("open-archive").smart_extract_paths(on), None);
-        assert_eq!(parse("compress-to").smart_extract_paths(on), None);
+        assert_eq!(parse("open-archive").smart_extract_paths(&on), None);
+        assert_eq!(parse("compress-to").smart_extract_paths(&on), None);
         assert_eq!(
             parse_launch_command(cwd.path(), &["文件 1.zip".into()]),
             LaunchCommand::OpenArchives(vec![archive])
         );
         assert_eq!(
-            parse_launch_command(cwd.path(), &["--association".into()]).smart_extract_paths(on),
+            parse_launch_command(cwd.path(), &["--association".into()]).smart_extract_paths(&on),
             None
         );
     }
@@ -892,7 +892,7 @@ mod tests {
         let (third, _) = desktop.alloc_window(None);
         let command = LaunchCommand::Association(vec![PathBuf::from("abc.zip")]);
         assert!(command
-            .smart_extract_paths(desktop.shared_settings)
+            .smart_extract_paths(&desktop.shared_settings)
             .is_some());
         for window in [second, third] {
             assert_eq!(
@@ -906,7 +906,7 @@ mod tests {
             .preferences
             .double_click_smart_extract = false;
         desktop.sync_shared_state(second);
-        assert_eq!(command.smart_extract_paths(desktop.shared_settings), None);
+        assert_eq!(command.smart_extract_paths(&desktop.shared_settings), None);
         assert!(
             !desktop
                 .window_app(Window::MAIN)

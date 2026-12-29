@@ -509,6 +509,7 @@ fn two_slot_reader_caches_ping_pong_seeks_and_split_zip_reads() {
             level: Level::Store,
             password: None,
             split_size: Some(100 * 1024),
+            filter: ziplark_core::CreateFilter::default(),
         },
         None,
     )
