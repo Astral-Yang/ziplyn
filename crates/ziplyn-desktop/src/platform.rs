@@ -4,6 +4,244 @@
 //! Password storage lives in `crate::vault` (`PasswordVault` + `VaultWorker`).
 
 use std::path::Path;
+use zeroize::Zeroizing;
+
+pub const CLIPBOARD_MAX_BYTES: usize = 4096;
+#[cfg(target_os = "windows")]
+const CLIPBOARD_MAX_UTF16_CHARS: usize = 4096;
+#[cfg(not(target_os = "windows"))]
+const CLIPBOARD_READ_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(800);
+
+/// Extract sanitized single-line password candidates from raw clipboard text.
+///
+/// Rejects empty, whitespace-only, NUL-containing, oversized (over 4096 bytes or
+/// over `MAX_PASSWORD_CHARS` chars), or multi-line content (newlines remaining after
+/// stripping leading/trailing CR/LF). Returns at most two deduplicated entries:
+/// the newline-stripped text and, if different and non-empty, its `.trim()`.
+pub fn extract_clipboard_candidates(raw: &str) -> Vec<Zeroizing<String>> {
+    if raw.is_empty() || raw.len() > CLIPBOARD_MAX_BYTES || raw.contains('\0') {
+        return Vec::new();
+    }
+    let stripped = raw.trim_matches(['\r', '\n']);
+    if stripped.is_empty() || stripped.contains(['\r', '\n']) {
+        return Vec::new();
+    }
+    let trimmed = stripped.trim();
+    if trimmed.is_empty() {
+        return Vec::new();
+    }
+    if stripped.chars().count() > crate::vault::MAX_PASSWORD_CHARS {
+        return Vec::new();
+    }
+    let mut out = Vec::with_capacity(2);
+    out.push(Zeroizing::new(stripped.to_string()));
+    if trimmed != stripped {
+        out.push(Zeroizing::new(trimmed.to_string()));
+    }
+    out
+}
+
+/// Read plain-text clipboard content safely across platforms and return
+/// sanitized password candidates wrapped in `Zeroizing<String>`.
+pub fn read_clipboard_password_candidates() -> Vec<Zeroizing<String>> {
+    read_clipboard_text()
+        .map(|text| extract_clipboard_candidates(&text))
+        .unwrap_or_default()
+}
+
+#[cfg(target_os = "windows")]
+fn read_clipboard_text() -> Option<Zeroizing<String>> {
+    use windows_sys::Win32::System::DataExchange::{
+        CloseClipboard, GetClipboardData, IsClipboardFormatAvailable, OpenClipboard,
+    };
+    use windows_sys::Win32::System::Memory::{GlobalLock, GlobalSize, GlobalUnlock};
+
+    const CF_UNICODETEXT: u32 = 13;
+
+    struct ClipboardGuard;
+    impl Drop for ClipboardGuard {
+        fn drop(&mut self) {
+            unsafe {
+                CloseClipboard();
+            }
+        }
+    }
+
+    struct GlobalLockGuard(windows_sys::Win32::Foundation::HGLOBAL);
+    impl Drop for GlobalLockGuard {
+        fn drop(&mut self) {
+            unsafe {
+                GlobalUnlock(self.0);
+            }
+        }
+    }
+
+    unsafe {
+        if IsClipboardFormatAvailable(CF_UNICODETEXT) == 0 {
+            return None;
+        }
+        let mut opened = false;
+        for attempt in 0..3 {
+            if OpenClipboard(std::ptr::null_mut()) != 0 {
+                opened = true;
+                break;
+            }
+            if attempt < 2 {
+                std::thread::sleep(std::time::Duration::from_millis(15));
+            }
+        }
+        if !opened {
+            return None;
+        }
+        let _clip = ClipboardGuard;
+
+        let handle = GetClipboardData(CF_UNICODETEXT);
+        if handle.is_null() {
+            return None;
+        }
+        let byte_len = GlobalSize(handle);
+        let max_units = (byte_len / std::mem::size_of::<u16>()).min(CLIPBOARD_MAX_UTF16_CHARS + 1);
+        if max_units == 0 {
+            return None;
+        }
+        let ptr = GlobalLock(handle);
+        if ptr.is_null() {
+            return None;
+        }
+        let _lock = GlobalLockGuard(handle);
+
+        let slice = std::slice::from_raw_parts(ptr as *const u16, max_units);
+        let Some(nul_pos) = slice.iter().position(|&u| u == 0) else {
+            // Either unterminated or exceeds CLIPBOARD_MAX_UTF16_CHARS.
+            return None;
+        };
+        if nul_pos == 0 || nul_pos > CLIPBOARD_MAX_UTF16_CHARS {
+            return None;
+        }
+        let mut units = Zeroizing::new(slice[..nul_pos].to_vec());
+        let decoded = Zeroizing::new(String::from_utf16_lossy(&units));
+        zeroize::Zeroize::zeroize(&mut *units);
+        Some(decoded)
+    }
+}
+
+#[cfg(not(target_os = "windows"))]
+enum ClipboardCmdResult {
+    Text(Zeroizing<String>),
+    /// Command exited successfully, but clipboard was empty, invalid UTF-8, or oversized.
+    EmptyOrTooLarge,
+    /// Command was missing, failed with non-zero exit status, or timed out.
+    Unavailable,
+}
+
+#[cfg(not(target_os = "windows"))]
+fn read_command_stdout_bounded(
+    program: &str,
+    args: &[&str],
+    timeout: std::time::Duration,
+    max_bytes: usize,
+) -> ClipboardCmdResult {
+    use std::io::Read;
+    use std::process::{Command, Stdio};
+
+    let Ok(mut child) = Command::new(program)
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+    else {
+        return ClipboardCmdResult::Unavailable;
+    };
+
+    let limit = (max_bytes as u64).saturating_add(1);
+    let stdout_handle = child.stdout.take().map(|out| {
+        std::thread::spawn(move || {
+            let mut buf = Zeroizing::new(Vec::new());
+            let _ = out.take(limit).read_to_end(&mut buf);
+            buf
+        })
+    });
+
+    let start = std::time::Instant::now();
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(st)) => break st,
+            Ok(None) => {
+                if start.elapsed() >= timeout {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return ClipboardCmdResult::Unavailable;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(15));
+            }
+            Err(_) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return ClipboardCmdResult::Unavailable;
+            }
+        }
+    };
+
+    if !status.success() {
+        return ClipboardCmdResult::Unavailable;
+    }
+    let Some(bytes) = stdout_handle.and_then(|h| h.join().ok()) else {
+        return ClipboardCmdResult::Unavailable;
+    };
+    if bytes.is_empty() || bytes.len() > max_bytes {
+        return ClipboardCmdResult::EmptyOrTooLarge;
+    }
+    match std::str::from_utf8(&bytes) {
+        Ok(text) => ClipboardCmdResult::Text(Zeroizing::new(text.to_string())),
+        Err(_) => ClipboardCmdResult::EmptyOrTooLarge,
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn read_clipboard_text() -> Option<Zeroizing<String>> {
+    match read_command_stdout_bounded(
+        "/usr/bin/pbpaste",
+        &[],
+        CLIPBOARD_READ_TIMEOUT,
+        CLIPBOARD_MAX_BYTES,
+    ) {
+        ClipboardCmdResult::Text(text) => Some(text),
+        ClipboardCmdResult::EmptyOrTooLarge | ClipboardCmdResult::Unavailable => None,
+    }
+}
+
+#[cfg(any(not(any(target_os = "windows", target_os = "macos")), test))]
+fn linux_clipboard_order(wayland: bool) -> &'static [(&'static str, &'static [&'static str])] {
+    const WAYLAND_FIRST: &[(&str, &[&str])] = &[
+        ("wl-paste", &["--no-newline"]),
+        ("xclip", &["-o", "-selection", "clipboard"]),
+        ("xsel", &["--clipboard", "--output"]),
+    ];
+    const X11_FIRST: &[(&str, &[&str])] = &[
+        ("xclip", &["-o", "-selection", "clipboard"]),
+        ("xsel", &["--clipboard", "--output"]),
+        ("wl-paste", &["--no-newline"]),
+    ];
+    if wayland {
+        WAYLAND_FIRST
+    } else {
+        X11_FIRST
+    }
+}
+
+#[cfg(not(any(target_os = "windows", target_os = "macos")))]
+fn read_clipboard_text() -> Option<Zeroizing<String>> {
+    let wayland = std::env::var_os("WAYLAND_DISPLAY").is_some_and(|v| !v.is_empty());
+    for (prog, args) in linux_clipboard_order(wayland) {
+        match read_command_stdout_bounded(prog, args, CLIPBOARD_READ_TIMEOUT, CLIPBOARD_MAX_BYTES) {
+            ClipboardCmdResult::Text(text) => return Some(text),
+            ClipboardCmdResult::EmptyOrTooLarge => return None,
+            ClipboardCmdResult::Unavailable => continue,
+        }
+    }
+    None
+}
 
 /// Reveal `path` in the operating system's native file manager without going
 /// through a command shell (avoids `cmd /C` or `explorer /select,` argument
@@ -487,5 +725,88 @@ mod tests {
         for name in ["dir/test.txt", "照片.png", "a.exe.pdf", "draft.docx", "sh"] {
             assert!(!super::requires_consent(name), "{name}");
         }
+    }
+
+    #[test]
+    fn extract_clipboard_candidates_handles_boundaries() {
+        let to_strs = |s: &str| -> Vec<String> {
+            super::extract_clipboard_candidates(s)
+                .into_iter()
+                .map(|z| z.as_str().to_string())
+                .collect()
+        };
+
+        // Empty and whitespace-only ignored.
+        assert!(to_strs("").is_empty());
+        assert!(to_strs("\r\n\n").is_empty());
+        assert!(to_strs("   \t  \r\n").is_empty());
+
+        // NUL byte ignored.
+        assert!(to_strs("abc\0def").is_empty());
+
+        // Multi-line ignored (even after stripping outer CR/LF).
+        assert!(to_strs("line1\nline2").is_empty());
+        assert!(to_strs("\r\nline1\r\nline2\r\n").is_empty());
+        assert!(to_strs("line1\rline2").is_empty());
+
+        // Oversized (> 4096 bytes or > MAX_PASSWORD_CHARS chars) ignored.
+        let over_bytes = "a".repeat(super::CLIPBOARD_MAX_BYTES + 1);
+        assert!(to_strs(&over_bytes).is_empty());
+        let over_chars = "a".repeat(crate::vault::MAX_PASSWORD_CHARS + 1);
+        assert!(to_strs(&over_chars).is_empty());
+        let exact_max = "a".repeat(crate::vault::MAX_PASSWORD_CHARS);
+        assert_eq!(to_strs(&exact_max), vec![exact_max]);
+
+        // Plain single-line (no surrounding spaces) produces single candidate.
+        assert_eq!(to_strs("S3cr3t!"), vec!["S3cr3t!"]);
+        assert_eq!(to_strs("\r\nS3cr3t!\r\n"), vec!["S3cr3t!"]);
+
+        // Leading/trailing spaces produce stripped raw text first, then trimmed deduplicated second.
+        assert_eq!(
+            to_strs("  S3cr3t! \r\n"),
+            vec!["  S3cr3t! ", "S3cr3t!"]
+        );
+        assert_eq!(to_strs("\tpass\t\n"), vec!["\tpass\t", "pass"]);
+
+        // Multi-byte UTF-8 within byte & char limits works cleanly.
+        let utf8 = "密 码#2026\r\n";
+        assert_eq!(to_strs(utf8), vec!["密 码#2026"]);
+        let utf8_over_bytes = "密".repeat(crate::vault::MAX_PASSWORD_CHARS); // 3072 bytes <= 4096
+        assert_eq!(to_strs(&utf8_over_bytes).len(), 1);
+    }
+
+    #[test]
+    fn linux_clipboard_order_prefers_wayland_when_set() {
+        let wl = super::linux_clipboard_order(true);
+        assert_eq!(wl[0].0, "wl-paste");
+        assert_eq!(wl[1].0, "xclip");
+        assert_eq!(wl[2].0, "xsel");
+
+        let x11 = super::linux_clipboard_order(false);
+        assert_eq!(x11[0].0, "xclip");
+        assert_eq!(x11[1].0, "xsel");
+        assert_eq!(x11[2].0, "wl-paste");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn clipboard_cmd_distinguishes_empty_success_from_failure() {
+        let timeout = std::time::Duration::from_millis(500);
+        assert!(matches!(
+            super::read_command_stdout_bounded("sh", &["-c", "true"], timeout, 64),
+            super::ClipboardCmdResult::EmptyOrTooLarge
+        ));
+        assert!(matches!(
+            super::read_command_stdout_bounded("sh", &["-c", "printf 'abc'"], timeout, 2),
+            super::ClipboardCmdResult::EmptyOrTooLarge
+        ));
+        assert!(matches!(
+            super::read_command_stdout_bounded("sh", &["-c", "exit 1"], timeout, 64),
+            super::ClipboardCmdResult::Unavailable
+        ));
+        assert!(matches!(
+            super::read_command_stdout_bounded("sh", &["-c", "printf 'secret'"], timeout, 64),
+            super::ClipboardCmdResult::Text(ref s) if s.as_str() == "secret"
+        ));
     }
 }

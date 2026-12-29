@@ -655,7 +655,14 @@ pub fn render_status_bar(app: &mut ZiplynApp, ui: &mut Ui<'_>) {
             if let Some(task) = &app.active_task {
                 if let Some((idx, total, ref label)) = task.trying_password {
                     let zh = app.lang == crate::i18n::Lang::ZhCn;
+                    let clip_lbl = app.t("vault_clipboard_label");
                     let text = match (label.as_deref(), zh) {
+                        (Some(lbl), true) if lbl == clip_lbl => {
+                            format!("正在尝试剪贴板密码 ({idx}/{total})…")
+                        }
+                        (Some(lbl), false) if lbl == clip_lbl => {
+                            format!("Trying password from clipboard ({idx}/{total})…")
+                        }
                         (Some(lbl), true) => format!("正在尝试已保存密码 ({idx}/{total}) · {lbl}"),
                         (None, true) => format!("正在尝试已保存密码 ({idx}/{total})…"),
                         (Some(lbl), false) => {

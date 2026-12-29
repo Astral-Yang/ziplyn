@@ -969,6 +969,39 @@ fn render_settings_sheet(app: &mut ZiplynApp, ui: &mut Ui<'_>) {
                             ))
                             .muted()
                             .text_sm();
+                            let lbl_auto_try_clip = app.lang.s("settings_auto_try_clipboard");
+                            let lbl_auto_try_clip_desc =
+                                app.lang.s("settings_auto_try_clipboard_desc");
+                            let lbl_pw_save_mode = app.lang.s("settings_password_save_mode");
+                            let lbl_pw_save_mode_desc =
+                                app.lang.s("settings_password_save_mode_desc");
+                            let mode_opts = [
+                                (crate::vault::PasswordSaveMode::Once, app.lang.s("pw_mode_once")),
+                                (
+                                    crate::vault::PasswordSaveMode::Session,
+                                    app.lang.s("pw_mode_session"),
+                                ),
+                                (
+                                    crate::vault::PasswordSaveMode::Permanent,
+                                    app.lang.s("pw_mode_permanent"),
+                                ),
+                            ];
+                            ui.switch(
+                                &mut app.preferences.auto_try_clipboard_password,
+                                lbl_auto_try_clip,
+                            );
+                            ui.text(lbl_auto_try_clip_desc).muted().text_sm();
+                            ui.column().w_fill().gap(8).children(|ui| {
+                                ui.text(lbl_pw_save_mode).font_medium().text_sm();
+                                if ui
+                                    .select(&mut app.preferences.password_save_mode, &mode_opts)
+                                    .w_fill()
+                                    .changed()
+                                {
+                                    app.password_save_mode = app.preferences.password_save_mode;
+                                }
+                                ui.text(lbl_pw_save_mode_desc).muted().text_sm();
+                            });
                         }
                         2 => {
                             ui.switch(
@@ -1867,7 +1900,8 @@ fn render_vault_dialog(app: &mut ZiplynApp, ui: &mut Ui<'_>) {
     let lbl_locate = app.t("vault_locate_file");
     let lbl_reset_corrupt = app.t("vault_reset_corrupt");
     let tip_remove = app.t("tip_remove");
-    let tip_pin = app.t("vault_pin_top");
+    let tip_pin = app.t("vault_pin");
+    let tip_unpin = app.t("vault_unpin");
     let tip_promote = app.t("vault_promote");
     let ph_vault_add = app.t("ph_vault_add");
     let ph_label = app.t("ph_pw_label");
@@ -1900,7 +1934,7 @@ fn render_vault_dialog(app: &mut ZiplynApp, ui: &mut Ui<'_>) {
     let mut remove_session_idx: Option<usize> = None;
     let mut promote_session_idx: Option<usize> = None;
     let mut toggle_saved: Option<(u64, bool)> = None;
-    let mut pin_saved_id: Option<u64> = None;
+    let mut toggle_pin_saved: Option<(u64, bool)> = None;
     let mut remove_saved_id: Option<u64> = None;
     let mut clear_session = false;
     let mut want_clear_saved = false;
@@ -1982,7 +2016,7 @@ fn render_vault_dialog(app: &mut ZiplynApp, ui: &mut Ui<'_>) {
             ui.scroll().w_fill().h(230).children(|ui| {
                 ui.column().w_fill().pr(10).gap(10).children(|ui| {
                     // Saved encrypted entries
-                    let saved_snapshot: Vec<(u64, String, Option<String>, bool, u64)> = app
+                    let saved_snapshot: Vec<(u64, String, Option<String>, bool, bool, u64)> = app
                         .vault
                         .saved_entries()
                         .iter()
@@ -1999,7 +2033,14 @@ fn render_vault_dialog(app: &mut ZiplynApp, ui: &mut Ui<'_>) {
                             } else {
                                 "•".repeat(e.secret.chars().count().clamp(6, 16))
                             };
-                            (e.id, display, e.label.clone(), e.enabled, e.use_count)
+                            (
+                                e.id,
+                                display,
+                                e.label.clone(),
+                                e.enabled,
+                                e.pinned,
+                                e.use_count,
+                            )
                         })
                         .collect();
 
@@ -2011,9 +2052,7 @@ fn render_vault_dialog(app: &mut ZiplynApp, ui: &mut Ui<'_>) {
                     if saved_snapshot.is_empty() {
                         ui.text(lbl_empty).muted().text_sm();
                     } else {
-                        for (idx, (id, display, label, enabled, use_count)) in
-                            saved_snapshot.into_iter().enumerate()
-                        {
+                        for (id, display, label, enabled, pinned, use_count) in saved_snapshot {
                             let mut checked = enabled;
                             ui.row().w_fill().gap(6).items_center().children(|ui| {
                                 if ui.checkbox(&mut checked, display).changed() {
@@ -2032,17 +2071,27 @@ fn render_vault_dialog(app: &mut ZiplynApp, ui: &mut Ui<'_>) {
                                     .text_sm();
                                 }
                                 ui.spacer();
-                                if idx > 0
-                                    && ui
-                                        .button(format!("Pin saved password {id}"))
-                                        .icon(IconName::ArrowUp)
-                                        .ghost()
-                                        .small()
-                                        .icon_only()
-                                        .tooltip(tip_pin)
-                                        .clicked()
-                                {
-                                    pin_saved_id = Some(id);
+                                let pin_btn = ui
+                                    .button(if pinned {
+                                        format!("Unpin saved password {id}")
+                                    } else {
+                                        format!("Pin saved password {id}")
+                                    })
+                                    .icon(if pinned {
+                                        IconName::PinOff
+                                    } else {
+                                        IconName::Pin
+                                    })
+                                    .small()
+                                    .icon_only()
+                                    .tooltip(if pinned { tip_unpin } else { tip_pin });
+                                let pin_clicked = if pinned {
+                                    pin_btn.outline().clicked()
+                                } else {
+                                    pin_btn.ghost().clicked()
+                                };
+                                if pin_clicked {
+                                    toggle_pin_saved = Some((id, !pinned));
                                 }
                                 if ui
                                     .button(format!("Remove saved password {id}"))
@@ -2165,8 +2214,8 @@ fn render_vault_dialog(app: &mut ZiplynApp, ui: &mut Ui<'_>) {
     if let Some((id, enabled)) = toggle_saved {
         app.vault_set_saved_enabled_async(id, enabled);
     }
-    if let Some(id) = pin_saved_id {
-        app.vault_move_saved_to_top_async(id);
+    if let Some((id, pinned)) = toggle_pin_saved {
+        app.vault_set_saved_pinned_async(id, pinned);
     }
     if let Some(id) = remove_saved_id {
         app.vault_remove_saved_async(id);
@@ -2208,6 +2257,7 @@ fn render_password_dialog(app: &mut ZiplynApp, ui: &mut Ui<'_>) {
     let lbl_cancel = app.t("btn_cancel");
     let lbl_unlock = app.t("btn_unlock");
     let lbl_try_saved = app.t("btn_try_saved");
+    let lbl_try_clipboard = app.t("btn_try_clipboard");
     let lbl_pick_saved = app.t("pw_pick_saved");
     let lbl_using_saved = app.t("pw_using_saved");
     let ph_pw = app.t("ph_pw_enter");
@@ -2234,6 +2284,7 @@ fn render_password_dialog(app: &mut ZiplynApp, ui: &mut Ui<'_>) {
 
     let mut submit_pw = false;
     let mut try_saved_clicked = false;
+    let mut try_clipboard_clicked = false;
     let mut cancel_pw = ui.dialog_dismissed(DLG_PASSWORD);
     let prompt_msg = app.password_prompt_msg.clone();
 
@@ -2285,7 +2336,9 @@ fn render_password_dialog(app: &mut ZiplynApp, ui: &mut Ui<'_>) {
                 ui.text(lbl_using_saved).muted().text_sm();
             } else {
                 ui.key("pw-save-mode", |ui| {
-                    ui.select(&mut app.password_save_mode, &mode_opts);
+                    if ui.select(&mut app.password_save_mode, &mode_opts).changed() {
+                        app.preferences.password_save_mode = app.password_save_mode;
+                    }
                 });
                 if app.password_save_mode == PasswordSaveMode::Permanent {
                     if can_persist {
@@ -2303,15 +2356,37 @@ fn render_password_dialog(app: &mut ZiplynApp, ui: &mut Ui<'_>) {
                     }
                 }
             }
-            ui.row().w_fill().gap(8).items_center().children(|ui| {
-                if show_try_saved
-                    && ui
+            if show_try_saved {
+                ui.row().w_fill().gap(8).items_center().children(|ui| {
+                    if ui
+                        .button(lbl_try_clipboard)
+                        .icon(IconName::Clipboard)
+                        .outline()
+                        .small()
+                        .clicked()
+                    {
+                        try_clipboard_clicked = true;
+                    }
+                    if ui
                         .button(format!("{lbl_try_saved} ({saved_available})"))
                         .outline()
                         .small()
                         .clicked()
+                    {
+                        try_saved_clicked = true;
+                    }
+                });
+            }
+            ui.row().w_fill().gap(8).items_center().children(|ui| {
+                if !show_try_saved
+                    && ui
+                        .button(lbl_try_clipboard)
+                        .icon(IconName::Clipboard)
+                        .outline()
+                        .small()
+                        .clicked()
                 {
-                    try_saved_clicked = true;
+                    try_clipboard_clicked = true;
                 }
                 ui.spacer();
                 if ui.button(lbl_cancel).ghost().clicked() {
@@ -2329,7 +2404,16 @@ fn render_password_dialog(app: &mut ZiplynApp, ui: &mut Ui<'_>) {
         });
     });
 
-    if try_saved_clicked {
+    if try_clipboard_clicked {
+        ui.close_dialog(DLG_PASSWORD);
+        crate::vault::zeroize_clear(&mut app.password_input);
+        app.password_label_input.clear();
+        app.password_selected_saved_id = None;
+        app.password_skipped_auto = false;
+        if let Some(retry) = app.password_retry.take() {
+            app.dispatch_password_retry_clipboard(retry);
+        }
+    } else if try_saved_clicked {
         ui.close_dialog(DLG_PASSWORD);
         crate::vault::zeroize_clear(&mut app.password_input);
         app.password_label_input.clear();
@@ -3110,6 +3194,85 @@ mod association_tests {
         app2.pending_select_entry = Some("old.txt".into());
         app2.open_archive_path(std::path::PathBuf::from("nonexistent-other.zip"));
         assert!(app2.pending_select_entry.is_none());
+    }
+
+    #[test]
+    fn settings_extract_shows_clipboard_and_password_save_mode_and_syncs() {
+        struct SettingsHost {
+            app: ZiplynApp,
+            opened: bool,
+        }
+        impl cpui::App for SettingsHost {
+            fn ui(&mut self, ui: &mut Ui<'_>) {
+                ui.set_locale(cpui::Locale::zh_cn());
+                if !self.opened {
+                    self.opened = true;
+                    ui.open_dialog(SHEET_SETTINGS);
+                }
+                render_overlays(&mut self.app, ui);
+            }
+        }
+
+        let mut app = ZiplynApp::default();
+        app.lang = Lang::ZhCn;
+        app.integration.category = 1;
+        let mut h = Harness::with(
+            cpui_test::Setup::new().size(900, 760),
+            SettingsHost { app, opened: false },
+        );
+        h.frame();
+        assert!(h.find(Role::Switch, "遇到加密压缩包时自动尝试剪贴板内容").is_some());
+        assert!(h.find(Role::Label, "密码保存行为").is_some());
+
+        // Toggle clipboard auto-try off.
+        assert!(h.app.app.preferences.auto_try_clipboard_password);
+        h.click(Role::Switch, "遇到加密压缩包时自动尝试剪贴板内容");
+        h.frame();
+        assert!(!h.app.app.preferences.auto_try_clipboard_password);
+    }
+
+    #[test]
+    fn vault_dialog_toggles_pin_state_instead_of_move_to_top() {
+        struct VaultHost {
+            app: ZiplynApp,
+            opened: bool,
+        }
+        impl cpui::App for VaultHost {
+            fn ui(&mut self, ui: &mut Ui<'_>) {
+                if !self.opened {
+                    self.opened = true;
+                    ui.open_dialog(DLG_VAULT);
+                }
+                render_vault_dialog(&mut self.app, ui);
+            }
+        }
+
+        let mut app = ZiplynApp::default();
+        app.lang = Lang::En;
+        app.vault.apply_local_add_saved("low-use", Some("Low".into()), true);
+        app.vault.apply_local_add_saved("high-use", Some("High".into()), true);
+        app.vault.record_match("high-use", None);
+        app.vault.record_match("high-use", None);
+        let low_id = app
+            .vault
+            .saved_entries()
+            .iter()
+            .find(|e| e.label.as_deref() == Some("Low"))
+            .unwrap()
+            .id;
+        assert_eq!(app.vault.saved_entries()[0].label.as_deref(), Some("High"));
+
+        let mut h = Harness::with(
+            cpui_test::Setup::new().size(760, 620),
+            VaultHost { app, opened: false },
+        );
+        h.frame();
+        assert!(h.find(Role::Button, &format!("Pin saved password {low_id}")).is_some());
+        // Simulate pin/unpin locally (no disk vault path in memory-only mode).
+        h.app.app.vault.apply_local_set_pinned(low_id, true);
+        h.frame();
+        assert_eq!(h.app.app.vault.saved_entries()[0].id, low_id);
+        assert!(h.find(Role::Button, &format!("Unpin saved password {low_id}")).is_some());
     }
 
     #[cfg(windows)]

@@ -261,9 +261,17 @@ enum InlinePreviewOrigin {
     Step { forward: bool, steps_left: usize },
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum InlineClipMode {
+    None,
+    Auto,
+    Manual,
+}
+
 enum InlinePreviewOutcome {
-    Loaded(Box<PreviewData>),
-    Binary,
+    Loaded(Box<PreviewData>, Option<Zeroizing<String>>),
+    Binary(Option<Zeroizing<String>>),
+    ClipboardEmpty,
     PasswordRequired,
     BadPassword,
     Error(String),
@@ -488,10 +496,13 @@ pub struct ZiplynApp {
     pub(crate) vault_label_input: String,
     pub(crate) vault_show_plain: bool,
     pub(crate) vault_tried_current: HashSet<String>,
+    pub(crate) clipboard_tried_current: bool,
+    pending_inline_clip_mode: InlineClipMode,
     pub(crate) force_saved_for_current_retry: bool,
     pub(crate) skip_auto_for_current_retry: bool,
+    pub(crate) password_tried_clipboard_manual: bool,
     pub(crate) matched_task_id: Option<u64>,
-    pub(crate) pending_inline_preview_pw: Option<(Zeroizing<String>, Option<u64>)>,
+    pub(crate) pending_inline_preview_pw: Option<(Zeroizing<String>, Option<u64>, bool)>,
     pub(crate) pending_save_password: Option<(Zeroizing<String>, PasswordSaveMode, Option<String>)>,
 
     // Feature panel states (Sheets & Dialogs)
@@ -618,8 +629,11 @@ impl ZiplynApp {
             vault_label_input: String::new(),
             vault_show_plain: false,
             vault_tried_current: HashSet::new(),
+            clipboard_tried_current: false,
+            pending_inline_clip_mode: InlineClipMode::None,
             force_saved_for_current_retry: false,
             skip_auto_for_current_retry: false,
+            password_tried_clipboard_manual: false,
             matched_task_id: None,
             pending_inline_preview_pw: None,
             pending_save_password: None,
@@ -919,10 +933,10 @@ impl ZiplynApp {
         }
     }
 
-    pub(crate) fn vault_move_saved_to_top_async(&mut self, id: u64) {
+    pub(crate) fn vault_set_saved_pinned_async(&mut self, id: u64, pinned: bool) {
         if let Some(path) = self.vault.vault_path().map(PathBuf::from) {
-            self.vault.apply_local_move_to_top(id);
-            let _ = self.vault_worker.move_to_top(path, id);
+            self.vault.apply_local_set_pinned(id, pinned);
+            let _ = self.vault_worker.set_pinned(path, id, pinned);
         }
     }
 
@@ -942,8 +956,10 @@ impl ZiplynApp {
     pub(crate) fn clear_pending_save_password(&mut self) {
         self.pending_save_password = None;
         self.pending_inline_preview_pw = None;
+        self.pending_inline_clip_mode = InlineClipMode::None;
         self.force_saved_for_current_retry = false;
         self.skip_auto_for_current_retry = false;
+        self.password_tried_clipboard_manual = false;
         self.matched_task_id = None;
     }
 
@@ -974,11 +990,18 @@ impl ZiplynApp {
             None
         };
         let include_saved = force_saved || self.preferences.auto_try_saved_passwords;
-        let candidates = self.vault.candidates(explicit, include_saved);
-        let is_auto_try = force_saved || explicit.is_none() || candidates.len() > 1;
+        let (candidates, leading_priority_count) =
+            self.vault.candidates_split(explicit, include_saved);
+        let try_clipboard = !force_saved && self.preferences.auto_try_clipboard_password;
+        let is_auto_try =
+            force_saved || explicit.is_none() || candidates.len() > 1 || try_clipboard;
         crate::task::PasswordPlan {
             try_none_first: explicit.is_none() && !force_saved,
             is_auto_try,
+            try_clipboard,
+            clipboard_label: try_clipboard
+                .then(|| self.t("vault_clipboard_label").to_string()),
+            leading_priority_count,
             candidates,
         }
     }
@@ -993,11 +1016,77 @@ impl ZiplynApp {
         crate::task::PasswordPlan {
             try_none_first: false,
             is_auto_try: false,
+            try_clipboard: false,
+            clipboard_label: None,
+            leading_priority_count: 1,
             candidates: vec![crate::vault::VaultCandidate {
                 secret: Zeroizing::new(pw.to_string()),
                 saved_id,
                 label: None,
+                from_clipboard: false,
             }],
+        }
+    }
+
+    fn record_matched_password(
+        &mut self,
+        secret: &str,
+        saved_id: Option<u64>,
+        from_clipboard: bool,
+    ) {
+        if !matches!(
+            self.last_retry_context,
+            Some(PasswordRetry::Diff {
+                ask_right: true,
+                ..
+            })
+        ) {
+            if let Some(arc) = &mut self.archive {
+                arc.password = Some(secret.to_string());
+            }
+        }
+        if from_clipboard {
+            let existing_id = saved_id.or_else(|| {
+                self.vault
+                    .saved_entries()
+                    .iter()
+                    .find(|e| e.secret.as_str() == secret)
+                    .map(|e| e.id)
+            });
+            if let Some(id) = existing_id {
+                if let Some(matched_id) = self.vault.record_match(secret, Some(id)) {
+                    if let Some(path) = self.vault.vault_path() {
+                        self.vault_worker
+                            .record_usage(path.to_path_buf(), matched_id);
+                    }
+                }
+            } else {
+                match self.preferences.password_save_mode {
+                    PasswordSaveMode::Once => {
+                        // Intentionally do NOT write clipboard secret into vault or last_matched.
+                    }
+                    PasswordSaveMode::Session => {
+                        self.vault.add_session(secret);
+                        let _ = self.vault.record_match(secret, None);
+                    }
+                    PasswordSaveMode::Permanent => {
+                        if self.vault.can_persist() {
+                            self.vault_add_saved_async(
+                                Zeroizing::new(secret.to_string()),
+                                None,
+                                true,
+                            );
+                        } else {
+                            self.vault.add_session(secret);
+                            let _ = self.vault.record_match(secret, None);
+                        }
+                    }
+                }
+            }
+        } else if let Some(id) = self.vault.record_match(secret, saved_id) {
+            if let Some(path) = self.vault.vault_path() {
+                self.vault_worker.record_usage(path.to_path_buf(), id);
+            }
         }
     }
 
@@ -1005,20 +1094,18 @@ impl ZiplynApp {
         let already_counted_task = self.matched_task_id.take().is_some();
         let inline_match = self.pending_inline_preview_pw.take();
         let Some((pw, mode, label)) = self.pending_save_password.take() else {
-            if let Some((pw, saved_id)) = inline_match {
-                if let Some(arc) = &mut self.archive {
-                    arc.password = Some(pw.as_str().to_string());
-                }
+            if let Some((pw, saved_id, from_clipboard)) = inline_match {
                 if !already_counted_task {
-                    if let Some(id) = self.vault.record_match(&pw, saved_id) {
-                        if let Some(path) = self.vault.vault_path() {
-                            self.vault_worker.record_usage(path.to_path_buf(), id);
-                        }
-                    }
+                    self.record_matched_password(&pw, saved_id, from_clipboard);
+                } else if let Some(arc) = &mut self.archive {
+                    arc.password = Some(pw.as_str().to_string());
                 }
             }
             self.force_saved_for_current_retry = false;
             self.skip_auto_for_current_retry = false;
+            self.password_tried_clipboard_manual = false;
+            self.clipboard_tried_current = false;
+            self.pending_inline_clip_mode = InlineClipMode::None;
             self.vault_tried_current.clear();
             return;
         };
@@ -1060,12 +1147,21 @@ impl ZiplynApp {
             }
         }
         self.pending_inline_preview_pw = None;
+        self.pending_inline_clip_mode = InlineClipMode::None;
         self.force_saved_for_current_retry = false;
         self.skip_auto_for_current_retry = false;
+        self.password_tried_clipboard_manual = false;
+        self.clipboard_tried_current = false;
         self.vault_tried_current.clear();
     }
 
-    pub(crate) fn record_vault_match(&mut self, task_id: u64, secret: &str, saved_id: Option<u64>) {
+    pub(crate) fn record_vault_match(
+        &mut self,
+        task_id: u64,
+        secret: &str,
+        saved_id: Option<u64>,
+        from_clipboard: bool,
+    ) {
         if !matches!(
             self.last_retry_context,
             Some(PasswordRetry::Diff {
@@ -1087,11 +1183,7 @@ impl ZiplynApp {
             return;
         }
         self.matched_task_id = Some(task_id);
-        if let Some(id) = self.vault.record_match(secret, saved_id) {
-            if let Some(path) = self.vault.vault_path() {
-                self.vault_worker.record_usage(path.to_path_buf(), id);
-            }
-        }
+        self.record_matched_password(secret, saved_id, from_clipboard);
     }
 
     pub(crate) fn open_password_prompt(
@@ -1104,10 +1196,10 @@ impl ZiplynApp {
         let zh = self.lang == Lang::ZhCn;
         self.password_prompt_msg = match (bad_password, tried_count > 0, zh) {
             (_, true, true) => {
-                format!("已尝试 {tried_count} 个已保存密码，均未解锁，请手动输入。")
+                format!("已尝试 {tried_count} 个候选密码，均未解锁，请手动输入。")
             }
             (_, true, false) => {
-                format!("Tried {tried_count} saved password(s); none unlocked this archive.")
+                format!("Tried {tried_count} candidate password(s); none unlocked this archive.")
             }
             (true, false, true) => "解压密码不正确，请重新输入。".to_string(),
             (true, false, false) => "Incorrect password.".to_string(),
@@ -1192,19 +1284,25 @@ impl ZiplynApp {
                     };
                     self.request_vault_reload_if_changed();
                     let include_saved = self.preferences.auto_try_saved_passwords;
-                    let candidates: Vec<_> = self
-                        .vault
-                        .candidates(None, include_saved)
+                    let (candidates, leading_priority_count) =
+                        self.vault.candidates_split(None, include_saved);
+                    let candidates: Vec<_> = candidates
                         .into_iter()
                         .filter(|c| stale_pw.as_deref() != Some(c.secret.as_str()))
                         .collect();
+                    let leading_priority_count = leading_priority_count.min(candidates.len());
+                    let try_clipboard = self.preferences.auto_try_clipboard_password;
                     self.last_retry_context = Some(retry.clone());
-                    if self.active_task.is_none() && !candidates.is_empty() {
+                    if self.active_task.is_none() && (!candidates.is_empty() || try_clipboard) {
                         self.pending_vault_retry = None;
                         self.task_started_during_vault_init = None;
                         self.runner.set_password_plan(crate::task::PasswordPlan {
                             try_none_first: false,
                             is_auto_try: true,
+                            try_clipboard,
+                            clipboard_label: try_clipboard
+                                .then(|| self.t("vault_clipboard_label").to_string()),
+                            leading_priority_count,
                             candidates,
                         });
                         self.active_task = Some(self.runner.spawn_stage_drag_out(
@@ -1469,10 +1567,11 @@ impl ZiplynApp {
         };
         let seq = self.inline_preview_seq;
         let archive = arc.info.path.clone();
+        let clip_mode = std::mem::replace(&mut self.pending_inline_clip_mode, InlineClipMode::None);
         let password = self
             .pending_inline_preview_pw
             .as_ref()
-            .map(|(p, _)| p.as_str().to_string())
+            .map(|(p, _, _)| p.as_str().to_string())
             .or_else(|| arc.password.clone());
         let encoding = arc.encoding.as_core_param();
         let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -1482,25 +1581,82 @@ impl ZiplynApp {
         let tx = self.inline_preview_tx.clone();
         let waker = self.runner.waker.clone();
         std::thread::spawn(move || {
-            let result = crate::preview::load_preview_cancellable(
-                &archive,
-                &raw_entry,
-                password,
-                encoding,
-                &cancel,
-                true,
-                Some(&preview_session),
-            );
-            let outcome = match result {
-                Ok(data) => match data.kind {
-                    crate::preview::PreviewKind::Binary { .. } => InlinePreviewOutcome::Binary,
-                    _ => InlinePreviewOutcome::Loaded(Box::new(data)),
-                },
-                Err(ziplark_core::Error::PasswordRequired) => {
-                    InlinePreviewOutcome::PasswordRequired
+            let outcome = if clip_mode != InlineClipMode::None {
+                let clip_cands = crate::platform::read_clipboard_password_candidates();
+                if clip_cands.is_empty() {
+                    if clip_mode == InlineClipMode::Manual {
+                        InlinePreviewOutcome::ClipboardEmpty
+                    } else {
+                        InlinePreviewOutcome::PasswordRequired
+                    }
+                } else {
+                    let mut last_err = ziplark_core::Error::PasswordRequired;
+                    let mut hit: Option<(PreviewData, Zeroizing<String>)> = None;
+                    for cand in clip_cands {
+                        match crate::preview::load_preview_cancellable(
+                            &archive,
+                            &raw_entry,
+                            Some(cand.as_str().to_string()),
+                            encoding.clone(),
+                            &cancel,
+                            true,
+                            Some(&preview_session),
+                        ) {
+                            Ok(data) => {
+                                hit = Some((data, cand));
+                                break;
+                            }
+                            Err(
+                                err @ (ziplark_core::Error::PasswordRequired
+                                | ziplark_core::Error::BadPassword),
+                            ) => {
+                                last_err = err;
+                            }
+                            Err(err) => {
+                                last_err = err;
+                                break;
+                            }
+                        }
+                    }
+                    match hit {
+                        Some((data, cand)) => match data.kind {
+                            crate::preview::PreviewKind::Binary { .. } => {
+                                InlinePreviewOutcome::Binary(Some(cand))
+                            }
+                            _ => InlinePreviewOutcome::Loaded(Box::new(data), Some(cand)),
+                        },
+                        None => match last_err {
+                            ziplark_core::Error::PasswordRequired => {
+                                InlinePreviewOutcome::PasswordRequired
+                            }
+                            ziplark_core::Error::BadPassword => InlinePreviewOutcome::BadPassword,
+                            err => InlinePreviewOutcome::Error(err.to_string()),
+                        },
+                    }
                 }
-                Err(ziplark_core::Error::BadPassword) => InlinePreviewOutcome::BadPassword,
-                Err(err) => InlinePreviewOutcome::Error(err.to_string()),
+            } else {
+                let result = crate::preview::load_preview_cancellable(
+                    &archive,
+                    &raw_entry,
+                    password,
+                    encoding,
+                    &cancel,
+                    true,
+                    Some(&preview_session),
+                );
+                match result {
+                    Ok(data) => match data.kind {
+                        crate::preview::PreviewKind::Binary { .. } => {
+                            InlinePreviewOutcome::Binary(None)
+                        }
+                        _ => InlinePreviewOutcome::Loaded(Box::new(data), None),
+                    },
+                    Err(ziplark_core::Error::PasswordRequired) => {
+                        InlinePreviewOutcome::PasswordRequired
+                    }
+                    Err(ziplark_core::Error::BadPassword) => InlinePreviewOutcome::BadPassword,
+                    Err(err) => InlinePreviewOutcome::Error(err.to_string()),
+                }
             };
             let _ = tx.send((seq, outcome));
             if let Some(w) = waker {
@@ -1524,7 +1680,11 @@ impl ZiplynApp {
             }
             let origin = self.inline_preview_origin;
             match outcome {
-                InlinePreviewOutcome::Loaded(data) => {
+                InlinePreviewOutcome::Loaded(data, matched_clip) => {
+                    if let Some(clip_pw) = matched_clip {
+                        self.pending_inline_preview_pw = None;
+                        self.record_matched_password(clip_pw.as_str(), None, true);
+                    }
                     self.commit_pending_save_password();
                     self.inline_preview_zoom = None;
                     self.inline_preview_pan = (0.0, 0.0);
@@ -1533,10 +1693,36 @@ impl ZiplynApp {
                     self.inline_preview_wrap_cache = None;
                     self.inline_preview = Some(*data);
                 }
-                InlinePreviewOutcome::Binary => {
+                InlinePreviewOutcome::Binary(matched_clip) => {
+                    if let Some(clip_pw) = matched_clip {
+                        self.pending_inline_preview_pw = None;
+                        self.record_matched_password(clip_pw.as_str(), None, true);
+                    }
+                    self.password_tried_clipboard_manual = false;
+                    self.skip_auto_for_current_retry = false;
+                    self.clipboard_tried_current = false;
                     if !matches!(origin, InlinePreviewOrigin::Step { .. }) {
                         self.inline_preview_wrap_cache = None;
                         self.inline_preview = None;
+                    }
+                }
+                InlinePreviewOutcome::ClipboardEmpty => {
+                    self.pending_save_password = None;
+                    self.pending_inline_preview_pw = None;
+                    self.skip_auto_for_current_retry = false;
+                    self.password_tried_clipboard_manual = false;
+                    self.clipboard_tried_current = false;
+                    if let (Some(arc), Some(entry)) =
+                        (&self.archive, self.inline_preview_entry.clone())
+                    {
+                        let retry = PasswordRetry::InlinePreview {
+                            path: arc.info.path.clone(),
+                            entry,
+                            encoding: arc.encoding.as_core_param(),
+                        };
+                        self.last_retry_context = Some(retry.clone());
+                        self.open_password_prompt(retry, false, 0, false);
+                        self.password_prompt_msg = self.t("pw_clipboard_empty").to_string();
                     }
                 }
                 InlinePreviewOutcome::PasswordRequired | InlinePreviewOutcome::BadPassword => {
@@ -1727,6 +1913,7 @@ impl ZiplynApp {
         let password = arc.password.clone();
         let encoding = arc.encoding.as_core_param();
         self.vault_tried_current.clear();
+        self.clipboard_tried_current = false;
         self.last_retry_context = Some(PasswordRetry::OpenNested {
             parent_path: parent_path.clone(),
             entry: entry.clone(),
@@ -2171,8 +2358,9 @@ impl ZiplynApp {
                 id,
                 secret,
                 saved_id,
+                from_clipboard,
             } => {
-                self.record_vault_match(id, &secret.0, saved_id);
+                self.record_vault_match(id, &secret.0, saved_id, from_clipboard);
             }
             TaskEvent::PasswordExhausted {
                 id,
@@ -2185,6 +2373,7 @@ impl ZiplynApp {
                         && t.skip_auto_password
                             .load(std::sync::atomic::Ordering::Relaxed)
                 });
+                let tried_clip_manual = self.password_tried_clipboard_manual;
                 let started_during_init = self.task_started_during_vault_init == Some(id);
                 self.clear_active_task(id);
                 self.clear_pending_save_password();
@@ -2192,6 +2381,7 @@ impl ZiplynApp {
                     if started_during_init
                         && tried_count == 0
                         && !skipped
+                        && !tried_clip_manual
                         && self.preferences.auto_try_saved_passwords
                     {
                         if self.vault.is_initializing() {
@@ -2204,6 +2394,13 @@ impl ZiplynApp {
                         }
                     }
                     self.open_password_prompt(retry, bad_password, tried_count, skipped);
+                    if tried_clip_manual {
+                        self.password_prompt_msg = if tried_count == 0 && !bad_password {
+                            self.t("pw_clipboard_empty").to_string()
+                        } else {
+                            self.t("pw_clipboard_failed").to_string()
+                        };
+                    }
                 } else {
                     let err = if bad_password {
                         TaskError::BadPassword
@@ -2687,7 +2884,10 @@ impl ZiplynApp {
                     // Explicit single-entry pick in InlinePreview should re-prompt directly on
                     // wrong password rather than silently looping through other candidates.
                     if self.skip_auto_for_current_retry {
+                        let tried_clip_manual = self.password_tried_clipboard_manual;
                         self.skip_auto_for_current_retry = false;
+                        self.password_tried_clipboard_manual = false;
+                        self.clipboard_tried_current = false;
                         self.pending_inline_preview_pw = None;
                         self.open_password_prompt(
                             retry,
@@ -2695,21 +2895,60 @@ impl ZiplynApp {
                             0,
                             false,
                         );
+                        if tried_clip_manual {
+                            self.password_prompt_msg = self.t("pw_clipboard_failed").to_string();
+                        }
                         return;
                     }
                     // Auto-try untried candidate passwords for inline preview / fallback paths.
+                    // Exact order: leading (last_matched) -> clipboard (lazy, worker thread) -> session/saved.
                     let include_saved = self.preferences.auto_try_saved_passwords
                         || self.force_saved_for_current_retry;
-                    let next_candidate = self
-                        .vault
-                        .candidates(None, include_saved)
-                        .into_iter()
-                        .find(|c| !self.vault_tried_current.contains(c.secret.as_str()));
-                    if let Some(cand) = next_candidate {
+                    let (candidates, leading_priority_count) =
+                        self.vault.candidates_split(None, include_saved);
+                    let next_leading = candidates[..leading_priority_count]
+                        .iter()
+                        .find(|c| !self.vault_tried_current.contains(c.secret.as_str()))
+                        .cloned();
+                    if let Some(cand) = next_leading {
                         let pw_str = cand.secret.as_str().to_string();
                         self.vault_tried_current.insert(pw_str.clone());
                         if matches!(retry, PasswordRetry::InlinePreview { .. }) {
-                            self.pending_inline_preview_pw = Some((cand.secret, cand.saved_id));
+                            self.pending_inline_preview_pw =
+                                Some((cand.secret, cand.saved_id, cand.from_clipboard));
+                            if let PasswordRetry::InlinePreview { entry, .. } = retry {
+                                self.inline_preview_entry = None;
+                                self.request_inline_preview_open(entry);
+                            }
+                        } else {
+                            self.dispatch_password_retry(retry, pw_str);
+                        }
+                        return;
+                    }
+                    if matches!(retry, PasswordRetry::InlinePreview { .. })
+                        && !self.clipboard_tried_current
+                        && !self.force_saved_for_current_retry
+                        && self.preferences.auto_try_clipboard_password
+                    {
+                        self.clipboard_tried_current = true;
+                        self.pending_inline_preview_pw = None;
+                        self.pending_inline_clip_mode = InlineClipMode::Auto;
+                        if let PasswordRetry::InlinePreview { entry, .. } = retry {
+                            self.inline_preview_entry = None;
+                            self.request_inline_preview_open(entry);
+                        }
+                        return;
+                    }
+                    let next_tail = candidates[leading_priority_count..]
+                        .iter()
+                        .find(|c| !self.vault_tried_current.contains(c.secret.as_str()))
+                        .cloned();
+                    if let Some(cand) = next_tail {
+                        let pw_str = cand.secret.as_str().to_string();
+                        self.vault_tried_current.insert(pw_str.clone());
+                        if matches!(retry, PasswordRetry::InlinePreview { .. }) {
+                            self.pending_inline_preview_pw =
+                                Some((cand.secret, cand.saved_id, cand.from_clipboard));
                             if let PasswordRetry::InlinePreview { entry, .. } = retry {
                                 self.inline_preview_entry = None;
                                 self.request_inline_preview_open(entry);
@@ -2721,6 +2960,7 @@ impl ZiplynApp {
                     }
                     let tried_count = self.vault_tried_current.len();
                     self.pending_inline_preview_pw = None;
+                    self.clipboard_tried_current = false;
                     self.open_password_prompt(
                         retry,
                         matches!(error, TaskError::BadPassword),
@@ -2772,7 +3012,8 @@ impl ZiplynApp {
             if let Some(first) = self.vault.candidates(None, true).into_iter().next() {
                 self.vault_tried_current
                     .insert(first.secret.as_str().to_string());
-                self.pending_inline_preview_pw = Some((first.secret, first.saved_id));
+                self.pending_inline_preview_pw =
+                    Some((first.secret, first.saved_id, first.from_clipboard));
                 self.inline_preview_entry = None;
                 self.request_inline_preview_open(entry);
             } else {
@@ -2788,6 +3029,34 @@ impl ZiplynApp {
         self.dispatch_password_retry_inner(retry, first.secret.as_str().to_string(), plan);
     }
 
+    pub(crate) fn dispatch_password_retry_clipboard(&mut self, retry: PasswordRetry) {
+        let label = self.t("vault_clipboard_label").to_string();
+        self.vault_tried_current.clear();
+        self.pending_save_password = None;
+        self.matched_task_id = None;
+        self.force_saved_for_current_retry = false;
+        self.password_tried_clipboard_manual = true;
+        if let PasswordRetry::InlinePreview { entry, .. } = retry {
+            self.skip_auto_for_current_retry = true;
+            self.clipboard_tried_current = true;
+            self.pending_inline_preview_pw = None;
+            self.pending_inline_clip_mode = InlineClipMode::Manual;
+            self.inline_preview_entry = None;
+            self.request_inline_preview_open(entry);
+            return;
+        }
+        self.skip_auto_for_current_retry = false;
+        let plan = crate::task::PasswordPlan {
+            try_none_first: false,
+            is_auto_try: false,
+            try_clipboard: true,
+            clipboard_label: Some(label),
+            leading_priority_count: 0,
+            candidates: Vec::new(),
+        };
+        self.dispatch_password_retry_inner(retry, String::new(), plan);
+    }
+
     pub(crate) fn dispatch_password_retry_saved(&mut self, retry: PasswordRetry, saved_id: u64) {
         let Some(entry) = self.vault.saved_entries().iter().find(|e| e.id == saved_id) else {
             return;
@@ -2797,11 +3066,12 @@ impl ZiplynApp {
         self.pending_save_password = None;
         self.matched_task_id = None;
         self.force_saved_for_current_retry = false;
+        self.password_tried_clipboard_manual = false;
         if let PasswordRetry::InlinePreview { entry: path, .. } = retry {
             self.skip_auto_for_current_retry = true;
             self.vault_tried_current.clear();
             self.vault_tried_current.insert(secret.as_str().to_string());
-            self.pending_inline_preview_pw = Some((secret, Some(saved_id)));
+            self.pending_inline_preview_pw = Some((secret, Some(saved_id), false));
             self.inline_preview_entry = None;
             self.request_inline_preview_open(path);
             return;
@@ -2813,9 +3083,10 @@ impl ZiplynApp {
 
     pub(crate) fn dispatch_password_retry(&mut self, retry: PasswordRetry, pw: String) {
         self.matched_task_id = None;
+        self.password_tried_clipboard_manual = false;
         if let PasswordRetry::InlinePreview { entry, .. } = retry {
             self.skip_auto_for_current_retry = false;
-            self.pending_inline_preview_pw = Some((Zeroizing::new(pw), None));
+            self.pending_inline_preview_pw = Some((Zeroizing::new(pw), None, false));
             self.inline_preview_entry = None;
             self.request_inline_preview_open(entry);
             return;
@@ -3556,10 +3827,131 @@ mod tests {
             PasswordSaveMode::Once,
             None,
         ));
-        app.record_vault_match(1, "one-time-secret", None);
+        app.record_vault_match(1, "one-time-secret", None, false);
         app.commit_pending_save_password();
         assert!(app.vault.is_empty());
         assert!(app.vault.candidates(None, true).is_empty());
+    }
+
+    #[test]
+    fn clipboard_match_follows_password_save_mode_and_updates_existing_saved() {
+        // Once mode: must NOT save clipboard secret into session/saved/last_matched.
+        let mut a_once = ZiplynApp::default();
+        a_once.preferences.password_save_mode = PasswordSaveMode::Once;
+        a_once.handle_task_event(TaskEvent::PasswordMatched {
+            id: 1,
+            secret: crate::task::RedactedSecret(Zeroizing::new("clip-once".into())),
+            saved_id: None,
+            from_clipboard: true,
+        });
+        assert!(a_once.vault.is_empty());
+        assert!(a_once.vault.candidates(None, true).is_empty());
+
+        // Session mode (default): saves into session and records use_count = 1.
+        let mut a_sess = ZiplynApp::default();
+        assert_eq!(
+            a_sess.preferences.password_save_mode,
+            PasswordSaveMode::Session
+        );
+        a_sess.handle_task_event(TaskEvent::PasswordMatched {
+            id: 2,
+            secret: crate::task::RedactedSecret(Zeroizing::new("clip-sess".into())),
+            saved_id: None,
+            from_clipboard: true,
+        });
+        assert_eq!(a_sess.vault.session_len(), 1);
+        assert_eq!(a_sess.vault.session_entries()[0].secret.as_str(), "clip-sess");
+        assert_eq!(a_sess.vault.session_entries()[0].use_count, 1);
+
+        // Permanent mode when vault cannot persist falls back to session cleanly.
+        let mut a_perm_fallback = ZiplynApp::default();
+        a_perm_fallback.preferences.password_save_mode = PasswordSaveMode::Permanent;
+        a_perm_fallback.handle_task_event(TaskEvent::PasswordMatched {
+            id: 3,
+            secret: crate::task::RedactedSecret(Zeroizing::new("clip-perm-fb".into())),
+            saved_id: None,
+            from_clipboard: true,
+        });
+        assert_eq!(a_perm_fallback.vault.session_len(), 1);
+        assert_eq!(a_perm_fallback.vault.session_entries()[0].use_count, 1);
+
+        // Already saved entry: increments use_count even in Once mode without duplicating.
+        let mut a_existing = ZiplynApp::default();
+        a_existing.preferences.password_save_mode = PasswordSaveMode::Once;
+        a_existing
+            .vault
+            .apply_local_add_saved("clip-existing", Some("Work".into()), false);
+        let id = a_existing.vault.saved_entries()[0].id;
+        a_existing.handle_task_event(TaskEvent::PasswordMatched {
+            id: 4,
+            secret: crate::task::RedactedSecret(Zeroizing::new("clip-existing".into())),
+            saved_id: None,
+            from_clipboard: true,
+        });
+        assert_eq!(a_existing.vault.saved_len(), 1);
+        assert_eq!(a_existing.vault.session_len(), 0);
+        assert_eq!(a_existing.vault.saved_entries()[0].id, id);
+        assert_eq!(a_existing.vault.saved_entries()[0].use_count, 1);
+    }
+
+    #[test]
+    fn password_plan_keeps_clipboard_enabled_with_explicit_password() {
+        let mut app = ZiplynApp::default();
+        app.preferences.auto_try_clipboard_password = true;
+        app.preferences.auto_try_saved_passwords = false;
+        let plan = app.password_plan(Some("stale-explicit"), false);
+        assert!(plan.try_clipboard);
+        assert!(!plan.try_none_first);
+        assert_eq!(plan.leading_priority_count, 1);
+        assert_eq!(plan.candidates[0].secret.as_str(), "stale-explicit");
+
+        // Disabled clipboard toggle still suppresses clipboard.
+        app.preferences.auto_try_clipboard_password = false;
+        let plan2 = app.password_plan(Some("stale-explicit"), false);
+        assert!(!plan2.try_clipboard);
+    }
+
+    #[test]
+    fn inline_preview_binary_clipboard_outcome_records_password() {
+        let mut app = ZiplynApp::default();
+        app.preferences.password_save_mode = PasswordSaveMode::Session;
+        let dir = tempfile::tempdir().unwrap();
+        let archive = dir.path().join("bin.zip");
+        let info = ziplark_core::ArchiveInfo {
+            path: archive.clone(),
+            format: Format::Zip,
+            entries: Vec::new(),
+            encrypted: true,
+            total_size: 0,
+            total_compressed: 0,
+            volumes: vec![archive.clone()],
+            missing_volume: None,
+            comment: None,
+            attributes: Default::default(),
+        };
+        app.archive = Some(OpenArchive {
+            info,
+            tree: ArchiveTree::default(),
+            password: None,
+            encoding: EncodingChoice::Auto,
+            display_name: "bin.zip".into(),
+            nested_session: None,
+            preview_session: std::sync::Arc::new(std::sync::Mutex::new(
+                ziplark_core::ArchiveReadSession::new(),
+            )),
+        });
+        app.inline_preview_seq = 5;
+        let _ = app.inline_preview_tx.send((
+            5,
+            InlinePreviewOutcome::Binary(Some(Zeroizing::new("clip-bin-pw".into()))),
+        ));
+        app.poll_inline_preview();
+        assert_eq!(
+            app.archive.as_ref().and_then(|a| a.password.as_deref()),
+            Some("clip-bin-pw")
+        );
+        assert_eq!(app.vault.session_len(), 1);
+        assert_eq!(app.vault.session_entries()[0].use_count, 1);
     }
 
     #[test]
@@ -3575,7 +3967,7 @@ mod tests {
             None,
         ));
         // Background emits PasswordMatched first, then completion commits pending_save_password.
-        app.record_vault_match(99, "known-pw", Some(1));
+        app.record_vault_match(99, "known-pw", Some(1), false);
         assert_eq!(
             app.vault.saved_entries()[0].use_count,
             0,
@@ -3810,6 +4202,7 @@ mod tests {
 
         // Simulate BadPassword on a stale archive password with auto-try disabled -> prompt shows skipped_auto.
         app.preferences.auto_try_saved_passwords = false;
+        app.preferences.auto_try_clipboard_password = false;
         app.drag_stage = None;
         app.finish_direct_drag_out(
             DragStageKey::Entries(vec!["doc.txt".into()]),

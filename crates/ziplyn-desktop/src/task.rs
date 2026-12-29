@@ -46,12 +46,17 @@ impl fmt::Debug for RedactedSecret {
 pub struct PasswordPlan {
     pub try_none_first: bool,
     pub is_auto_try: bool,
+    pub try_clipboard: bool,
+    pub clipboard_label: Option<String>,
+    /// Number of leading explicit / `last_matched` items in `candidates`
+    /// tried before lazily reading the clipboard.
+    pub leading_priority_count: usize,
     pub candidates: Vec<VaultCandidate>,
 }
 
 /// Result of running a background operation across a candidate password list.
 pub(crate) enum CandidateRunOutcome<T> {
-    Ok(T, Option<(Zeroizing<String>, Option<u64>)>),
+    Ok(T, Option<(Zeroizing<String>, Option<u64>, bool)>),
     PasswordExhausted {
         bad_password: bool,
         tried_count: usize,
@@ -60,7 +65,8 @@ pub(crate) enum CandidateRunOutcome<T> {
 }
 
 /// Execute `op` across `candidates` on a worker thread, stopping immediately on any
-/// non-password error, cancellation, or `skip_auto` signal.
+/// non-password error, cancellation, or `skip_auto` signal. Lazily reads clipboard
+/// candidates only when `plan.try_clipboard` is true and the archive is confirmed encrypted.
 pub(crate) fn run_with_candidates<T, F>(
     id: u64,
     plan: PasswordPlan,
@@ -68,15 +74,42 @@ pub(crate) fn run_with_candidates<T, F>(
     skip_auto: &AtomicBool,
     tx: &Sender<TaskEvent>,
     waker: &Option<Waker>,
-    mut op: F,
+    op: F,
 ) -> CandidateRunOutcome<T>
 where
     F: FnMut(Option<String>) -> ziplark_core::Result<T>,
 {
+    run_with_candidates_and_clipboard(
+        id,
+        plan,
+        cancel,
+        skip_auto,
+        tx,
+        waker,
+        crate::platform::read_clipboard_password_candidates,
+        op,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn run_with_candidates_and_clipboard<T, F, C>(
+    id: u64,
+    plan: PasswordPlan,
+    cancel: &AtomicBool,
+    skip_auto: &AtomicBool,
+    tx: &Sender<TaskEvent>,
+    waker: &Option<Waker>,
+    mut read_clipboard: C,
+    mut op: F,
+) -> CandidateRunOutcome<T>
+where
+    F: FnMut(Option<String>) -> ziplark_core::Result<T>,
+    C: FnMut() -> Vec<Zeroizing<String>>,
+{
     if cancel.load(Ordering::Relaxed) {
         return CandidateRunOutcome::Err(Error::Cancelled);
     }
-    if plan.candidates.is_empty() {
+    if plan.candidates.is_empty() && !plan.try_clipboard {
         return match op(None) {
             Ok(val) => CandidateRunOutcome::Ok(val, None),
             Err(err @ (Error::PasswordRequired | Error::BadPassword)) => {
@@ -93,7 +126,7 @@ where
         match op(None) {
             Ok(val) => return CandidateRunOutcome::Ok(val, None),
             Err(Error::PasswordRequired | Error::BadPassword) => {
-                // Fall through to candidate passwords.
+                // Fall through to candidate passwords (and lazy clipboard read if enabled).
             }
             Err(err) => return CandidateRunOutcome::Err(err),
         }
@@ -101,26 +134,38 @@ where
 
     let started = Instant::now();
     let mut last_notice: Option<Instant> = None;
-    let total = plan.candidates.len();
-    let reported_tried = |tried: usize| if plan.is_auto_try { tried } else { 0 };
+    let reported_tried = |tried: usize| {
+        if plan.is_auto_try || plan.try_clipboard {
+            tried
+        } else {
+            0
+        }
+    };
     let mut tried = 0usize;
     let mut saw_bad = false;
+    let split = plan.leading_priority_count.min(plan.candidates.len());
 
-    for (idx, candidate) in plan.candidates.into_iter().enumerate() {
+    let mut try_one = |candidate: &VaultCandidate,
+                       idx: usize,
+                       total: usize,
+                       tried: &mut usize,
+                       saw_bad: &mut bool,
+                       last_notice: &mut Option<Instant>|
+     -> Option<CandidateRunOutcome<T>> {
         if cancel.load(Ordering::Relaxed) {
-            return CandidateRunOutcome::Err(Error::Cancelled);
+            return Some(CandidateRunOutcome::Err(Error::Cancelled));
         }
         if skip_auto.load(Ordering::Relaxed) {
-            return CandidateRunOutcome::PasswordExhausted {
-                bad_password: saw_bad,
-                tried_count: reported_tried(tried),
-            };
+            return Some(CandidateRunOutcome::PasswordExhausted {
+                bad_password: *saw_bad,
+                tried_count: reported_tried(*tried),
+            });
         }
         if plan.is_auto_try
             && started.elapsed() >= TRY_PASSWORD_SHOW_DELAY
             && last_notice.is_none_or(|t| t.elapsed() >= PROGRESS_INTERVAL)
         {
-            last_notice = Some(Instant::now());
+            *last_notice = Some(Instant::now());
             send_and_wake(
                 tx,
                 waker,
@@ -132,17 +177,115 @@ where
                 },
             );
         }
-        tried += 1;
+        *tried += 1;
         match op(Some(candidate.secret.as_str().to_string())) {
-            Ok(val) => {
-                return CandidateRunOutcome::Ok(val, Some((candidate.secret, candidate.saved_id)));
-            }
-            Err(Error::PasswordRequired) => continue,
+            Ok(val) => Some(CandidateRunOutcome::Ok(
+                val,
+                Some((
+                    candidate.secret.clone(),
+                    candidate.saved_id,
+                    candidate.from_clipboard,
+                )),
+            )),
+            Err(Error::PasswordRequired) => None,
             Err(Error::BadPassword) => {
-                saw_bad = true;
-                continue;
+                *saw_bad = true;
+                None
             }
-            Err(err) => return CandidateRunOutcome::Err(err),
+            Err(err) => Some(CandidateRunOutcome::Err(err)),
+        }
+    };
+
+    // 1. Try leading explicit / batch `last_matched` candidates before touching clipboard.
+    let initial_total = plan.candidates.len();
+    for (idx, candidate) in plan.candidates[..split].iter().enumerate() {
+        if let Some(outcome) = try_one(
+            candidate,
+            idx,
+            initial_total,
+            &mut tried,
+            &mut saw_bad,
+            &mut last_notice,
+        ) {
+            return outcome;
+        }
+    }
+
+    // 2. Lazily read clipboard only after confirming archive is encrypted and priority misses.
+    let clip_label = plan
+        .clipboard_label
+        .unwrap_or_else(|| "Clipboard".to_string());
+    let clip_raw = if plan.try_clipboard
+        && !cancel.load(Ordering::Relaxed)
+        && !skip_auto.load(Ordering::Relaxed)
+    {
+        read_clipboard()
+    } else {
+        Vec::new()
+    };
+
+    // Deduplicate against leading candidates without copying plaintext into non-zeroized sets.
+    let mut seen: std::collections::HashSet<&str> = plan.candidates[..split]
+        .iter()
+        .map(|c| c.secret.as_str())
+        .collect();
+    let mut clip_candidates: Vec<VaultCandidate> = Vec::new();
+    for secret in clip_raw {
+        if !secret.is_empty() && !seen.contains(secret.as_str()) {
+            let dup_in_clip = clip_candidates
+                .iter()
+                .any(|c| c.secret.as_str() == secret.as_str());
+            if !dup_in_clip {
+                clip_candidates.push(VaultCandidate {
+                    secret,
+                    saved_id: None,
+                    label: Some(clip_label.clone()),
+                    from_clipboard: true,
+                });
+            }
+        }
+    }
+    for c in &clip_candidates {
+        seen.insert(c.secret.as_str());
+    }
+
+    let tail_indices: Vec<usize> = plan.candidates[split..]
+        .iter()
+        .enumerate()
+        .filter_map(|(offset, c)| {
+            let s = c.secret.as_str();
+            if !s.is_empty() && seen.insert(s) {
+                Some(split + offset)
+            } else {
+                None
+            }
+        })
+        .collect();
+
+    let total = split + clip_candidates.len() + tail_indices.len();
+    for (offset, candidate) in clip_candidates.iter().enumerate() {
+        if let Some(outcome) = try_one(
+            candidate,
+            split + offset,
+            total,
+            &mut tried,
+            &mut saw_bad,
+            &mut last_notice,
+        ) {
+            return outcome;
+        }
+    }
+    for (offset, cand_idx) in tail_indices.into_iter().enumerate() {
+        let candidate = &plan.candidates[cand_idx];
+        if let Some(outcome) = try_one(
+            candidate,
+            split + clip_candidates.len() + offset,
+            total,
+            &mut tried,
+            &mut saw_bad,
+            &mut last_notice,
+        ) {
+            return outcome;
         }
     }
 
@@ -367,6 +510,7 @@ pub enum TaskEvent {
         id: u64,
         secret: RedactedSecret,
         saved_id: Option<u64>,
+        from_clipboard: bool,
     },
     PasswordExhausted {
         id: u64,
@@ -566,10 +710,14 @@ impl TaskRunner {
             Some(pw) => PasswordPlan {
                 try_none_first: false,
                 is_auto_try: false,
+                try_clipboard: false,
+                clipboard_label: None,
+                leading_priority_count: 1,
                 candidates: vec![VaultCandidate {
                     secret: Zeroizing::new(pw),
                     saved_id: None,
                     label: None,
+                    from_clipboard: false,
                 }],
             },
             None => PasswordPlan::default(),
@@ -709,7 +857,7 @@ impl TaskRunner {
         let id = task.id;
         let skip_auto = Arc::clone(&task.skip_auto_password);
         let plan = self.take_password_plan(req.password.clone());
-        let probe_multi = plan.candidates.len() > 1;
+        let probe_multi = plan.candidates.len() > 1 || plan.try_clipboard;
         let clean_enc = clean_encoding(req.encoding);
 
         thread::spawn(move || {
@@ -770,7 +918,7 @@ impl TaskRunner {
         let id = task.id;
         let skip_auto = Arc::clone(&task.skip_auto_password);
         let plan = self.take_password_plan(password);
-        let probe_multi = plan.candidates.len() > 1;
+        let probe_multi = plan.candidates.len() > 1 || plan.try_clipboard;
         let clean_enc = clean_encoding(encoding);
 
         thread::spawn(move || {
@@ -1214,7 +1362,15 @@ impl TaskRunner {
                 } else {
                     Vec::new()
                 };
-                let right_is_auto_try = plan.is_auto_try && !right_candidates.is_empty();
+                let right_try_clipboard = plan.try_clipboard;
+                let right_clipboard_label = plan.clipboard_label.clone();
+                let right_leading = if auto_try_right {
+                    plan.leading_priority_count
+                } else {
+                    0
+                };
+                let right_is_auto_try =
+                    plan.is_auto_try && (!right_candidates.is_empty() || right_try_clipboard);
                 match run_with_candidates(id, plan, &cancel, &skip_auto, &tx, &waker, |pw| {
                     probe_archive_password(&left, &pw, &None, &cancel, &skip_auto)?;
                     Ok(pw)
@@ -1232,6 +1388,9 @@ impl TaskRunner {
                         let right_plan = PasswordPlan {
                             try_none_first: true,
                             is_auto_try: right_is_auto_try,
+                            try_clipboard: right_try_clipboard,
+                            clipboard_label: right_clipboard_label,
+                            leading_priority_count: right_leading,
                             candidates: right_candidates,
                         };
                         match run_with_candidates(
@@ -1540,9 +1699,9 @@ pub(crate) fn send_matched(
     tx: &Sender<TaskEvent>,
     waker: &Option<Waker>,
     id: u64,
-    matched: Option<(Zeroizing<String>, Option<u64>)>,
+    matched: Option<(Zeroizing<String>, Option<u64>, bool)>,
 ) {
-    if let Some((secret, saved_id)) = matched {
+    if let Some((secret, saved_id, from_clipboard)) = matched {
         send_and_wake(
             tx,
             waker,
@@ -1550,6 +1709,7 @@ pub(crate) fn send_matched(
                 id,
                 secret: RedactedSecret(secret),
                 saved_id,
+                from_clipboard,
             },
         );
     }
@@ -2006,34 +2166,48 @@ mod tests {
         let plan = PasswordPlan {
             try_none_first: true,
             is_auto_try: true,
+            try_clipboard: false,
+            clipboard_label: None,
+            leading_priority_count: 0,
             candidates: vec![
                 VaultCandidate {
                     secret: Zeroizing::new("wrong-1".into()),
                     saved_id: Some(1),
                     label: None,
+                    from_clipboard: false,
                 },
                 VaultCandidate {
                     secret: Zeroizing::new("right-pw".into()),
                     saved_id: Some(2),
                     label: Some("Team".into()),
+                    from_clipboard: false,
                 },
             ],
         };
         let mut attempts = Vec::new();
-        let out = run_with_candidates(7, plan, &cancel, &skip, &tx, &None, |pw| {
-            attempts.push(pw.clone());
-            match pw.as_deref() {
-                None => Err(Error::PasswordRequired),
-                Some("right-pw") => Ok(42),
-                Some(_) => Err(Error::BadPassword),
-            }
-        });
+        let out = run_with_candidates_and_clipboard(
+            7,
+            plan,
+            &cancel,
+            &skip,
+            &tx,
+            &None,
+            || panic!("clipboard must not be read when try_clipboard is false"),
+            |pw| {
+                attempts.push(pw.clone());
+                match pw.as_deref() {
+                    None => Err(Error::PasswordRequired),
+                    Some("right-pw") => Ok(42),
+                    Some(_) => Err(Error::BadPassword),
+                }
+            },
+        );
         assert_eq!(
             attempts,
             vec![None, Some("wrong-1".into()), Some("right-pw".into())]
         );
         match out {
-            CandidateRunOutcome::Ok(42, Some((secret, Some(2)))) => {
+            CandidateRunOutcome::Ok(42, Some((secret, Some(2), false))) => {
                 assert_eq!(secret.as_str(), "right-pw");
             }
             _ => panic!("expected Ok with matched saved_id 2"),
@@ -2044,16 +2218,28 @@ mod tests {
         let plan2 = PasswordPlan {
             try_none_first: false,
             is_auto_try: true,
+            try_clipboard: true,
+            clipboard_label: Some("Clipboard".into()),
+            leading_priority_count: 0,
             candidates: vec![VaultCandidate {
                 secret: Zeroizing::new("never-tried".into()),
                 saved_id: Some(1),
                 label: None,
+                from_clipboard: false,
             }],
         };
-        let out2: CandidateRunOutcome<()> =
-            run_with_candidates(8, plan2, &cancel, &skip_now, &tx, &None, |_| {
+        let out2: CandidateRunOutcome<()> = run_with_candidates_and_clipboard(
+            8,
+            plan2,
+            &cancel,
+            &skip_now,
+            &tx,
+            &None,
+            || panic!("clipboard must not be read when skip_auto is set"),
+            |_| {
                 panic!("should not attempt after skip_auto is set");
-            });
+            },
+        );
         assert!(matches!(
             out2,
             CandidateRunOutcome::PasswordExhausted { tried_count: 0, .. }
@@ -2063,31 +2249,310 @@ mod tests {
         let plan3 = PasswordPlan {
             try_none_first: false,
             is_auto_try: true,
+            try_clipboard: false,
+            clipboard_label: None,
+            leading_priority_count: 0,
             candidates: vec![
                 VaultCandidate {
                     secret: Zeroizing::new("a".into()),
                     saved_id: None,
                     label: None,
+                    from_clipboard: false,
                 },
                 VaultCandidate {
                     secret: Zeroizing::new("b".into()),
                     saved_id: None,
                     label: None,
+                    from_clipboard: false,
                 },
             ],
         };
         let mut calls = 0;
-        let out3: CandidateRunOutcome<()> =
-            run_with_candidates(9, plan3, &cancel, &skip, &tx, &None, |_| {
-                calls += 1;
-                Err(Error::ResourceLimit("zip bomb".into()))
-            });
+        let out3: CandidateRunOutcome<()> = run_with_candidates(9, plan3, &cancel, &skip, &tx, &None, |_| {
+            calls += 1;
+            Err(Error::ResourceLimit("zip bomb".into()))
+        });
         assert_eq!(calls, 1);
         assert!(matches!(
             out3,
             CandidateRunOutcome::Err(Error::ResourceLimit(_))
         ));
         drop(rx);
+    }
+
+    #[test]
+    fn lazy_clipboard_read_order_dedup_and_no_password_bypass() {
+        use std::sync::atomic::AtomicUsize;
+
+        let (tx, _rx) = mpsc::channel();
+        let cancel = AtomicBool::new(false);
+        let skip = AtomicBool::new(false);
+
+        // 1. Unencrypted archive succeeds on op(None) -> clipboard MUST NOT be read.
+        let reads = AtomicUsize::new(0);
+        let plan = PasswordPlan {
+            try_none_first: true,
+            is_auto_try: true,
+            try_clipboard: true,
+            clipboard_label: Some("Clipboard".into()),
+            leading_priority_count: 0,
+            candidates: Vec::new(),
+        };
+        let out = run_with_candidates_and_clipboard(
+            1,
+            plan,
+            &cancel,
+            &skip,
+            &tx,
+            &None,
+            || {
+                reads.fetch_add(1, Ordering::Relaxed);
+                vec![Zeroizing::new("clip-secret".into())]
+            },
+            |pw| {
+                assert!(pw.is_none());
+                Ok("plain")
+            },
+        );
+        assert_eq!(reads.load(Ordering::Relaxed), 0);
+        assert!(matches!(out, CandidateRunOutcome::Ok("plain", None)));
+
+        // 2a. Empty candidates + try_clipboard=true + try_none_first=true tries None first,
+        //     then reads clipboard once and returns from_clipboard=true.
+        let reads2 = AtomicUsize::new(0);
+        let mut attempts = Vec::new();
+        let plan2 = PasswordPlan {
+            try_none_first: true,
+            is_auto_try: true,
+            try_clipboard: true,
+            clipboard_label: Some("Clipboard".into()),
+            leading_priority_count: 0,
+            candidates: Vec::new(),
+        };
+        let out2 = run_with_candidates_and_clipboard(
+            2,
+            plan2,
+            &cancel,
+            &skip,
+            &tx,
+            &None,
+            || {
+                reads2.fetch_add(1, Ordering::Relaxed);
+                vec![Zeroizing::new("clip-hit".into())]
+            },
+            |pw| {
+                attempts.push(pw.clone());
+                match pw.as_deref() {
+                    None => Err(Error::PasswordRequired),
+                    Some("clip-hit") => Ok(77),
+                    _ => Err(Error::BadPassword),
+                }
+            },
+        );
+        assert_eq!(reads2.load(Ordering::Relaxed), 1);
+        assert_eq!(attempts, vec![None, Some("clip-hit".into())]);
+        match out2 {
+            CandidateRunOutcome::Ok(77, Some((secret, None, true))) => {
+                assert_eq!(secret.as_str(), "clip-hit");
+            }
+            _ => panic!("expected Ok with from_clipboard = true"),
+        }
+
+        // 2b. Empty candidates + try_clipboard=true + try_none_first=false skips op(None)
+        //     and reads clipboard directly.
+        let reads2b = AtomicUsize::new(0);
+        let mut attempts2b = Vec::new();
+        let plan2b = PasswordPlan {
+            try_none_first: false,
+            is_auto_try: false,
+            try_clipboard: true,
+            clipboard_label: Some("Clipboard".into()),
+            leading_priority_count: 0,
+            candidates: Vec::new(),
+        };
+        let out2b = run_with_candidates_and_clipboard(
+            20,
+            plan2b,
+            &cancel,
+            &skip,
+            &tx,
+            &None,
+            || {
+                reads2b.fetch_add(1, Ordering::Relaxed);
+                vec![Zeroizing::new("clip-direct".into())]
+            },
+            |pw| {
+                attempts2b.push(pw.clone());
+                match pw.as_deref() {
+                    None => panic!("must not call op(None) when try_none_first is false"),
+                    Some("clip-direct") => Ok(88),
+                    _ => Err(Error::BadPassword),
+                }
+            },
+        );
+        assert_eq!(reads2b.load(Ordering::Relaxed), 1);
+        assert_eq!(attempts2b, vec![Some("clip-direct".into())]);
+        match out2b {
+            CandidateRunOutcome::Ok(88, Some((secret, None, true))) => {
+                assert_eq!(secret.as_str(), "clip-direct");
+            }
+            _ => panic!("expected Ok with from_clipboard = true"),
+        }
+
+        // 2c. Manual clipboard try distinguishes empty (tried=0, bad=false) vs failed (tried>0).
+        let plan_empty = PasswordPlan {
+            try_none_first: false,
+            is_auto_try: false,
+            try_clipboard: true,
+            clipboard_label: Some("Clipboard".into()),
+            leading_priority_count: 0,
+            candidates: Vec::new(),
+        };
+        let out_empty: CandidateRunOutcome<()> = run_with_candidates_and_clipboard(
+            21,
+            plan_empty,
+            &cancel,
+            &skip,
+            &tx,
+            &None,
+            Vec::new,
+            |_| panic!("must not call op when clipboard is empty"),
+        );
+        assert!(matches!(
+            out_empty,
+            CandidateRunOutcome::PasswordExhausted {
+                bad_password: false,
+                tried_count: 0
+            }
+        ));
+
+        let plan_fail = PasswordPlan {
+            try_none_first: false,
+            is_auto_try: false,
+            try_clipboard: true,
+            clipboard_label: Some("Clipboard".into()),
+            leading_priority_count: 0,
+            candidates: Vec::new(),
+        };
+        let out_fail: CandidateRunOutcome<()> = run_with_candidates_and_clipboard(
+            22,
+            plan_fail,
+            &cancel,
+            &skip,
+            &tx,
+            &None,
+            || vec![Zeroizing::new("wrong-clip".into())],
+            |_| Err(Error::BadPassword),
+        );
+        assert!(matches!(
+            out_fail,
+            CandidateRunOutcome::PasswordExhausted {
+                bad_password: true,
+                tried_count: 1
+            }
+        ));
+
+        // 3. Priority order: None -> leading explicit/last_matched -> clipboard -> session/saved (deduped).
+        let reads3 = AtomicUsize::new(0);
+        let mut order = Vec::new();
+        let plan3 = PasswordPlan {
+            try_none_first: true,
+            is_auto_try: true,
+            try_clipboard: true,
+            clipboard_label: Some("Clipboard".into()),
+            leading_priority_count: 1,
+            candidates: vec![
+                VaultCandidate {
+                    secret: Zeroizing::new("last-matched".into()),
+                    saved_id: Some(1),
+                    label: None,
+                    from_clipboard: false,
+                },
+                VaultCandidate {
+                    secret: Zeroizing::new("clip-dup".into()),
+                    saved_id: Some(2),
+                    label: Some("SavedDup".into()),
+                    from_clipboard: false,
+                },
+                VaultCandidate {
+                    secret: Zeroizing::new("saved-after".into()),
+                    saved_id: Some(3),
+                    label: None,
+                    from_clipboard: false,
+                },
+            ],
+        };
+        let out3 = run_with_candidates_and_clipboard(
+            3,
+            plan3,
+            &cancel,
+            &skip,
+            &tx,
+            &None,
+            || {
+                reads3.fetch_add(1, Ordering::Relaxed);
+                vec![
+                    Zeroizing::new("last-matched".into()), // dup of leading -> skipped
+                    Zeroizing::new("clip-dup".into()),     // tried before saved tail -> deduped
+                    Zeroizing::new("clip-unique".into()),
+                ]
+            },
+            |pw| {
+                order.push(pw.clone());
+                match pw.as_deref() {
+                    None => Err(Error::PasswordRequired),
+                    Some("saved-after") => Ok(99),
+                    _ => Err(Error::BadPassword),
+                }
+            },
+        );
+        assert_eq!(reads3.load(Ordering::Relaxed), 1);
+        assert_eq!(
+            order,
+            vec![
+                None,
+                Some("last-matched".into()),
+                Some("clip-dup".into()),
+                Some("clip-unique".into()),
+                Some("saved-after".into()),
+            ]
+        );
+        assert!(matches!(out3, CandidateRunOutcome::Ok(99, Some((_, Some(3), false)))));
+
+        // 4. Leading match unlocks archive -> clipboard MUST NOT be read.
+        let reads4 = AtomicUsize::new(0);
+        let plan4 = PasswordPlan {
+            try_none_first: true,
+            is_auto_try: true,
+            try_clipboard: true,
+            clipboard_label: Some("Clipboard".into()),
+            leading_priority_count: 1,
+            candidates: vec![VaultCandidate {
+                secret: Zeroizing::new("last-ok".into()),
+                saved_id: Some(1),
+                label: None,
+                from_clipboard: false,
+            }],
+        };
+        let out4 = run_with_candidates_and_clipboard(
+            4,
+            plan4,
+            &cancel,
+            &skip,
+            &tx,
+            &None,
+            || {
+                reads4.fetch_add(1, Ordering::Relaxed);
+                vec![Zeroizing::new("should-not-read".into())]
+            },
+            |pw| match pw.as_deref() {
+                None => Err(Error::PasswordRequired),
+                Some("last-ok") => Ok(123),
+                _ => Err(Error::BadPassword),
+            },
+        );
+        assert_eq!(reads4.load(Ordering::Relaxed), 0);
+        assert!(matches!(out4, CandidateRunOutcome::Ok(123, Some((_, Some(1), false)))));
     }
 
     #[test]
@@ -2109,16 +2574,21 @@ mod tests {
         runner.set_password_plan(PasswordPlan {
             try_none_first: true,
             is_auto_try: true,
+            try_clipboard: false,
+            clipboard_label: None,
+            leading_priority_count: 0,
             candidates: vec![
                 VaultCandidate {
                     secret: Zeroizing::new("wrong-first".into()),
                     saved_id: Some(10),
                     label: None,
+                    from_clipboard: false,
                 },
                 VaultCandidate {
                     secret: Zeroizing::new("MatchMe#2026".into()),
                     saved_id: Some(20),
                     label: Some("VaultItem".into()),
+                    from_clipboard: false,
                 },
             ],
         });

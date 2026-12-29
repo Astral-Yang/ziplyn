@@ -409,6 +409,7 @@ struct QuickPasswordState {
     /// Batch-local password when user selects `Once` on a multi-archive quick job.
     /// Cleared automatically when this quick batch completes, cancels, or drops.
     batch_once_pw: Option<Zeroizing<String>>,
+    tried_clipboard_manual: bool,
     matched_task_id: Option<u64>,
     pending_save: Option<(Zeroizing<String>, PasswordSaveMode, Option<String>)>,
     next_plan: Option<PasswordPlan>,
@@ -569,17 +570,22 @@ impl Quick {
         let skip_auto = Arc::clone(&task.skip_auto_password);
         let plan = self.pw_state.next_plan.take().unwrap_or_else(|| {
             let primary = self.pw_state.batch_once_pw.as_ref().map(|z| z.as_str());
-            let candidates = self
+            let (candidates, leading_priority_count) = self
                 .vault
-                .candidates(primary, self.options.settings.auto_try_saved_passwords);
-            let is_auto_try = primary.is_none() || candidates.len() > 1;
+                .candidates_split(primary, self.options.settings.auto_try_saved_passwords);
+            let try_clipboard = self.options.settings.auto_try_clipboard_password;
+            let is_auto_try = primary.is_none() || candidates.len() > 1 || try_clipboard;
             PasswordPlan {
                 try_none_first: true,
                 is_auto_try,
+                try_clipboard,
+                clipboard_label: try_clipboard
+                    .then(|| self.lang.s("vault_clipboard_label").to_string()),
+                leading_priority_count,
                 candidates,
             }
         });
-        let probe_multi = plan.candidates.len() > 1;
+        let probe_multi = plan.candidates.len() > 1 || plan.try_clipboard;
         self.active = Some(task);
         let mode = self.mode.clone();
         let paths: Vec<_> = self.paths.get(self.index).cloned().into_iter().collect();
@@ -684,6 +690,7 @@ impl Quick {
                 id,
                 secret,
                 saved_id,
+                from_clipboard,
             } => {
                 // Defer counting to `commit_pending_password` on manual submission so `use_count`
                 // increments only once and `Once` never writes `vault.last_matched`.
@@ -702,7 +709,51 @@ impl Quick {
                 {
                     return;
                 }
-                if let Some(saved_entry_id) = self.vault.record_match(&secret.0, saved_id) {
+                if from_clipboard {
+                    let existing_id = saved_id.or_else(|| {
+                        self.vault
+                            .saved_entries()
+                            .iter()
+                            .find(|e| e.secret.as_str() == secret.0.as_str())
+                            .map(|e| e.id)
+                    });
+                    if let Some(id) = existing_id {
+                        if let Some(saved_entry_id) = self.vault.record_match(&secret.0, Some(id)) {
+                            if let Some(path) = self.vault.vault_path() {
+                                self.vault_worker
+                                    .record_usage(path.to_path_buf(), saved_entry_id);
+                            }
+                        }
+                    } else {
+                        match self.options.settings.password_save_mode {
+                            PasswordSaveMode::Once => {
+                                if self.paths.len() > 1 {
+                                    self.pw_state.batch_once_pw = Some(secret.0);
+                                }
+                            }
+                            PasswordSaveMode::Session => {
+                                self.vault.add_session(&secret.0);
+                                let _ = self.vault.record_match(&secret.0, None);
+                            }
+                            PasswordSaveMode::Permanent => {
+                                if self.vault.can_persist() {
+                                    self.vault.apply_local_add_saved(&secret.0, None, true);
+                                    if let Some(path) = self.vault.vault_path() {
+                                        let _ = self.vault_worker.add_saved(
+                                            path.to_path_buf(),
+                                            secret.0,
+                                            None,
+                                            true,
+                                        );
+                                    }
+                                } else {
+                                    self.vault.add_session(&secret.0);
+                                    let _ = self.vault.record_match(&secret.0, None);
+                                }
+                            }
+                        }
+                    }
+                } else if let Some(saved_entry_id) = self.vault.record_match(&secret.0, saved_id) {
                     if let Some(path) = self.vault.vault_path() {
                         self.vault_worker
                             .record_usage(path.to_path_buf(), saved_entry_id);
@@ -720,6 +771,8 @@ impl Quick {
                     .active
                     .as_ref()
                     .is_some_and(|t| t.id == id && t.skip_auto_password.load(Ordering::Relaxed));
+                let tried_clip_manual = self.pw_state.tried_clipboard_manual;
+                self.pw_state.tried_clipboard_manual = false;
                 self.active = None;
                 self.pw_state.pending_save = None;
                 self.pw_state.matched_task_id = None;
@@ -729,20 +782,28 @@ impl Quick {
                 self.pw_state.save_mode = self.options.settings.password_save_mode;
                 self.pw_state.selected_saved_id = None;
                 self.pw_state.skipped_auto = skipped;
-                self.pw_state.prompt_msg = match (bad_password, tried_count > 0, zh) {
-                    (_, true, true) => {
-                        format!("已尝试 {tried_count} 个已保存密码，均未解锁，请手动输入。")
+                self.pw_state.prompt_msg = if tried_clip_manual {
+                    if tried_count == 0 && !bad_password {
+                        self.lang.s("pw_clipboard_empty").into()
+                    } else {
+                        self.lang.s("pw_clipboard_failed").into()
                     }
-                    (_, true, false) => {
-                        format!(
-                            "Tried {tried_count} saved password(s); none unlocked this archive."
-                        )
-                    }
-                    (true, false, true) => "解压密码不正确，请重新输入。".into(),
-                    (true, false, false) => "Incorrect password.".into(),
-                    (false, false, true) => "此压缩包已加密，请输入解压密码。".into(),
-                    (false, false, false) => {
-                        "This archive is encrypted — a password is required.".into()
+                } else {
+                    match (bad_password, tried_count > 0, zh) {
+                        (_, true, true) => {
+                            format!("已尝试 {tried_count} 个候选密码，均未解锁，请手动输入。")
+                        }
+                        (_, true, false) => {
+                            format!(
+                                "Tried {tried_count} candidate password(s); none unlocked this archive."
+                            )
+                        }
+                        (true, false, true) => "解压密码不正确，请重新输入。".into(),
+                        (true, false, false) => "Incorrect password.".into(),
+                        (false, false, true) => "此压缩包已加密，请输入解压密码。".into(),
+                        (false, false, false) => {
+                            "This archive is encrypted — a password is required.".into()
+                        }
                     }
                 };
                 return;
@@ -1022,6 +1083,8 @@ impl App for Quick {
         let mut reveal_path: Option<PathBuf> = None;
         let mut submit_pw = false;
         let mut try_saved_pw = false;
+        let mut try_clipboard_pw = false;
+        let mut save_mode_changed = false;
         let mut skip_pw_archive = false;
         let mut cancel_all_pw = false;
         let mut skip_auto_pw = false;
@@ -1194,7 +1257,14 @@ impl App for Quick {
                                 ),
                             ];
                             ui.key("quick-pw-save-mode", |ui| {
-                                ui.select(&mut self.pw_state.save_mode, &mode_opts);
+                                if ui
+                                    .select(&mut self.pw_state.save_mode, &mode_opts)
+                                    .changed()
+                                {
+                                    self.options.settings.password_save_mode =
+                                        self.pw_state.save_mode;
+                                    save_mode_changed = true;
+                                }
                             });
                             if self.pw_state.save_mode == PasswordSaveMode::Permanent {
                                 if self.vault.can_persist() {
@@ -1218,9 +1288,17 @@ impl App for Quick {
                 let show_try_saved = (!self.options.settings.auto_try_saved_passwords
                     || self.pw_state.skipped_auto)
                     && saved_available > 0;
-                ui.row().w_fill().gap(8).items_center().children(|ui| {
-                    if show_try_saved
-                        && ui
+                if show_try_saved {
+                    ui.row().w_fill().gap(8).items_center().children(|ui| {
+                        if ui
+                            .button(self.lang.s("btn_try_clipboard"))
+                            .outline()
+                            .small()
+                            .clicked()
+                        {
+                            try_clipboard_pw = true;
+                        }
+                        if ui
                             .button(format!(
                                 "{} ({saved_available})",
                                 self.lang.s("btn_try_saved")
@@ -1228,8 +1306,20 @@ impl App for Quick {
                             .outline()
                             .small()
                             .clicked()
+                        {
+                            try_saved_pw = true;
+                        }
+                    });
+                }
+                ui.row().w_fill().gap(8).items_center().children(|ui| {
+                    if !show_try_saved
+                        && ui
+                            .button(self.lang.s("btn_try_clipboard"))
+                            .outline()
+                            .small()
+                            .clicked()
                     {
-                        try_saved_pw = true;
+                        try_clipboard_pw = true;
                     }
                     ui.spacer();
                     if self.paths.len() > 1
@@ -1261,7 +1351,14 @@ impl App for Quick {
                 });
             } else if let Some(t) = &mut self.active {
                 if let Some((idx, total, ref label)) = t.trying_password {
+                    let clip_lbl = self.lang.s("vault_clipboard_label");
                     let msg = match (label.as_deref(), zh) {
+                        (Some(lbl), true) if lbl == clip_lbl => {
+                            format!("正在尝试剪贴板密码 ({idx}/{total})…")
+                        }
+                        (Some(lbl), false) if lbl == clip_lbl => {
+                            format!("Trying password from clipboard ({idx}/{total})…")
+                        }
                         (Some(lbl), true) => format!("正在尝试已保存密码 ({idx}/{total}) · {lbl}"),
                         (None, true) => format!("正在尝试已保存密码 ({idx}/{total})…"),
                         (Some(lbl), false) => {
@@ -1398,18 +1495,44 @@ impl App for Quick {
                 t.request_skip_auto_password();
             }
         }
-        if try_saved_pw {
+        if save_mode_changed {
+            self.save_options();
+        }
+        if try_clipboard_pw {
+            let label = self.lang.s("vault_clipboard_label").to_string();
+            self.pw_state.prompting = false;
+            self.pw_state.skipped_auto = false;
+            self.pw_state.selected_saved_id = None;
+            self.pw_state.tried_clipboard_manual = true;
+            zeroize_clear(&mut self.pw_state.input);
+            self.pw_state.label_input.clear();
+            self.pw_state.pending_save = None;
+            self.pw_state.matched_task_id = None;
+            self.pw_state.next_plan = Some(PasswordPlan {
+                try_none_first: false,
+                is_auto_try: false,
+                try_clipboard: true,
+                clipboard_label: Some(label),
+                leading_priority_count: 0,
+                candidates: Vec::new(),
+            });
+            self.start_and_wake();
+        } else if try_saved_pw {
             let candidates = self.vault.candidates(None, true);
             if !candidates.is_empty() {
                 self.pw_state.prompting = false;
                 self.pw_state.skipped_auto = false;
                 self.pw_state.selected_saved_id = None;
+                self.pw_state.tried_clipboard_manual = false;
                 zeroize_clear(&mut self.pw_state.input);
                 self.pw_state.label_input.clear();
                 self.pw_state.pending_save = None;
                 self.pw_state.next_plan = Some(PasswordPlan {
                     try_none_first: false,
                     is_auto_try: true,
+                    try_clipboard: false,
+                    clipboard_label: None,
+                    leading_priority_count: 0,
                     candidates,
                 });
                 self.start_and_wake();
@@ -1424,6 +1547,7 @@ impl App for Quick {
             });
             self.pw_state.prompting = false;
             self.pw_state.skipped_auto = false;
+            self.pw_state.tried_clipboard_manual = false;
             self.pw_state.matched_task_id = None;
             if let Some((saved_id, pw, label)) = selected_saved {
                 zeroize_clear(&mut self.pw_state.input);
@@ -1432,10 +1556,14 @@ impl App for Quick {
                 self.pw_state.next_plan = Some(PasswordPlan {
                     try_none_first: false,
                     is_auto_try: false,
+                    try_clipboard: false,
+                    clipboard_label: None,
+                    leading_priority_count: 1,
                     candidates: vec![VaultCandidate {
                         secret: pw,
                         saved_id: Some(saved_id),
                         label,
+                        from_clipboard: false,
                     }],
                 });
             } else {
@@ -1453,10 +1581,14 @@ impl App for Quick {
                 self.pw_state.next_plan = Some(PasswordPlan {
                     try_none_first: false,
                     is_auto_try: false,
+                    try_clipboard: false,
+                    clipboard_label: None,
+                    leading_priority_count: 1,
                     candidates: vec![VaultCandidate {
                         secret: pw,
                         saved_id: None,
                         label: None,
+                        from_clipboard: false,
                     }],
                 });
             }
@@ -2334,10 +2466,14 @@ mod tests {
         q.pw_state.next_plan = Some(PasswordPlan {
             try_none_first: false,
             is_auto_try: false,
+            try_clipboard: false,
+            clipboard_label: None,
+            leading_priority_count: 1,
             candidates: vec![VaultCandidate {
                 secret: Zeroizing::new("SharedPw#1".into()),
                 saved_id: None,
                 label: None,
+                from_clipboard: false,
             }],
         });
         for expected_idx in [0usize, 1usize] {
@@ -2618,7 +2754,7 @@ mod tests {
             options.settings.density = crate::preferences::Density::Comfortable;
             let mut pw_state = QuickPasswordState::default();
             pw_state.prompting = true;
-            pw_state.prompt_msg = "已尝试 1 个已保存密码，均未解锁，请手动输入。".into();
+            pw_state.prompt_msg = "已尝试 1 个候选密码，均未解锁，请手动输入。".into();
             pw_state.save_mode = PasswordSaveMode::Permanent;
 
             let q = Quick {
@@ -2654,5 +2790,81 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn quick_clipboard_match_respects_password_save_mode_and_existing_saved() {
+        let make_quick = |mode: PasswordSaveMode, multi: bool| Quick {
+            title: "智能解压",
+            lang: Lang::ZhCn,
+            mode: Mode::ExtractHere,
+            paths: if multi {
+                vec![PathBuf::from("a.zip"), PathBuf::from("b.zip")]
+            } else {
+                vec![PathBuf::from("a.zip")]
+            },
+            index: 0,
+            runner: TaskRunner::new(),
+            active: None,
+            finished: None,
+            output: None,
+            failures: Vec::new(),
+            cleanup_warnings: Vec::new(),
+            options: JobOptions {
+                settings: crate::preferences::Settings {
+                    password_save_mode: mode,
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+            dialog_cancelled: false,
+            vault: PasswordVault::new_memory_only(),
+            vault_worker: VaultWorker::new(),
+            pw_state: QuickPasswordState::default(),
+        };
+
+        // Once on multi-archive keeps batch_once_pw without touching vault.
+        let mut q_once = make_quick(PasswordSaveMode::Once, true);
+        q_once.handle_event(TaskEvent::PasswordMatched {
+            id: 1,
+            secret: crate::task::RedactedSecret(Zeroizing::new("clip-once-q".into())),
+            saved_id: None,
+            from_clipboard: true,
+        });
+        assert!(q_once.vault.is_empty());
+        assert_eq!(
+            q_once
+                .pw_state
+                .batch_once_pw
+                .as_ref()
+                .map(|z| z.as_str()),
+            Some("clip-once-q")
+        );
+
+        // Session mode adds to session with use_count = 1.
+        let mut q_sess = make_quick(PasswordSaveMode::Session, false);
+        q_sess.handle_event(TaskEvent::PasswordMatched {
+            id: 2,
+            secret: crate::task::RedactedSecret(Zeroizing::new("clip-sess-q".into())),
+            saved_id: None,
+            from_clipboard: true,
+        });
+        assert_eq!(q_sess.vault.session_len(), 1);
+        assert_eq!(q_sess.vault.session_entries()[0].use_count, 1);
+
+        // Existing saved entry increments use_count even in Once mode.
+        let mut q_saved = make_quick(PasswordSaveMode::Once, false);
+        q_saved
+            .vault
+            .apply_local_add_saved("clip-saved-q", Some("Assets".into()), false);
+        q_saved.handle_event(TaskEvent::PasswordMatched {
+            id: 3,
+            secret: crate::task::RedactedSecret(Zeroizing::new("clip-saved-q".into())),
+            saved_id: None,
+            from_clipboard: true,
+        });
+        assert_eq!(q_saved.vault.saved_len(), 1);
+        assert_eq!(q_saved.vault.saved_entries()[0].use_count, 1);
+        assert_eq!(q_saved.vault.session_len(), 0);
     }
 }

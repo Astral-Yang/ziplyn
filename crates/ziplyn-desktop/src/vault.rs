@@ -88,9 +88,18 @@ pub fn saved_picker_options(
         } else {
             " (disabled)"
         };
+        let pin_tag = if e.pinned {
+            if zh {
+                " · 已固定"
+            } else {
+                " · pinned"
+            }
+        } else {
+            ""
+        };
         let text = match e.label.as_deref() {
-            Some(lbl) if !lbl.is_empty() => format!("{lbl} ({dots}){disabled_tag}"),
-            _ => format!("#{} · {dots}{disabled_tag}", e.id),
+            Some(lbl) if !lbl.is_empty() => format!("{lbl} ({dots}){pin_tag}{disabled_tag}"),
+            _ => format!("#{} · {dots}{pin_tag}{disabled_tag}", e.id),
         };
         options.push((Some(e.id), text));
     }
@@ -168,6 +177,7 @@ pub struct SavedPasswordEntry {
     pub secret: Zeroizing<String>,
     pub label: Option<String>,
     pub enabled: bool,
+    pub pinned: bool,
     pub created_at: i64,
     pub last_used_at: Option<i64>,
     pub use_count: u64,
@@ -180,6 +190,7 @@ impl fmt::Debug for SavedPasswordEntry {
             .field("secret", &"<redacted>")
             .field("label", &self.label)
             .field("enabled", &self.enabled)
+            .field("pinned", &self.pinned)
             .field("created_at", &self.created_at)
             .field("last_used_at", &self.last_used_at)
             .field("use_count", &self.use_count)
@@ -193,9 +204,42 @@ impl PartialEq for SavedPasswordEntry {
             && self.secret.as_str() == other.secret.as_str()
             && self.label == other.label
             && self.enabled == other.enabled
+            && self.pinned == other.pinned
             && self.created_at == other.created_at
             && self.last_used_at == other.last_used_at
             && self.use_count == other.use_count
+    }
+}
+
+/// An in-memory session password entry tracking usage frequency for ordering.
+#[derive(Clone)]
+pub struct SessionPasswordEntry {
+    pub secret: Zeroizing<String>,
+    pub use_count: u64,
+    pub last_used_at: Option<i64>,
+    pub created_at: i64,
+    pub seq: u64,
+}
+
+impl fmt::Debug for SessionPasswordEntry {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SessionPasswordEntry")
+            .field("secret", &"<redacted>")
+            .field("use_count", &self.use_count)
+            .field("last_used_at", &self.last_used_at)
+            .field("created_at", &self.created_at)
+            .field("seq", &self.seq)
+            .finish()
+    }
+}
+
+impl PartialEq for SessionPasswordEntry {
+    fn eq(&self, other: &Self) -> bool {
+        self.secret.as_str() == other.secret.as_str()
+            && self.use_count == other.use_count
+            && self.last_used_at == other.last_used_at
+            && self.created_at == other.created_at
+            && self.seq == other.seq
     }
 }
 
@@ -215,6 +259,8 @@ struct SavedPayloadEntry {
     #[serde(default = "default_true")]
     enabled: bool,
     #[serde(default)]
+    pinned: bool,
+    #[serde(default)]
     created_at: i64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     last_used_at: Option<i64>,
@@ -224,6 +270,53 @@ struct SavedPayloadEntry {
 
 fn default_true() -> bool {
     true
+}
+
+#[inline]
+fn saved_sort_key(
+    pinned: bool,
+    use_count: u64,
+    last_used_at: Option<i64>,
+    created_at: i64,
+    id: u64,
+) -> (bool, u64, i64, i64, u64) {
+    (pinned, use_count, last_used_at.unwrap_or(0), created_at, id)
+}
+
+fn sort_saved_payload(entries: &mut [SavedPayloadEntry]) {
+    entries.sort_by_key(|e| {
+        std::cmp::Reverse(saved_sort_key(
+            e.pinned,
+            e.use_count,
+            e.last_used_at,
+            e.created_at,
+            e.id,
+        ))
+    });
+}
+
+fn sort_saved_entries(entries: &mut [SavedPasswordEntry]) {
+    entries.sort_by_key(|e| {
+        std::cmp::Reverse(saved_sort_key(
+            e.pinned,
+            e.use_count,
+            e.last_used_at,
+            e.created_at,
+            e.id,
+        ))
+    });
+}
+
+fn sort_session_entries(entries: &mut [SessionPasswordEntry]) {
+    entries.sort_by_key(|e| {
+        std::cmp::Reverse(saved_sort_key(
+            false,
+            e.use_count,
+            e.last_used_at,
+            e.created_at,
+            e.seq,
+        ))
+    });
 }
 
 impl Drop for SavedPayloadEntry {
@@ -257,7 +350,7 @@ impl SavedState {
                 .unwrap_or(0)
                 .saturating_add(1),
         );
-        let entries = payload
+        let mut entries: Vec<SavedPasswordEntry> = payload
             .entries
             .iter()
             .map(|e| SavedPasswordEntry {
@@ -265,11 +358,13 @@ impl SavedState {
                 secret: Zeroizing::new(e.secret.clone()),
                 label: e.label.clone(),
                 enabled: e.enabled,
+                pinned: e.pinned,
                 created_at: e.created_at,
                 last_used_at: e.last_used_at,
                 use_count: e.use_count,
             })
             .collect();
+        sort_saved_entries(&mut entries);
         Self {
             next_id,
             entries,
@@ -284,6 +379,7 @@ pub struct VaultCandidate {
     pub secret: Zeroizing<String>,
     pub saved_id: Option<u64>,
     pub label: Option<String>,
+    pub from_clipboard: bool,
 }
 
 impl fmt::Debug for VaultCandidate {
@@ -292,6 +388,7 @@ impl fmt::Debug for VaultCandidate {
             .field("secret", &"<redacted>")
             .field("saved_id", &self.saved_id)
             .field("label", &self.label)
+            .field("from_clipboard", &self.from_clipboard)
             .finish()
     }
 }
@@ -299,7 +396,7 @@ impl fmt::Debug for VaultCandidate {
 /// Snapshot used to synchronize session & saved vault views across windows.
 #[derive(Clone)]
 pub struct VaultSnapshot {
-    pub session: Vec<Zeroizing<String>>,
+    pub session: Vec<SessionPasswordEntry>,
     pub saved: Vec<SavedPasswordEntry>,
     pub last_matched: Option<Zeroizing<String>>,
     pub backend: VaultBackendStatus,
@@ -326,12 +423,7 @@ impl Default for VaultSnapshot {
 
 impl PartialEq for VaultSnapshot {
     fn eq(&self, other: &Self) -> bool {
-        self.session.len() == other.session.len()
-            && self
-                .session
-                .iter()
-                .zip(&other.session)
-                .all(|(a, b)| a.as_str() == b.as_str())
+        self.session == other.session
             && self.saved == other.saved
             && self.last_matched.as_deref() == other.last_matched.as_deref()
             && self.backend == other.backend
@@ -387,9 +479,10 @@ enum WorkerCmd {
         id: u64,
         enabled: bool,
     },
-    MoveToTop {
+    SetPinned {
         path: PathBuf,
         id: u64,
+        pinned: bool,
     },
     ClearSaved {
         path: PathBuf,
@@ -556,12 +649,6 @@ impl VaultWorker {
                                     if record_hit {
                                         existing.use_count = existing.use_count.saturating_add(1);
                                         existing.last_used_at = Some(now);
-                                        let id = existing.id;
-                                        if let Some(pos) = p.entries.iter().position(|e| e.id == id)
-                                        {
-                                            let item = p.entries.remove(pos);
-                                            p.entries.insert(0, item);
-                                        }
                                     }
                                 } else {
                                     if p.entries.len() >= MAX_SAVED_ENTRIES {
@@ -571,19 +658,18 @@ impl VaultWorker {
                                     }
                                     let id = p.next_id.max(1);
                                     p.next_id = id + 1;
-                                    p.entries.insert(
-                                        0,
-                                        SavedPayloadEntry {
-                                            id,
-                                            secret: secret.as_str().to_string(),
-                                            label: clean_label.clone(),
-                                            enabled: true,
-                                            created_at: now,
-                                            last_used_at: record_hit.then_some(now),
-                                            use_count: u64::from(record_hit),
-                                        },
-                                    );
+                                    p.entries.push(SavedPayloadEntry {
+                                        id,
+                                        secret: secret.as_str().to_string(),
+                                        label: clean_label.clone(),
+                                        enabled: true,
+                                        pinned: false,
+                                        created_at: now,
+                                        last_used_at: record_hit.then_some(now),
+                                        use_count: u64::from(record_hit),
+                                    });
                                 }
+                                sort_saved_payload(&mut p.entries);
                                 Ok(())
                             })?;
                             Ok(SavedState::from_payload(payload, stamp))
@@ -602,6 +688,7 @@ impl VaultWorker {
                     WorkerCmd::RemoveSaved { path, id } => {
                         match mutate_locked(&path, |p| {
                             p.entries.retain(|e| e.id != id);
+                            sort_saved_payload(&mut p.entries);
                             Ok(())
                         }) {
                             Ok((payload, stamp)) => send(VaultEvent::Updated {
@@ -619,6 +706,7 @@ impl VaultWorker {
                             if let Some(e) = p.entries.iter_mut().find(|e| e.id == id) {
                                 e.enabled = enabled;
                             }
+                            sort_saved_payload(&mut p.entries);
                             Ok(())
                         }) {
                             Ok((payload, stamp)) => send(VaultEvent::Updated {
@@ -631,12 +719,12 @@ impl VaultWorker {
                             }),
                         }
                     }
-                    WorkerCmd::MoveToTop { path, id } => {
+                    WorkerCmd::SetPinned { path, id, pinned } => {
                         match mutate_locked(&path, |p| {
-                            if let Some(pos) = p.entries.iter().position(|e| e.id == id) {
-                                let item = p.entries.remove(pos);
-                                p.entries.insert(0, item);
+                            if let Some(e) = p.entries.iter_mut().find(|e| e.id == id) {
+                                e.pinned = pinned;
                             }
+                            sort_saved_payload(&mut p.entries);
                             Ok(())
                         }) {
                             Ok((payload, stamp)) => send(VaultEvent::Updated {
@@ -746,8 +834,8 @@ impl VaultWorker {
         self.send(WorkerCmd::SetEnabled { path, id, enabled })
     }
 
-    pub fn move_to_top(&self, path: PathBuf, id: u64) -> bool {
-        self.send(WorkerCmd::MoveToTop { path, id })
+    pub fn set_pinned(&self, path: PathBuf, id: u64, pinned: bool) -> bool {
+        self.send(WorkerCmd::SetPinned { path, id, pinned })
     }
 
     pub fn clear_saved(&self, path: PathBuf) -> bool {
@@ -793,13 +881,12 @@ fn flush_usage(pending: &mut Vec<(PathBuf, u64)>) {
     for (path, ids) in by_path {
         let _ = mutate_locked(&path, |payload| {
             for id in &ids {
-                if let Some(pos) = payload.entries.iter().position(|e| e.id == *id) {
-                    let mut entry = payload.entries.remove(pos);
+                if let Some(entry) = payload.entries.iter_mut().find(|e| e.id == *id) {
                     entry.use_count = entry.use_count.saturating_add(1);
                     entry.last_used_at = Some(now);
-                    payload.entries.insert(0, entry);
                 }
             }
+            sort_saved_payload(&mut payload.entries);
             Ok(())
         });
     }
@@ -808,7 +895,8 @@ fn flush_usage(pending: &mut Vec<(PathBuf, u64)>) {
 /// Cross-platform password vault combining memory-only session entries and
 /// optional OS-protected local encrypted entries.
 pub struct PasswordVault {
-    session: Vec<Zeroizing<String>>,
+    session: Vec<SessionPasswordEntry>,
+    next_session_seq: u64,
     saved: Vec<SavedPasswordEntry>,
     last_matched: Option<Zeroizing<String>>,
     next_id: u64,
@@ -843,6 +931,7 @@ impl PasswordVault {
     pub fn new_memory_only() -> Self {
         Self {
             session: Vec::new(),
+            next_session_seq: 1,
             saved: Vec::new(),
             last_matched: None,
             next_id: 1,
@@ -882,6 +971,7 @@ impl PasswordVault {
     fn load_from_path(path: PathBuf, backend: VaultBackendStatus) -> Self {
         let mut vault = Self {
             session: Vec::new(),
+            next_session_seq: 1,
             saved: Vec::new(),
             last_matched: None,
             next_id: 1,
@@ -943,7 +1033,8 @@ impl PasswordVault {
         }
     }
 
-    pub fn apply_saved_state(&mut self, state: SavedState) {
+    pub fn apply_saved_state(&mut self, mut state: SavedState) {
+        sort_saved_entries(&mut state.entries);
         self.next_id = state.next_id;
         self.saved = state.entries;
         self.stamp = state.stamp;
@@ -996,28 +1087,43 @@ impl PasswordVault {
     }
 
     pub fn session_iter(&self) -> impl Iterator<Item = &str> {
-        self.session.iter().map(|z| z.as_str())
+        self.session.iter().map(|z| z.secret.as_str())
     }
 
     pub fn session_get(&self, index: usize) -> Option<&Zeroizing<String>> {
-        self.session.get(index)
+        self.session.get(index).map(|e| &e.secret)
+    }
+
+    pub fn session_entries(&self) -> &[SessionPasswordEntry] {
+        &self.session
     }
 
     pub fn saved_entries(&self) -> &[SavedPasswordEntry] {
         &self.saved
     }
 
-    /// Add a password to the front of the in-memory session layer (deduplicated).
+    /// Add a password to the in-memory session layer (deduplicated and sorted by frequency).
     pub fn add_session(&mut self, pw: &str) {
         if pw.is_empty() || pw.chars().count() > MAX_PASSWORD_CHARS {
             return;
         }
-        if let Some(pos) = self.session.iter().position(|e| e.as_str() == pw) {
-            let entry = self.session.remove(pos);
-            self.session.insert(0, entry);
+        let now = unix_now();
+        let seq = self.next_session_seq.max(1);
+        self.next_session_seq = seq.saturating_add(1);
+        if let Some(entry) = self.session.iter_mut().find(|e| e.secret.as_str() == pw) {
+            entry.last_used_at = Some(now);
+            entry.seq = seq;
+            sort_session_entries(&mut self.session);
             return;
         }
-        self.session.insert(0, Zeroizing::new(pw.to_string()));
+        self.session.push(SessionPasswordEntry {
+            secret: Zeroizing::new(pw.to_string()),
+            use_count: 0,
+            last_used_at: None,
+            created_at: now,
+            seq,
+        });
+        sort_session_entries(&mut self.session);
         if self.session.len() > MAX_SAVED_ENTRIES {
             self.session.truncate(MAX_SAVED_ENTRIES);
         }
@@ -1042,8 +1148,7 @@ impl PasswordVault {
         }
         let clean_label = normalize_label(label);
         let now = unix_now();
-        if let Some(pos) = self.saved.iter().position(|e| e.secret.as_str() == pw) {
-            let mut entry = self.saved.remove(pos);
+        if let Some(entry) = self.saved.iter_mut().find(|e| e.secret.as_str() == pw) {
             if clean_label.is_some() {
                 entry.label = clean_label;
             }
@@ -1052,23 +1157,21 @@ impl PasswordVault {
                 entry.use_count = entry.use_count.saturating_add(1);
                 entry.last_used_at = Some(now);
             }
-            self.saved.insert(0, entry);
         } else if self.saved.len() < MAX_SAVED_ENTRIES {
             let id = self.next_id.max(1);
             self.next_id = id + 1;
-            self.saved.insert(
-                0,
-                SavedPasswordEntry {
-                    id,
-                    secret: Zeroizing::new(pw.to_string()),
-                    label: clean_label,
-                    enabled: true,
-                    created_at: now,
-                    last_used_at: record_hit.then_some(now),
-                    use_count: u64::from(record_hit),
-                },
-            );
+            self.saved.push(SavedPasswordEntry {
+                id,
+                secret: Zeroizing::new(pw.to_string()),
+                label: clean_label,
+                enabled: true,
+                pinned: false,
+                created_at: now,
+                last_used_at: record_hit.then_some(now),
+                use_count: u64::from(record_hit),
+            });
         }
+        sort_saved_entries(&mut self.saved);
         if record_hit {
             self.last_matched = Some(Zeroizing::new(pw.to_string()));
         }
@@ -1078,17 +1181,19 @@ impl PasswordVault {
         if let Some(e) = self.saved.iter_mut().find(|e| e.id == id) {
             e.enabled = enabled;
         }
+        sort_saved_entries(&mut self.saved);
     }
 
-    pub fn apply_local_move_to_top(&mut self, id: u64) {
-        if let Some(pos) = self.saved.iter().position(|e| e.id == id) {
-            let item = self.saved.remove(pos);
-            self.saved.insert(0, item);
+    pub fn apply_local_set_pinned(&mut self, id: u64, pinned: bool) {
+        if let Some(e) = self.saved.iter_mut().find(|e| e.id == id) {
+            e.pinned = pinned;
         }
+        sort_saved_entries(&mut self.saved);
     }
 
     pub fn apply_local_remove_saved(&mut self, id: u64) {
         self.saved.retain(|e| e.id != id);
+        sort_saved_entries(&mut self.saved);
     }
 
     pub fn apply_local_clear_saved(&mut self) {
@@ -1096,13 +1201,19 @@ impl PasswordVault {
         self.last_matched = None;
     }
 
-    /// Record a successful password match in memory (promotes it to front for batch jobs).
+    /// Record a successful password match in memory (updates batch `last_matched` and
+    /// increments usage frequency without forcing MRU promotion to index 0).
     /// Returns the saved entry id if usage metadata should be persisted asynchronously.
     pub fn record_match(&mut self, secret: &str, saved_id: Option<u64>) -> Option<u64> {
         if !secret.is_empty() {
             self.last_matched = Some(Zeroizing::new(secret.to_string()));
         }
         let now = unix_now();
+        if let Some(sess) = self.session.iter_mut().find(|e| e.secret.as_str() == secret) {
+            sess.use_count = sess.use_count.saturating_add(1);
+            sess.last_used_at = Some(now);
+            sort_session_entries(&mut self.session);
+        }
         let matched_id = saved_id.or_else(|| {
             self.saved
                 .iter()
@@ -1110,11 +1221,10 @@ impl PasswordVault {
                 .map(|e| e.id)
         });
         if let Some(id) = matched_id {
-            if let Some(pos) = self.saved.iter().position(|e| e.id == id) {
-                let mut entry = self.saved.remove(pos);
+            if let Some(entry) = self.saved.iter_mut().find(|e| e.id == id) {
                 entry.use_count = entry.use_count.saturating_add(1);
                 entry.last_used_at = Some(now);
-                self.saved.insert(0, entry);
+                sort_saved_entries(&mut self.saved);
                 return Some(id);
             }
         }
@@ -1144,19 +1254,18 @@ impl PasswordVault {
                 let id = p.next_id.max(1);
                 p.next_id = id + 1;
                 assigned_id = id;
-                p.entries.insert(
-                    0,
-                    SavedPayloadEntry {
-                        id,
-                        secret: pw.to_string(),
-                        label: clean_label.clone(),
-                        enabled: true,
-                        created_at: now,
-                        last_used_at: None,
-                        use_count: 0,
-                    },
-                );
+                p.entries.push(SavedPayloadEntry {
+                    id,
+                    secret: pw.to_string(),
+                    label: clean_label.clone(),
+                    enabled: true,
+                    pinned: false,
+                    created_at: now,
+                    last_used_at: None,
+                    use_count: 0,
+                });
             }
+            sort_saved_payload(&mut p.entries);
             Ok(())
         })?;
         self.apply_saved_state(SavedState::from_payload(payload, stamp));
@@ -1170,6 +1279,7 @@ impl PasswordVault {
             if let Some(e) = p.entries.iter_mut().find(|e| e.id == id) {
                 e.enabled = enabled;
             }
+            sort_saved_payload(&mut p.entries);
             Ok(())
         })?;
         self.apply_saved_state(SavedState::from_payload(payload, stamp));
@@ -1177,13 +1287,13 @@ impl PasswordVault {
     }
 
     #[cfg(test)]
-    pub fn move_saved_to_top(&mut self, id: u64) -> Result<(), String> {
+    pub fn set_saved_pinned(&mut self, id: u64, pinned: bool) -> Result<(), String> {
         let path = self.writable_path()?;
         let (payload, stamp) = mutate_locked(&path, |p| {
-            if let Some(pos) = p.entries.iter().position(|e| e.id == id) {
-                let item = p.entries.remove(pos);
-                p.entries.insert(0, item);
+            if let Some(e) = p.entries.iter_mut().find(|e| e.id == id) {
+                e.pinned = pinned;
             }
+            sort_saved_payload(&mut p.entries);
             Ok(())
         })?;
         self.apply_saved_state(SavedState::from_payload(payload, stamp));
@@ -1209,9 +1319,20 @@ impl PasswordVault {
     /// into non-zeroized `HashSet<String>` buffers:
     /// 1. Explicit `primary` password (if provided)
     /// 2. `last_matched` password (single-shot hit for batch extraction)
-    /// 3. Session passwords (most recent first)
-    /// 4. Enabled saved passwords (most recently used / promoted first)
+    /// 3. Session passwords (sorted by usage frequency, then recency)
+    /// 4. Enabled saved passwords (sorted by pinned, usage frequency, recency)
     pub fn candidates(&self, primary: Option<&str>, include_saved: bool) -> Vec<VaultCandidate> {
+        self.candidates_split(primary, include_saved).0
+    }
+
+    /// Same as [`Self::candidates`], also returning how many leading entries belong to
+    /// explicit / `last_matched` priority so lazy clipboard candidates can be inserted
+    /// immediately after them and before session / saved vault entries.
+    pub fn candidates_split(
+        &self,
+        primary: Option<&str>,
+        include_saved: bool,
+    ) -> (Vec<VaultCandidate>, usize) {
         let mut seen: HashSet<&str> = HashSet::new();
         let mut out = Vec::new();
 
@@ -1222,6 +1343,7 @@ impl PasswordVault {
                     secret: Zeroizing::new(p.to_string()),
                     saved_id: saved.map(|e| e.id),
                     label: saved.and_then(|e| e.label.clone()),
+                    from_clipboard: false,
                 });
             }
         }
@@ -1233,17 +1355,20 @@ impl PasswordVault {
                     secret: Zeroizing::new(s.to_string()),
                     saved_id: saved.map(|e| e.id),
                     label: saved.and_then(|e| e.label.clone()),
+                    from_clipboard: false,
                 });
             }
         }
+        let leading_priority_count = out.len();
         for s in &self.session {
-            let st = s.as_str();
+            let st = s.secret.as_str();
             if !st.is_empty() && seen.insert(st) {
                 let saved = self.saved.iter().find(|e| e.secret.as_str() == st);
                 out.push(VaultCandidate {
                     secret: Zeroizing::new(st.to_string()),
                     saved_id: saved.map(|e| e.id),
                     label: saved.and_then(|e| e.label.clone()),
+                    from_clipboard: false,
                 });
             }
         }
@@ -1255,11 +1380,12 @@ impl PasswordVault {
                         secret: Zeroizing::new(st.to_string()),
                         saved_id: Some(e.id),
                         label: e.label.clone(),
+                        from_clipboard: false,
                     });
                 }
             }
         }
-        out
+        (out, leading_priority_count)
     }
 
     pub fn export_snapshot(&self) -> VaultSnapshot {
@@ -1276,7 +1402,16 @@ impl PasswordVault {
 
     pub fn sync_from_snapshot(&mut self, snap: &VaultSnapshot) {
         self.session = snap.session.clone();
+        sort_session_entries(&mut self.session);
+        self.next_session_seq = self
+            .session
+            .iter()
+            .map(|e| e.seq)
+            .max()
+            .unwrap_or(0)
+            .saturating_add(1);
         self.saved = snap.saved.clone();
+        sort_saved_entries(&mut self.saved);
         self.last_matched = snap.last_matched.clone();
         self.backend = snap.backend.clone();
         self.vault_path = snap.vault_path.clone();
@@ -2236,6 +2371,7 @@ mod tests {
                 secret: Zeroizing::new("saved-1".into()),
                 label: Some("first".into()),
                 enabled: true,
+                pinned: false,
                 created_at: 1,
                 last_used_at: None,
                 use_count: 0,
@@ -2245,6 +2381,7 @@ mod tests {
                 secret: Zeroizing::new("saved-disabled".into()),
                 label: None,
                 enabled: false,
+                pinned: false,
                 created_at: 2,
                 last_used_at: None,
                 use_count: 0,
@@ -2254,11 +2391,13 @@ mod tests {
                 secret: Zeroizing::new("saved-3".into()),
                 label: Some("third".into()),
                 enabled: true,
+                pinned: false,
                 created_at: 3,
                 last_used_at: None,
                 use_count: 0,
             },
         ];
+        sort_saved_entries(&mut vault.saved);
         vault.add_session("sess-a");
         vault.add_session("sess-b");
         vault.add_session("saved-1"); // duplicate of saved entry
@@ -2293,6 +2432,131 @@ mod tests {
             .map(|c| c.secret.as_str().to_string())
             .collect();
         assert_eq!(no_saved, vec!["saved-3", "saved-1", "sess-b", "sess-a"]);
+    }
+
+    #[test]
+    fn frequency_sorting_and_legacy_json_compat() {
+        // Legacy payload without `pinned` deserializes with pinned = false and sorts properly.
+        let legacy = br#"{"next_id":5,"entries":[
+            {"id":1,"secret":"low","enabled":true,"created_at":10,"last_used_at":100,"use_count":1},
+            {"id":2,"secret":"high","enabled":true,"created_at":5,"last_used_at":50,"use_count":5},
+            {"id":3,"secret":"mid-old","enabled":true,"created_at":20,"last_used_at":80,"use_count":2},
+            {"id":4,"secret":"mid-new","enabled":true,"created_at":1,"last_used_at":90,"use_count":2}
+        ]}"#;
+        let payload: PayloadV1 = serde_json::from_slice(legacy).unwrap();
+        let state = SavedState::from_payload(payload, None);
+        assert!(state.entries.iter().all(|e| !e.pinned));
+        let ids: Vec<u64> = state.entries.iter().map(|e| e.id).collect();
+        assert_eq!(ids, vec![2, 4, 3, 1]);
+
+        let mut vault = PasswordVault::new_memory_only();
+        vault.apply_saved_state(state);
+
+        // Hitting `low` (use_count 1 -> 2) must NOT blindly force it to index 0 ahead of `high` (5).
+        let hit = vault.record_match("low", Some(1));
+        assert_eq!(hit, Some(1));
+        assert_eq!(vault.saved[0].id, 2, "high (5x) must remain before low (2x)");
+        assert_eq!(vault.saved[1].id, 1, "low (2x, fresh last_used_at) beats older 2x");
+        assert_eq!(vault.saved[2].id, 4);
+        assert_eq!(vault.saved[3].id, 3);
+        // `last_matched` still caches `low` for batch short-circuit.
+        assert_eq!(vault.last_matched.as_deref().map(String::as_str), Some("low"));
+
+        // Pinning `mid-old` (id 3) places it ahead of `high` (5x) despite lower use_count.
+        vault.apply_local_set_pinned(3, true);
+        let ids_pinned: Vec<u64> = vault.saved_entries().iter().map(|e| e.id).collect();
+        assert_eq!(ids_pinned, vec![3, 2, 1, 4]);
+        // `candidates` order (after last_matched) matches saved_entries order.
+        vault.last_matched = None;
+        let cand_ids: Vec<Option<u64>> = vault
+            .candidates(None, true)
+            .into_iter()
+            .map(|c| c.saved_id)
+            .collect();
+        assert_eq!(cand_ids, vec![Some(3), Some(2), Some(1), Some(4)]);
+
+        // Unpinning returns it to its frequency slot.
+        vault.apply_local_set_pinned(3, false);
+        let ids_unpinned: Vec<u64> = vault.saved_entries().iter().map(|e| e.id).collect();
+        assert_eq!(ids_unpinned, vec![2, 1, 4, 3]);
+
+        // Tie-breaker: created_at desc, then id desc.
+        let mut tie_vault = PasswordVault::new_memory_only();
+        tie_vault.saved = vec![
+            SavedPasswordEntry {
+                id: 1,
+                secret: Zeroizing::new("a".into()),
+                label: None,
+                enabled: true,
+                pinned: false,
+                created_at: 10,
+                last_used_at: None,
+                use_count: 0,
+            },
+            SavedPasswordEntry {
+                id: 3,
+                secret: Zeroizing::new("b".into()),
+                label: None,
+                enabled: true,
+                pinned: false,
+                created_at: 10,
+                last_used_at: None,
+                use_count: 0,
+            },
+            SavedPasswordEntry {
+                id: 2,
+                secret: Zeroizing::new("c".into()),
+                label: None,
+                enabled: true,
+                pinned: false,
+                created_at: 20,
+                last_used_at: None,
+                use_count: 0,
+            },
+        ];
+        sort_saved_entries(&mut tie_vault.saved);
+        assert_eq!(
+            tie_vault.saved.iter().map(|e| e.id).collect::<Vec<_>>(),
+            vec![2, 3, 1]
+        );
+    }
+
+    #[test]
+    fn session_entries_sort_by_frequency_and_recency() {
+        let mut vault = PasswordVault::new_memory_only();
+        vault.add_session("alpha");
+        vault.add_session("beta");
+        vault.add_session("gamma");
+        assert_eq!(
+            vault.session_iter().collect::<Vec<_>>(),
+            vec!["gamma", "beta", "alpha"]
+        );
+        vault.record_match("alpha", None);
+        vault.record_match("alpha", None);
+        vault.record_match("beta", None);
+        assert_eq!(
+            vault.session_iter().collect::<Vec<_>>(),
+            vec!["alpha", "beta", "gamma"]
+        );
+        assert_eq!(vault.session_entries()[0].use_count, 2);
+        assert_eq!(vault.session_entries()[1].use_count, 1);
+        assert_eq!(vault.session_entries()[2].use_count, 0);
+        // Matching gamma once must NOT jump ahead of alpha (2x).
+        vault.record_match("gamma", None);
+        assert_eq!(vault.session_iter().next(), Some("alpha"));
+    }
+
+    #[test]
+    fn apply_local_add_saved_does_not_override_frequency_order() {
+        let mut vault = PasswordVault::new_memory_only();
+        vault.apply_local_add_saved("top-freq", None, true);
+        vault.record_match("top-freq", None);
+        vault.record_match("top-freq", None);
+        vault.apply_local_add_saved("newer-low", None, true);
+        assert_eq!(vault.saved_entries()[0].secret.as_str(), "top-freq");
+        assert_eq!(vault.saved_entries()[0].use_count, 3);
+        assert_eq!(vault.saved_entries()[1].secret.as_str(), "newer-low");
+        assert_eq!(vault.saved_entries()[1].use_count, 1);
     }
 
     #[test]
@@ -2389,8 +2653,11 @@ mod tests {
         assert_eq!(v2.saved_entries()[1].label.as_deref(), Some("Assets"));
         v2.set_saved_enabled(id1, false).unwrap();
         assert_eq!(v2.enabled_saved_len(), 1);
-        v2.move_saved_to_top(id1).unwrap();
+        v2.set_saved_pinned(id1, true).unwrap();
         assert_eq!(v2.saved_entries()[0].id, id1);
+        assert!(v2.saved_entries()[0].pinned);
+        v2.set_saved_pinned(id1, false).unwrap();
+        assert!(!v2.saved_entries().iter().find(|e| e.id == id1).unwrap().pinned);
 
         // Corrupt file must fail closed and back up on reset under exclusive lock.
         fs::write(&path, b"corrupt-bytes-1").unwrap();

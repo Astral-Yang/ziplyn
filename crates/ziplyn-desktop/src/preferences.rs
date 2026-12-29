@@ -37,6 +37,7 @@ pub struct Settings {
     pub density: Density,
     pub assoc_protection_tip_shown: bool,
     pub auto_try_saved_passwords: bool,
+    pub auto_try_clipboard_password: bool,
     pub password_save_mode: PasswordSaveMode,
 }
 
@@ -50,6 +51,7 @@ impl Default for Settings {
             density: Density::Standard,
             assoc_protection_tip_shown: false,
             auto_try_saved_passwords: true,
+            auto_try_clipboard_password: true,
             password_save_mode: PasswordSaveMode::Session,
         }
     }
@@ -149,6 +151,9 @@ impl Preferences {
                 auto_try_saved_passwords: settings["auto_try_saved_passwords"]
                     .as_bool()
                     .unwrap_or(defaults.auto_try_saved_passwords),
+                auto_try_clipboard_password: settings["auto_try_clipboard_password"]
+                    .as_bool()
+                    .unwrap_or(defaults.auto_try_clipboard_password),
                 password_save_mode: serde_json::from_value(settings["password_save_mode"].clone())
                     .unwrap_or(defaults.password_save_mode),
             },
@@ -228,6 +233,9 @@ fn save_changes(file: &Path, before: Preferences, after: Preferences) -> io::Res
     if old.auto_try_saved_passwords != new.auto_try_saved_passwords {
         latest.settings.auto_try_saved_passwords = new.auto_try_saved_passwords;
     }
+    if old.auto_try_clipboard_password != new.auto_try_clipboard_password {
+        latest.settings.auto_try_clipboard_password = new.auto_try_clipboard_password;
+    }
     if old.password_save_mode != new.password_save_mode {
         latest.settings.password_save_mode = new.password_save_mode;
     }
@@ -304,9 +312,11 @@ mod tests {
         let mut desktop = initial;
         desktop.settings.open_after_extract = false;
         desktop.settings.density = Density::Comfortable;
+        desktop.settings.auto_try_clipboard_password = false;
         desktop.appearance = Appearance::Dark;
         let mut quick = initial;
         quick.settings.auto_close_progress = true;
+        quick.settings.password_save_mode = PasswordSaveMode::Permanent;
         std::thread::scope(|scope| {
             for edited in [quick, desktop] {
                 let path = &file;
@@ -314,6 +324,7 @@ mod tests {
             }
         });
         desktop.settings.auto_close_progress = true;
+        desktop.settings.password_save_mode = PasswordSaveMode::Permanent;
         assert_eq!(Preferences::parse(&fs::read(file).unwrap()), desktop);
     }
 
@@ -353,6 +364,7 @@ mod tests {
                 density: Density::Compact,
                 assoc_protection_tip_shown: true,
                 auto_try_saved_passwords: false,
+                auto_try_clipboard_password: false,
                 password_save_mode: PasswordSaveMode::Permanent,
             },
         };
@@ -377,6 +389,7 @@ mod tests {
         assert!(!old.settings.assoc_protection_tip_shown);
         assert_eq!(old.settings.density, Density::Standard);
         assert!(old.settings.auto_try_saved_passwords);
+        assert!(old.settings.auto_try_clipboard_password);
         assert_eq!(old.settings.password_save_mode, PasswordSaveMode::Session);
     }
 
@@ -386,12 +399,14 @@ mod tests {
             br#"{"settings":{
             "double_click_smart_extract":"true","density":"unknown",
             "password_save_mode":"invalid","auto_try_saved_passwords":"yes",
+            "auto_try_clipboard_password":"no",
             "open_after_extract":false,"auto_close_progress":true
         }}"#,
         );
         assert!(!prefs.settings.double_click_smart_extract);
         assert_eq!(prefs.settings.density, Density::Standard);
         assert!(prefs.settings.auto_try_saved_passwords);
+        assert!(prefs.settings.auto_try_clipboard_password);
         assert_eq!(prefs.settings.password_save_mode, PasswordSaveMode::Session);
         assert!(!prefs.settings.open_after_extract);
         assert!(prefs.settings.auto_close_progress);
