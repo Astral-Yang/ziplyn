@@ -1301,9 +1301,26 @@ fn round2_p0_02_parallel_prealloc_budget_and_spoofed_sizes() {
         ..Default::default()
     };
     let ures = with_worker_threads(4, || extract(&under_zip, &ou, None));
+    // zip 9.x enforces entry.size() inside Crc32Reader (returning InvalidData before
+    // our 3 MiB ExtractBudget is reached); accept either strict rejection.
+    let rejected_strictly = matches!(ures, Err(Error::ResourceLimit(_)))
+        || matches!(
+            &ures,
+            Err(Error::Io(e))
+                if e.kind() == std::io::ErrorKind::InvalidData
+                    && e.to_string().contains("larger than its declared uncompressed size")
+        );
     assert!(
-        matches!(ures, Err(Error::ResourceLimit(_))),
-        "expected ResourceLimit on under-declared ZIP, got {ures:?}"
+        rejected_strictly,
+        "expected ResourceLimit or zip size-limit InvalidData on under-declared ZIP, got {ures:?}"
+    );
+    let under_left: u64 = fs::read_dir(&dest_u)
+        .unwrap()
+        .map(|e| e.unwrap().metadata().unwrap().len())
+        .sum();
+    assert!(
+        under_left <= 3 * MIB,
+        "under-declared ZIP left {under_left} bytes > 3 MiB"
     );
 
     // Normal extraction regression: valid ZIP and 7z extract intact with exact lengths & bytes.

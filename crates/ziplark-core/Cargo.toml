@@ -16,10 +16,8 @@ tempfile = "3"
 serde = { workspace = true }
 thiserror = { workspace = true }
 
-# ZIP: read + write, AES-256, deflate (via flate2/zlib-rs SIMD), bzip2, zstd, lzma
-# Note: zip 2.4.2's `deflate-flate2` feature omits `dep:flate2` standalone, so
-# keep `deflate`; `flate2`'s `zlib-rs` feature below overrides `rust_backend`.
-zip = { version = "2.2", default-features = false, features = ["aes-crypto", "deflate", "bzip2", "zstd", "lzma", "time"] }
+# ZIP: read + write, AES-256, deflate (via flate2/zlib-rs SIMD, avoiding zopfli), bzip2, zstd, lzma
+zip = { version = "9.10", default-features = false, features = ["aes-crypto", "deflate-flate2-zlib-rs", "bzip2", "zstd", "lzma", "time"] }
 # tar (uncompressed container)
 tar = "0.4"
 # gzip / deflate streams (pure-Rust SIMD backend via zlib-rs)

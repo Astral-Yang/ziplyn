@@ -48,14 +48,29 @@ fn map_zip_err(e: ZipError) -> Error {
         ZipError::InvalidPassword => Error::BadPassword,
         ZipError::UnsupportedArchive(msg) if msg.contains("Password") => Error::PasswordRequired,
         ZipError::UnsupportedArchive(msg) => Error::other(msg.to_string()),
+        ZipError::CompressionMethodNotSupported(id) => {
+            Error::other(format!("compression method not supported: {id}"))
+        }
         ZipError::InvalidArchive(msg) => Error::corrupt(msg.to_string()),
         other => Error::corrupt(other.to_string()),
     }
 }
 
+fn is_supported_compression(m: CompressionMethod) -> bool {
+    matches!(
+        m,
+        CompressionMethod::Stored
+            | CompressionMethod::Deflated
+            | CompressionMethod::Bzip2
+            | CompressionMethod::Zstd
+            | CompressionMethod::Lzma
+            | CompressionMethod::Aes
+    )
+}
+
 fn ts(dt: Option<zip::DateTime>) -> Option<i64> {
-    dt.and_then(|d| d.try_into().ok())
-        .map(|t: time::OffsetDateTime| t.unix_timestamp())
+    dt.and_then(|d| time::PrimitiveDateTime::try_from(d).ok())
+        .map(|t| t.assume_utc().unix_timestamp())
 }
 
 /// Seekable ZIP reader source (single-file positional with 2-way LRU cache, or
@@ -83,6 +98,89 @@ impl Seek for ZipSource {
     }
 }
 
+/// Guard against `zip 9.10` falling back past a corrupt trailing EOCD onto an
+/// embedded Store ZIP (e.g. `.docx`) inside the last 64 KiB of the file: if the
+/// first CDFH signature is damaged, `find_central_directory_end` can latch onto a
+/// later CDFH (giving a bogus non-zero `archive_offset` so
+/// `central_directory_abuts_end()` returns false) and silently open the inner ZIP.
+fn has_outer_abutting_eocd<R: Read + Seek>(reader: &mut R) -> io::Result<bool> {
+    let file_len = reader.seek(SeekFrom::End(0))?;
+    if file_len < 22 {
+        return Ok(false);
+    }
+    let window = file_len.min(65_557) as usize;
+    let tail_start = file_len - window as u64;
+    let mut tail = vec![0u8; window];
+    reader.seek(SeekFrom::Start(tail_start))?;
+    reader.read_exact(&mut tail)?;
+
+    let Some(eocd_rel) = (0..=tail.len().saturating_sub(22)).rev().find(|&i| {
+        if &tail[i..i + 4] != b"PK\x05\x06" {
+            return false;
+        }
+        let comment_len = u16::from_le_bytes([tail[i + 20], tail[i + 21]]) as u64;
+        let eocd_off = tail_start + i as u64;
+        eocd_off
+            .checked_add(22)
+            .and_then(|v| v.checked_add(comment_len))
+            == Some(file_len)
+    }) else {
+        return Ok(false);
+    };
+    let eocd = &tail[eocd_rel..];
+    let eocd_off = tail_start + eocd_rel as u64;
+
+    // Prefer a valid ZIP64 Locator + EOCD64 directly preceding the EOCD regardless
+    // of whether the classic EOCD fields contain 0xFFFF / 0xFFFFFFFF sentinels.
+    if eocd_off >= 20 {
+        let mut loc = [0u8; 20];
+        reader.seek(SeekFrom::Start(eocd_off - 20))?;
+        reader.read_exact(&mut loc)?;
+        if &loc[0..4] == b"PK\x06\x07" {
+            let eocd64_off = u64::from_le_bytes(loc[8..16].try_into().unwrap());
+            if eocd64_off
+                .checked_add(56)
+                .is_some_and(|end| end <= eocd_off - 20)
+            {
+                let mut eocd64 = [0u8; 56];
+                reader.seek(SeekFrom::Start(eocd64_off))?;
+                reader.read_exact(&mut eocd64)?;
+                if &eocd64[0..4] == b"PK\x06\x06" {
+                    let record_size = u64::from_le_bytes(eocd64[4..12].try_into().unwrap());
+                    if record_size >= 44
+                        && eocd64_off
+                            .checked_add(12)
+                            .and_then(|v| v.checked_add(record_size))
+                            == Some(eocd_off - 20)
+                    {
+                        let cd64_size = u64::from_le_bytes(eocd64[40..48].try_into().unwrap());
+                        let cd64_off = u64::from_le_bytes(eocd64[48..56].try_into().unwrap());
+                        return Ok(cd64_off.checked_add(cd64_size) == Some(eocd64_off));
+                    }
+                }
+            }
+        }
+    }
+
+    let cd_size = u32::from_le_bytes([eocd[12], eocd[13], eocd[14], eocd[15]]) as u64;
+    let cd_off = u32::from_le_bytes([eocd[16], eocd[17], eocd[18], eocd[19]]) as u64;
+    Ok(cd_off.checked_add(cd_size) == Some(eocd_off))
+}
+
+fn open_archive<R: Read + Seek>(source: R) -> Result<ZipArchive<R>> {
+    let archive = ZipArchive::new(source).map_err(map_zip_err)?;
+    if archive.offset() == 0 {
+        return Ok(archive);
+    }
+    let mut source = archive.into_inner();
+    if has_outer_abutting_eocd(&mut source)? {
+        return Err(Error::corrupt(
+            "outer ZIP central directory is corrupted or inconsistent",
+        ));
+    }
+    ZipArchive::new(source).map_err(map_zip_err)
+}
+
 pub(crate) fn open_zip_archive(path: &Path) -> Result<(VolumeSet, ZipArchive<ZipSource>)> {
     let set = VolumeSet::inspect(path);
     let source = if let Some(pr) = VolumeReader::try_positional(&set)? {
@@ -90,7 +188,7 @@ pub(crate) fn open_zip_archive(path: &Path) -> Result<(VolumeSet, ZipArchive<Zip
     } else {
         ZipSource::Volume(TwoSlotReader::new(VolumeReader::open_zip(&set)?)?)
     };
-    let archive = ZipArchive::new(source).map_err(map_zip_err)?;
+    let archive = open_archive(source)?;
     Ok((set, archive))
 }
 
@@ -191,7 +289,7 @@ pub fn list(path: &Path, fmt: Format, opts: &ListOptions) -> Result<ArchiveInfo>
         }
         Err(e) => return Err(e),
     };
-    let mut archive = ZipArchive::new(source).map_err(map_zip_err)?;
+    let mut archive = open_archive(source)?;
     let comment = Some(
         String::from_utf8_lossy(archive.comment())
             .trim()
@@ -288,7 +386,7 @@ pub fn extract(path: &Path, opts: &ExtractOptions, progress: ProgressFn) -> Resu
     let threads = worker_threads();
 
     if let Some(pr) = pos_reader {
-        let mut archive = ZipArchive::new(pr).map_err(map_zip_err)?;
+        let mut archive = open_archive(pr)?;
         let (names, bytes_total) = read_directory(&mut archive, opts.encoding.as_deref())?;
         if pw.is_none() {
             for (i, name) in names.iter().enumerate() {
@@ -334,7 +432,7 @@ pub fn extract(path: &Path, opts: &ExtractOptions, progress: ProgressFn) -> Resu
     }
 
     let reader = TwoSlotReader::new(VolumeReader::open_zip(&set)?)?;
-    let mut archive = ZipArchive::new(reader).map_err(map_zip_err)?;
+    let mut archive = open_archive(reader)?;
     let (names, bytes_total) = read_directory(&mut archive, opts.encoding.as_deref())?;
     if pw.is_none() {
         for (i, name) in names.iter().enumerate() {
@@ -841,7 +939,7 @@ pub fn test(path: &Path, opts: &ListOptions, progress: ProgressFn) -> Result<Tes
     let threads = worker_threads();
 
     if let Some(pr) = pos_reader {
-        let mut archive = ZipArchive::new(pr).map_err(map_zip_err)?;
+        let mut archive = open_archive(pr)?;
         let names = decode_names_with(&mut archive, opts.encoding.as_deref())?;
         let total = archive.len() as u64;
         if threads > 1 && names.len() >= 2 {
@@ -855,7 +953,7 @@ pub fn test(path: &Path, opts: &ListOptions, progress: ProgressFn) -> Result<Tes
     }
 
     let reader = TwoSlotReader::new(VolumeReader::open_zip(&set)?)?;
-    let mut archive = ZipArchive::new(reader).map_err(map_zip_err)?;
+    let mut archive = open_archive(reader)?;
     let names = decode_names_with(&mut archive, opts.encoding.as_deref())?;
     let total = archive.len() as u64;
     test_sequential(&mut archive, &names, total, pw, progress)
@@ -898,6 +996,23 @@ fn test_sequential<R: Read + Seek>(
             },
         };
         if entry.is_dir() {
+            report(
+                progress,
+                Progress {
+                    current_path: name.clone(),
+                    entries_done: i as u64 + 1,
+                    entries_total: total,
+                    bytes_done: 0,
+                    bytes_total: 0,
+                },
+            )?;
+            continue;
+        }
+        if !is_supported_compression(entry.compression()) {
+            bad.push(format!(
+                "entry #{i}: compression method not supported: {}",
+                entry.compression()
+            ));
             report(
                 progress,
                 Progress {
@@ -1082,6 +1197,14 @@ fn test_parallel(
                             processed_ref.fetch_add(1, Ordering::Relaxed);
                             continue;
                         }
+                        if !is_supported_compression(entry.compression()) {
+                            bad_ref.lock().unwrap().push(format!(
+                                "entry #{i}: compression method not supported: {}",
+                                entry.compression()
+                            ));
+                            processed_ref.fetch_add(1, Ordering::Relaxed);
+                            continue;
+                        }
                         if let Ok(mut p) = path_ref.try_lock() {
                             p.clear();
                             p.push_str(name);
@@ -1164,7 +1287,7 @@ fn test_parallel(
 /// The base ZIP header stores an MS-DOS timestamp: two-second resolution, no
 /// time zone, and nothing before 1980. The 0x5455 "extended timestamp" extra
 /// field carries real UTC unix time, so prefer it whenever a writer left one.
-fn entry_mtime(entry: &zip::read::ZipFile<'_>) -> Option<i64> {
+fn entry_mtime<R: Read>(entry: &zip::read::ZipFile<'_, R>) -> Option<i64> {
     for field in entry.extra_data_fields() {
         if let zip::extra_fields::ExtraField::ExtendedTimestamp(ts) = field {
             if let Some(secs) = ts.mod_time() {
@@ -1203,7 +1326,7 @@ fn entry_options<'a>(
     opts: &'a CreateOptions,
     meta: Option<&std::fs::Metadata>,
     mode_override: Option<u32>,
-) -> Result<FileOptions<'a, ExtendedFileOptions>> {
+) -> Result<FileOptions<'a, 'a, ExtendedFileOptions>> {
     let level = match opts.level {
         Level::Store => None,
         Level::Fast => Some(1),
@@ -1228,7 +1351,8 @@ fn entry_options<'a>(
 
     if let Some(modified) = meta.and_then(|m| m.modified().ok()) {
         let odt = time::OffsetDateTime::from(modified);
-        if let Ok(dt) = zip::DateTime::try_from(odt) {
+        let pdt = time::PrimitiveDateTime::new(odt.date(), odt.time());
+        if let Ok(dt) = zip::DateTime::try_from(pdt) {
             o = o.last_modified_time(dt);
         }
         if let Some(secs) = unix_seconds(modified) {
@@ -1236,7 +1360,7 @@ fn entry_options<'a>(
             let mut data = Vec::with_capacity(5);
             data.push(0b0000_0001);
             data.extend_from_slice(&(secs as i32).to_le_bytes());
-            o.add_extra_data(EXTENDED_TIMESTAMP_ID, data.into_boxed_slice(), false)
+            o.add_extra_field(EXTENDED_TIMESTAMP_ID, data, false)
                 .map_err(map_zip_err)?;
         }
     }
@@ -1610,7 +1734,7 @@ pub fn create(
             InputKind::File | InputKind::Symlink => input.rel.clone(),
         };
         if !seen_names.insert(entry_name) {
-            return Err(map_zip_err(ZipError::InvalidArchive("Duplicate filename")));
+            return Err(Error::corrupt("Duplicate filename"));
         }
     }
 
@@ -2208,14 +2332,14 @@ pub(crate) fn read_entry_with_session(
     if !reuse {
         *slot = None;
         let pr = PositionalFileReader::from_file(file, base_offset, total_len);
-        let archive = ZipArchive::new(pr).map_err(map_zip_err)?;
+        let archive = open_archive(pr)?;
         let mut canonical_prefix_len = 0usize;
         let mut first_dir_idx = None;
         while canonical_prefix_len < archive.len() {
-            let Some(name) = archive.name_for_index(canonical_prefix_len) else {
+            let Some(Ok(name)) = archive.name_for_index(canonical_prefix_len) else {
                 break;
             };
-            if !is_canonical_ascii_or_dir(name) {
+            if !is_canonical_ascii_or_dir(&name) {
                 break;
             }
             if first_dir_idx.is_none() && name.ends_with('/') {
@@ -2293,10 +2417,10 @@ fn read_entry_from_archive_with_prefix<R: Read + Seek>(
                 None => {
                     let mut saw_dir = false;
                     let ok = (0..=i).all(|j| {
-                        let Some(name) = archive.name_for_index(j) else {
+                        let Some(Ok(name)) = archive.name_for_index(j) else {
                             return false;
                         };
-                        if !is_canonical_ascii_or_dir(name) {
+                        if !is_canonical_ascii_or_dir(&name) {
                             return false;
                         }
                         if j < i && name.ends_with('/') {
@@ -2391,9 +2515,6 @@ pub fn add(
 
     let (tmp_path, tmp_file) = create_temp_for(archive_path, "zip.tmp")?;
     let mut zipw = ZipWriter::new(tmp_file);
-    if !comment.is_empty() {
-        zipw.set_raw_comment(comment.into_boxed_slice());
-    }
 
     let mut report = CreateReport {
         output: archive_path.to_path_buf(),
@@ -2405,6 +2526,10 @@ pub fn add(
     };
 
     let copy_res = (|| -> Result<()> {
+        if !comment.is_empty() {
+            zipw.set_raw_comment(comment.into_boxed_slice())
+                .map_err(map_zip_err)?;
+        }
         for (i, name) in existing_names.iter().enumerate() {
             let clean = name.trim_end_matches('/');
             if new_names.contains(clean) {
@@ -2510,14 +2635,15 @@ pub fn remove(
 
     let (tmp_path, tmp_file) = create_temp_for(archive_path, "zip.rm.tmp")?;
     let mut zipw = ZipWriter::new(tmp_file);
-    if !comment.is_empty() {
-        zipw.set_raw_comment(comment.into_boxed_slice());
-    }
 
     let mut entries_removed = 0u64;
     let mut entries_remaining = 0u64;
 
     let copy_res = (|| -> Result<()> {
+        if !comment.is_empty() {
+            zipw.set_raw_comment(comment.into_boxed_slice())
+                .map_err(map_zip_err)?;
+        }
         for (i, name) in existing_names.iter().enumerate() {
             if selector.matches(name) {
                 entries_removed += 1;
@@ -2600,13 +2726,14 @@ pub fn rename(
 
     let (tmp_path, tmp_file) = create_temp_for(archive_path, "zip.mv.tmp")?;
     let mut zipw = ZipWriter::new(tmp_file);
-    if !comment.is_empty() {
-        zipw.set_raw_comment(comment.into_boxed_slice());
-    }
 
     let mut entries_renamed = 0u64;
 
     let copy_res = (|| -> Result<()> {
+        if !comment.is_empty() {
+            zipw.set_raw_comment(comment.into_boxed_slice())
+                .map_err(map_zip_err)?;
+        }
         for (i, name) in existing_names.iter().enumerate() {
             let is_dir_slash = name.ends_with('/');
             let trimmed = name.trim_start_matches("./").trim_end_matches('/');
@@ -2820,7 +2947,7 @@ pub fn hash_files_parallel(
     let Some(pr) = VolumeReader::try_positional(&set)? else {
         return Ok(None);
     };
-    let mut archive = ZipArchive::new(pr).map_err(map_zip_err)?;
+    let mut archive = open_archive(pr)?;
     let names = decode_names(&mut archive)?;
     let pw = password.as_deref().filter(|p| !p.is_empty());
 

@@ -1225,10 +1225,8 @@ fn round4_zip_session_dir_entries_and_collision_safety() {
         let mut zw = zip::ZipWriter::new(fs::File::create(&upath_zip).unwrap());
         let mut opts = zip::write::FullFileOptions::default()
             .compression_method(zip::CompressionMethod::Stored);
-        // zip 2.4's `validate_extra_data` checks 0x7075 CRC before the filename is known;
-        // write placeholder ID 0x7074 with identical payload length and patch it to 0x7075.
-        opts.add_extra_data(0x7074, extra.clone().into(), true)
-            .unwrap();
+        // Write placeholder ID 0x7074 with identical payload length and patch it to 0x7075.
+        opts.add_extra_field(0x7074, &extra, true).unwrap();
         zw.start_file("fallback.txt", opts).unwrap();
         zw.write_all(b"unicode-extra-body").unwrap();
         zw.finish().unwrap();

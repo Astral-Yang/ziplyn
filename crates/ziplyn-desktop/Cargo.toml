@@ -51,7 +51,7 @@ embed-resource = "3"
 
 [dev-dependencies]
 cpui-test = "0.4"
-zip = { version = "2.2", default-features = false, features = ["deflate"] }
+zip = { version = "9.10", default-features = false, features = ["deflate-flate2-zlib-rs"] }
 aes = "0.8"
 hmac = "0.12"
 sha2 = "0.10"
