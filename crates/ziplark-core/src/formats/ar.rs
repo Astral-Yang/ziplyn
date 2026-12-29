@@ -285,6 +285,8 @@ pub fn extract(
         dest: opts.dest.clone(),
         failed: Vec::new(),
         partial: Vec::new(),
+        nested_extracted: 0,
+        nested_skipped: Vec::new(),
     };
 
     let is_deb = fmt == Format::Deb && members.iter().any(|m| deb_tar_prefix(&m.name).is_some());

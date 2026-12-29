@@ -21,7 +21,7 @@
 //! use the `unrar` crate.
 
 mod raw;
-mod volumes;
+pub(crate) mod volumes;
 
 use crate::error::{Error, Result};
 use crate::formats::{
@@ -178,6 +178,8 @@ pub fn extract(path: &Path, opts: &ExtractOptions, progress: ProgressFn) -> Resu
         dest: opts.dest.clone(),
         failed: Vec::new(),
         partial: Vec::new(),
+        nested_extracted: 0,
+        nested_skipped: Vec::new(),
     };
     let mut guard = DestGuard::new(&opts.dest);
     let mut budget = ExtractBudget::new(opts.limits);

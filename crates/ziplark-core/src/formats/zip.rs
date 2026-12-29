@@ -382,6 +382,8 @@ fn extract_sequential<R: Read + Seek>(
         dest: opts.dest.clone(),
         failed: Vec::new(),
         partial: Vec::new(),
+        nested_extracted: 0,
+        nested_skipped: Vec::new(),
     };
 
     for (i, name) in names.iter().enumerate() {
@@ -827,6 +829,8 @@ fn try_extract_parallel(
         dest: opts.dest.clone(),
         failed: Vec::new(),
         partial: Vec::new(),
+        nested_extracted: 0,
+        nested_skipped: Vec::new(),
     }))
 }
 

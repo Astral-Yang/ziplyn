@@ -840,6 +840,32 @@ impl Seek for ReaderSource {
     }
 }
 
+/// Resolve the canonical primary archive path and all volume files belonging
+/// to `path` that currently exist on disk (including `path` itself).
+///
+/// Handles:
+/// - Byte-split numbered sets (`.7z.001`, `.zip.001`, `.tar.gz.001`, …)
+/// - PKWARE multi-disk split ZIP sets (`.z01`, `.z02`, …, `.zip`)
+/// - RAR numbered multi-volume sets (`.part1.rar`, `.part02.rar`, …)
+/// - RAR legacy multi-volume sets (`.rar`, `.r00`, `.r01`, …)
+/// - Single standalone archives (returns `(path, vec![path])`).
+pub fn archive_volume_files(path: &Path) -> (PathBuf, Vec<PathBuf>) {
+    // Check byte-split (.001) and PKWARE split ZIP (.z01 + .zip) first so `.z01`
+    // next to `.zip` is never misclassified as a legacy RAR continuation volume.
+    let set = VolumeSet::inspect(path);
+    if !set.volumes.is_empty() {
+        return (set.primary, set.volumes);
+    }
+
+    let rar_first = crate::formats::rar::volumes::first_volume(path);
+    let rar_vols = crate::formats::rar::volumes::present(&rar_first);
+    if !rar_vols.is_empty() {
+        return (rar_first, rar_vols);
+    }
+
+    (path.to_path_buf(), vec![path.to_path_buf()])
+}
+
 /// Read the End of Central Directory of `.zip` to see how many disks the split
 /// set is supposed to have (`this_disk + 1`).
 fn split_zip_expected_disks(zip_path: &Path) -> Option<usize> {

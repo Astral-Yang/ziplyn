@@ -343,6 +343,8 @@ pub fn extract(path: &Path, opts: &ExtractOptions, progress: ProgressFn) -> Resu
         dest: opts.dest.clone(),
         failed: Vec::new(),
         partial: Vec::new(),
+        nested_extracted: 0,
+        nested_skipped: Vec::new(),
     };
     let mut first_error: Option<Error> = None;
     let mut idx = 0u64;
@@ -964,6 +966,8 @@ fn try_extract_blocks_parallel(
         dest: opts.dest.clone(),
         failed: Vec::new(),
         partial: Vec::new(),
+        nested_extracted: 0,
+        nested_skipped: Vec::new(),
     }))
 }
 

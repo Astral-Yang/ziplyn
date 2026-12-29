@@ -2,8 +2,9 @@
 //! zero runtime allocation overhead.
 
 /// Supported desktop UI languages.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub enum Lang {
+    #[default]
     En,
     ZhCn,
 }
@@ -127,6 +128,14 @@ fn en(key: &'static str) -> &'static str {
         "settings_auto_try_clipboard_desc" => "Only reads plain-text single-line clipboard content after confirming the archive is encrypted.",
         "settings_password_save_mode" => "Password save behavior",
         "settings_password_save_mode_desc" => "Synced with the password prompt and remembers your last selection.",
+        "settings_recursive_extract" => "Recursively extract nested archives",
+        "settings_recursive_extract_desc" => "Automatically unpack nested pure archives (.zip, .7z, .rar, .tar.*) up to 5 levels deep and remove inner archives after success. Document/package containers (.docx, .jar, .apk, etc.) are never unpacked.",
+        "settings_delete_after_extract" => "Delete original archive after extraction",
+        "settings_delete_after_extract_desc" => "Only runs after a full, error-free extraction (including all nested archives). Never runs for partial extraction, damaged archives, or skipped nested archives.",
+        "post_delete_none" => "Do not delete (default)",
+        "post_delete_trash" => "Move to Trash",
+        "post_delete_permanent" => "Delete permanently",
+        "btn_skip_nested" => "Skip this archive",
         "pw_pick_saved" => "Or choose a saved password…",
         "pw_using_saved" => "Selected from vault — click Unlock to try.",
         "pw_mode_once" => "Use once",
@@ -371,6 +380,14 @@ fn zh_cn(key: &'static str) -> &'static str {
         "toast_drag_exported" => "已拖出导出文件",
         "toast_drag_failed" => "拖出导出失败",
         "toast_prefs_failed" => "无法保存偏好设置",
+        "settings_recursive_extract" => "自动递归解压嵌套压缩包",
+        "settings_recursive_extract_desc" => "自动解压新解出的纯归档文件（.zip、.7z、.rar、.tar.*，最多 5 层），成功后再删除内层包；不会拆开 .docx、.jar、.apk 等文档或安装包。",
+        "settings_delete_after_extract" => "解压完成后删除原压缩包",
+        "settings_delete_after_extract_desc" => "仅在完整解压且无任何错误、无跳过内层包时执行；局部提取、损坏或取消时绝不删除。",
+        "post_delete_none" => "不删除（默认）",
+        "post_delete_trash" => "移至回收站",
+        "post_delete_permanent" => "永久删除",
+        "btn_skip_nested" => "跳过此内层包",
         "filter_archives" => "压缩包",
         "fdlg_open_archive" => "打开压缩包",
         "fdlg_extract_to" => "选择解压目标文件夹…",

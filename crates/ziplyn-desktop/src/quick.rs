@@ -216,14 +216,44 @@ fn parse_xdg_desktop(data: &str, home: &Path) -> Option<PathBuf> {
     (dir.is_absolute() && dir != home).then_some(dir)
 }
 
+fn collect_new_regular_files(path: &Path, out: &mut Vec<PathBuf>) {
+    let Ok(md) = std::fs::symlink_metadata(path) else {
+        return;
+    };
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        if (md.file_attributes() & 0x0400) != 0 {
+            return;
+        }
+    }
+    if md.file_type().is_symlink() {
+        return;
+    }
+    if md.is_file() {
+        out.push(path.to_path_buf());
+    } else if md.is_dir() {
+        if let Ok(rd) = std::fs::read_dir(path) {
+            let mut entries: Vec<PathBuf> = rd.flatten().map(|e| e.path()).collect();
+            entries.sort();
+            for p in entries {
+                collect_new_regular_files(&p, out);
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn extract_explicit(
     archive: &Path,
     target: &Path,
     named: bool,
     password: Option<String>,
+    recursive: bool,
     cancel: &AtomicBool,
     progress: core::ProgressFn<'_>,
-) -> core::Result<PathBuf> {
+    on_nested_password: Option<core::NestedPasswordFn<'_>>,
+) -> core::Result<core::ExtractReport> {
     if cancel.load(Ordering::Relaxed) {
         return Err(Error::Cancelled);
     }
@@ -234,15 +264,15 @@ fn extract_explicit(
     let out = stage.path().join("contents");
     std::fs::create_dir(&out)?;
     let opts = ExtractOptions {
-        password,
+        password: password.clone(),
         ..ExtractOptions::new(&out)
     };
-    core::extract(archive, &opts, Some(progress))?;
+    let mut report = core::extract(archive, &opts, Some(progress))?;
     let entries = std::fs::read_dir(&out)?.collect::<std::io::Result<Vec<_>>>()?;
     if entries.is_empty() {
         return Err(Error::other("No extractable content"));
     }
-    if named {
+    let (published_dest, produced_files) = if named {
         let stem = core::smart_stem(archive);
         let mut roots = Vec::new();
         for entry in &entries {
@@ -286,44 +316,73 @@ fn extract_explicit(
         } else {
             out
         };
-        return core::publish_numbered(&source, &target.join(stem), cancel);
-    }
-    // Check the whole set before moving anything. Atomic no-replace also
-    // handles a new collision appearing after this preflight.
-    for entry in &entries {
-        let path = target.join(entry.file_name());
-        if path.symlink_metadata().is_ok() {
-            return Err(Error::other(format!(
-                "{} already exists. Choose another destination.",
-                path.display()
-            )));
-        }
-    }
-    let mut moved: Vec<(PathBuf, PathBuf)> = Vec::with_capacity(entries.len());
-    for entry in &entries {
-        let src = entry.path();
-        let dst = target.join(entry.file_name());
-        let failure = if cancel.load(Ordering::Relaxed) {
-            Some(Error::Cancelled)
-        } else {
-            core::publish_no_replace(&src, &dst).err().map(Error::from)
-        };
-        if let Some(err) = failure {
-            for (moved_dst, moved_src) in moved.into_iter().rev() {
-                if let Err(rollback) = core::publish_no_replace(&moved_dst, &moved_src) {
-                    let msg = format!("{err}. {}: {rollback}", moved_dst.display());
-                    return Err(if err.is_cancelled() {
-                        Error::CancelledWithCleanup(msg)
-                    } else {
-                        Error::other(msg)
-                    });
-                }
+        let dest = core::publish_numbered(&source, &target.join(stem), cancel)?;
+        let mut produced = Vec::new();
+        collect_new_regular_files(&dest, &mut produced);
+        (dest, produced)
+    } else {
+        // Check the whole set before moving anything. Atomic no-replace also
+        // handles a new collision appearing after this preflight.
+        for entry in &entries {
+            let path = target.join(entry.file_name());
+            if path.symlink_metadata().is_ok() {
+                return Err(Error::other(format!(
+                    "{} already exists. Choose another destination.",
+                    path.display()
+                )));
             }
-            return Err(err);
         }
-        moved.push((dst, src));
+        let mut moved: Vec<(PathBuf, PathBuf)> = Vec::with_capacity(entries.len());
+        for entry in &entries {
+            let src = entry.path();
+            let dst = target.join(entry.file_name());
+            let failure = if cancel.load(Ordering::Relaxed) {
+                Some(Error::Cancelled)
+            } else {
+                core::publish_no_replace(&src, &dst).err().map(Error::from)
+            };
+            if let Some(err) = failure {
+                for (moved_dst, moved_src) in moved.into_iter().rev() {
+                    if let Err(rollback) = core::publish_no_replace(&moved_dst, &moved_src) {
+                        let msg = format!("{err}. {}: {rollback}", moved_dst.display());
+                        return Err(if err.is_cancelled() {
+                            Error::CancelledWithCleanup(msg)
+                        } else {
+                            Error::other(msg)
+                        });
+                    }
+                }
+                return Err(err);
+            }
+            moved.push((dst, src));
+        }
+        let mut produced = Vec::new();
+        for (dst, _) in &moved {
+            collect_new_regular_files(dst, &mut produced);
+        }
+        (target.to_owned(), produced)
+    };
+    report.dest = published_dest;
+    if recursive {
+        let outer_root = if report.dest.is_dir() {
+            report.dest.clone()
+        } else {
+            target.to_path_buf()
+        };
+        core::extract_recursive_from_produced(
+            &mut report,
+            produced_files,
+            &outer_root,
+            password,
+            None,
+            false,
+            core::ExtractLimits::default(),
+            &core::RecursiveOptions::default(),
+            cancel,
+            on_nested_password,
+        )?;
     }
-    Ok(target.to_owned())
+    Ok(report)
 }
 
 #[cfg(test)]
@@ -333,16 +392,19 @@ fn execute(
     cancel: &AtomicBool,
     progress: core::ProgressFn<'_>,
 ) -> core::Result<PathBuf> {
-    execute_with_password(paths, mode, None, cancel, progress)
+    execute_with_password(paths, mode, None, false, cancel, progress, None).map(|r| r.dest)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn execute_with_password(
     paths: &[PathBuf],
     mode: &Mode,
     password: Option<String>,
+    recursive: bool,
     cancel: &AtomicBool,
     progress: core::ProgressFn<'_>,
-) -> core::Result<PathBuf> {
+    on_nested_password: Option<core::NestedPasswordFn<'_>>,
+) -> core::Result<core::ExtractReport> {
     let first = paths
         .first()
         .ok_or_else(|| Error::other("No input selected"))?;
@@ -362,12 +424,23 @@ fn execute_with_password(
                 source_parent,
                 matches!(mode, Mode::NamedFolder),
                 password,
+                recursive,
                 cancel,
                 progress,
+                on_nested_password,
             )
         }
         Mode::Chosen { dest, named } => {
-            return extract_explicit(first, dest, *named, password, cancel, progress)
+            return extract_explicit(
+                first,
+                dest,
+                *named,
+                password,
+                recursive,
+                cancel,
+                progress,
+                on_nested_password,
+            )
         }
         Mode::ExtractTo { dest: Some(dest) } => dest.as_path(),
         Mode::ExtractTo { dest: None } => return Err(Error::Cancelled),
@@ -376,9 +449,21 @@ fn execute_with_password(
     };
     let opts = ExtractOptions {
         password,
+        smart: true,
         ..ExtractOptions::new(target_root)
     };
-    core::extract_smart_with_cancel(first, &opts, Some(progress), cancel).map(|report| report.dest)
+    if recursive {
+        core::extract_recursive_with_cancel(
+            first,
+            &opts,
+            &core::RecursiveOptions::default(),
+            Some(progress),
+            cancel,
+            on_nested_password,
+        )
+    } else {
+        core::extract_smart_with_cancel(first, &opts, Some(progress), cancel)
+    }
 }
 
 #[derive(Default)]
@@ -413,6 +498,11 @@ struct QuickPasswordState {
     matched_task_id: Option<u64>,
     pending_save: Option<(Zeroizing<String>, PasswordSaveMode, Option<String>)>,
     next_plan: Option<PasswordPlan>,
+    pending_nested_reply: Option<(
+        u64,
+        String,
+        std::sync::mpsc::Sender<crate::task::NestedPasswordReply>,
+    )>,
 }
 
 impl Drop for QuickPasswordState {
@@ -585,6 +675,13 @@ impl Quick {
             }
         });
         let probe_multi = plan.candidates.len() > 1 || plan.try_clipboard;
+        let recursive = self.options.settings.recursive_extract;
+        let delete_mode = self.options.settings.delete_archive_after_extract;
+        let nested_cfg = crate::task::NestedPasswordConfig::from_vault(
+            &self.vault,
+            &self.options.settings,
+            self.lang,
+        );
         self.active = Some(task);
         let mode = self.mode.clone();
         let paths: Vec<_> = self.paths.get(self.index).cloned().into_iter().collect();
@@ -596,12 +693,58 @@ impl Quick {
                     }
                 }
                 let mut on_progress = make_progress_cb(id, &cancel, &tx, &waker);
-                execute_with_password(&paths, &mode, pw, &cancel, &mut on_progress)
+                if recursive {
+                    let mut resolver = crate::task::make_nested_password_resolver(
+                        id,
+                        nested_cfg.clone(),
+                        None,
+                        cancel.clone(),
+                        tx.clone(),
+                        waker.clone(),
+                    );
+                    execute_with_password(
+                        &paths,
+                        &mode,
+                        pw,
+                        true,
+                        &cancel,
+                        &mut on_progress,
+                        Some(&mut resolver),
+                    )
+                } else {
+                    execute_with_password(&paths, &mode, pw, false, &cancel, &mut on_progress, None)
+                }
             });
             let event = match outcome {
-                CandidateRunOutcome::Ok(output, matched) => {
+                CandidateRunOutcome::Ok(report, matched) => {
                     send_matched(&tx, &waker, id, matched);
-                    TaskEvent::QuickDone { output }
+                    let was_cancelling = cancel.load(Ordering::Relaxed);
+                    let mut source_delete_warning = None;
+                    if crate::platform::can_delete_source_after_extract(
+                        delete_mode,
+                        true,
+                        was_cancelling,
+                        &report,
+                        false,
+                    ) {
+                        if let Some(src) = paths.first() {
+                            let (_primary, vols) = core::volumes::archive_volume_files(src);
+                            if let Err(err) =
+                                crate::platform::delete_files_after_extract(&vols, delete_mode)
+                            {
+                                source_delete_warning = Some(format!(
+                                    "{} · {}",
+                                    src.file_name().unwrap_or_default().to_string_lossy(),
+                                    err
+                                ));
+                            }
+                        }
+                    }
+                    TaskEvent::QuickDone {
+                        output: report.dest.clone(),
+                        report,
+                        source_delete_warning,
+                    }
                 }
                 CandidateRunOutcome::PasswordExhausted {
                     bad_password,
@@ -855,8 +998,81 @@ impl Quick {
                 self.active = None;
                 return;
             }
-            TaskEvent::QuickDone { output } => {
+            TaskEvent::NestedPasswordPrompt {
+                id,
+                display_path,
+                bad_password,
+                tried_count,
+                notice,
+                reply,
+                ..
+            } => {
+                if self.active.as_ref().is_some_and(|t| t.id == id) {
+                    zeroize_clear(&mut self.pw_state.input);
+                    self.pw_state.label_input.clear();
+                    self.pw_state.selected_saved_id = None;
+                    self.pw_state.save_mode = self.options.settings.password_save_mode;
+                    self.pw_state.skipped_auto = false;
+                    self.pw_state.prompting = true;
+                    self.pw_state.prompt_msg = if let Some(msg) = notice {
+                        format!("[{display_path}] {msg}")
+                    } else if bad_password {
+                        if zh {
+                            format!("内层压缩包「{display_path}」密码不正确，请重新输入。")
+                        } else {
+                            format!("Incorrect password for nested archive \"{display_path}\".")
+                        }
+                    } else if tried_count > 0 {
+                        if zh {
+                            format!("内层压缩包「{display_path}」已自动尝试 {tried_count} 个候选密码均未解锁，请手动输入。")
+                        } else {
+                            format!("Tried {tried_count} candidate password(s) for nested archive \"{display_path}\"; enter password manually.")
+                        }
+                    } else if zh {
+                        format!("内层压缩包「{display_path}」已加密，请输入解压密码。")
+                    } else {
+                        format!("Nested archive \"{display_path}\" is encrypted — enter password.")
+                    };
+                    self.pw_state.pending_nested_reply = Some((id, display_path, reply));
+                }
+                return;
+            }
+            TaskEvent::NestedPasswordAccepted {
+                secret,
+                save_mode,
+                label,
+                saved_id,
+                from_clipboard,
+                ..
+            } => {
+                crate::task::apply_nested_password_accepted(
+                    &mut self.vault,
+                    &self.vault_worker,
+                    self.options.settings.password_save_mode,
+                    secret.0,
+                    save_mode,
+                    label,
+                    saved_id,
+                    from_clipboard,
+                );
+                return;
+            }
+            TaskEvent::QuickDone {
+                output,
+                report,
+                source_delete_warning,
+            } => {
+                self.pw_state.pending_nested_reply = None;
                 self.commit_pending_password();
+                let was_cancelling = self.active.as_ref().is_some_and(|t| t.cancelling);
+                if let Some(warning) = source_delete_warning {
+                    self.cleanup_warnings.push(warning);
+                }
+                if !report.nested_skipped.is_empty() {
+                    for s in &report.nested_skipped {
+                        self.cleanup_warnings.push(s.clone());
+                    }
+                }
                 {
                     let dir = output_directory(&output);
                     if !self.options.outputs.contains(&dir) {
@@ -866,7 +1082,7 @@ impl Quick {
                 self.output = Some(output);
                 if self.index + 1 >= self.paths.len() {
                     self.options.success = self.failures.is_empty()
-                        && !self.active.as_ref().is_some_and(|task| task.cancelling);
+                        && !was_cancelling;
                     self.finished = Some(
                         if zh {
                             "已完成 · 100%"
@@ -875,7 +1091,7 @@ impl Quick {
                         }
                         .into(),
                     );
-                } else if self.active.as_ref().is_some_and(|t| t.cancelling) {
+                } else if was_cancelling {
                     cancelled = true;
                     self.finished = Some(
                         if zh {
@@ -892,6 +1108,7 @@ impl Quick {
             TaskEvent::Cancelled {
                 cleanup_warning, ..
             } => {
+                self.pw_state.pending_nested_reply = None;
                 self.pw_state.pending_save = None;
                 cancelled = true;
                 if !self.failures.is_empty() {
@@ -918,6 +1135,7 @@ impl Quick {
                 }
             }
             TaskEvent::Failed { error, .. } => {
+                self.pw_state.pending_nested_reply = None;
                 self.pw_state.pending_save = None;
                 let name = self
                     .paths
@@ -1040,6 +1258,10 @@ impl App for Quick {
     }
 
     fn close_requested(&mut self, _: Window) -> bool {
+        if let Some((_, _, reply)) = self.pw_state.pending_nested_reply.take() {
+            let _ = reply.send(crate::task::NestedPasswordReply::Cancel);
+            self.pw_state.prompting = false;
+        }
         if let Some(t) = &mut self.active {
             t.request_cancel();
             return false;
@@ -1321,9 +1543,15 @@ impl App for Quick {
                         try_clipboard_pw = true;
                     }
                     ui.spacer();
-                    if self.paths.len() > 1
+                    if (self.paths.len() > 1 || self.pw_state.pending_nested_reply.is_some())
                         && ui
-                            .button(if zh { "跳过此包" } else { "Skip" })
+                            .button(if self.pw_state.pending_nested_reply.is_some() {
+                                self.lang.s("btn_skip_nested")
+                            } else if zh {
+                                "跳过此包"
+                            } else {
+                                "Skip"
+                            })
                             .outline()
                             .small()
                             .clicked()
@@ -1498,43 +1726,56 @@ impl App for Quick {
             self.save_options();
         }
         if try_clipboard_pw {
-            let label = self.lang.s("vault_clipboard_label").to_string();
             self.pw_state.prompting = false;
             self.pw_state.skipped_auto = false;
             self.pw_state.selected_saved_id = None;
-            self.pw_state.tried_clipboard_manual = true;
             zeroize_clear(&mut self.pw_state.input);
             self.pw_state.label_input.clear();
-            self.pw_state.pending_save = None;
-            self.pw_state.matched_task_id = None;
-            self.pw_state.next_plan = Some(PasswordPlan {
-                try_none_first: false,
-                is_auto_try: false,
-                try_clipboard: true,
-                clipboard_label: Some(label),
-                leading_priority_count: 0,
-                candidates: Vec::new(),
-            });
-            self.start_and_wake();
+            if let Some((_, _, reply)) = self.pw_state.pending_nested_reply.take() {
+                let _ = reply.send(crate::task::NestedPasswordReply::TryClipboard);
+            } else {
+                let label = self.lang.s("vault_clipboard_label").to_string();
+                self.pw_state.tried_clipboard_manual = true;
+                self.pw_state.pending_save = None;
+                self.pw_state.matched_task_id = None;
+                self.pw_state.next_plan = Some(PasswordPlan {
+                    try_none_first: false,
+                    is_auto_try: false,
+                    try_clipboard: true,
+                    clipboard_label: Some(label),
+                    leading_priority_count: 0,
+                    candidates: Vec::new(),
+                });
+                self.start_and_wake();
+            }
         } else if try_saved_pw {
-            let candidates = self.vault.candidates(None, true);
-            if !candidates.is_empty() {
+            if let Some((_, _, reply)) = self.pw_state.pending_nested_reply.take() {
                 self.pw_state.prompting = false;
                 self.pw_state.skipped_auto = false;
                 self.pw_state.selected_saved_id = None;
-                self.pw_state.tried_clipboard_manual = false;
                 zeroize_clear(&mut self.pw_state.input);
                 self.pw_state.label_input.clear();
-                self.pw_state.pending_save = None;
-                self.pw_state.next_plan = Some(PasswordPlan {
-                    try_none_first: false,
-                    is_auto_try: true,
-                    try_clipboard: false,
-                    clipboard_label: None,
-                    leading_priority_count: 0,
-                    candidates,
-                });
-                self.start_and_wake();
+                let _ = reply.send(crate::task::NestedPasswordReply::TrySaved);
+            } else {
+                let candidates = self.vault.candidates(None, true);
+                if !candidates.is_empty() {
+                    self.pw_state.prompting = false;
+                    self.pw_state.skipped_auto = false;
+                    self.pw_state.selected_saved_id = None;
+                    self.pw_state.tried_clipboard_manual = false;
+                    zeroize_clear(&mut self.pw_state.input);
+                    self.pw_state.label_input.clear();
+                    self.pw_state.pending_save = None;
+                    self.pw_state.next_plan = Some(PasswordPlan {
+                        try_none_first: false,
+                        is_auto_try: true,
+                        try_clipboard: false,
+                        clipboard_label: None,
+                        leading_priority_count: 0,
+                        candidates,
+                    });
+                    self.start_and_wake();
+                }
             }
         } else if submit_pw && !self.pw_state.input.is_empty() {
             let selected_saved = self.pw_state.selected_saved_id.take().and_then(|id| {
@@ -1548,24 +1789,7 @@ impl App for Quick {
             self.pw_state.skipped_auto = false;
             self.pw_state.tried_clipboard_manual = false;
             self.pw_state.matched_task_id = None;
-            if let Some((saved_id, pw, label)) = selected_saved {
-                zeroize_clear(&mut self.pw_state.input);
-                self.pw_state.label_input.clear();
-                self.pw_state.pending_save = None;
-                self.pw_state.next_plan = Some(PasswordPlan {
-                    try_none_first: false,
-                    is_auto_try: false,
-                    try_clipboard: false,
-                    clipboard_label: None,
-                    leading_priority_count: 1,
-                    candidates: vec![VaultCandidate {
-                        secret: pw,
-                        saved_id: Some(saved_id),
-                        label,
-                        from_clipboard: false,
-                    }],
-                });
-            } else {
+            if let Some((_, _, reply)) = self.pw_state.pending_nested_reply.take() {
                 let pw = Zeroizing::new(std::mem::take(&mut self.pw_state.input));
                 let raw_label = std::mem::take(&mut self.pw_state.label_input);
                 let label = if raw_label.trim().is_empty() {
@@ -1574,67 +1798,116 @@ impl App for Quick {
                     Some(raw_label)
                 };
                 let mode = self.pw_state.save_mode;
-                self.options.settings.password_save_mode = mode;
-                self.save_options();
-                self.pw_state.pending_save = Some((pw.clone(), mode, label));
-                self.pw_state.next_plan = Some(PasswordPlan {
-                    try_none_first: false,
-                    is_auto_try: false,
-                    try_clipboard: false,
-                    clipboard_label: None,
-                    leading_priority_count: 1,
-                    candidates: vec![VaultCandidate {
-                        secret: pw,
-                        saved_id: None,
-                        label: None,
-                        from_clipboard: false,
-                    }],
+                if selected_saved.is_none() {
+                    self.options.settings.password_save_mode = mode;
+                    self.save_options();
+                }
+                let _ = reply.send(crate::task::NestedPasswordReply::Password {
+                    secret: crate::task::RedactedSecret(pw),
+                    save_mode: mode,
+                    label,
+                    saved_id: selected_saved.map(|(id, _, _)| id),
                 });
+            } else {
+                if let Some((saved_id, pw, label)) = selected_saved {
+                    zeroize_clear(&mut self.pw_state.input);
+                    self.pw_state.label_input.clear();
+                    self.pw_state.pending_save = None;
+                    self.pw_state.next_plan = Some(PasswordPlan {
+                        try_none_first: false,
+                        is_auto_try: false,
+                        try_clipboard: false,
+                        clipboard_label: None,
+                        leading_priority_count: 1,
+                        candidates: vec![VaultCandidate {
+                            secret: pw,
+                            saved_id: Some(saved_id),
+                            label,
+                            from_clipboard: false,
+                        }],
+                    });
+                } else {
+                    let pw = Zeroizing::new(std::mem::take(&mut self.pw_state.input));
+                    let raw_label = std::mem::take(&mut self.pw_state.label_input);
+                    let label = if raw_label.trim().is_empty() {
+                        None
+                    } else {
+                        Some(raw_label)
+                    };
+                    let mode = self.pw_state.save_mode;
+                    self.options.settings.password_save_mode = mode;
+                    self.save_options();
+                    self.pw_state.pending_save = Some((pw.clone(), mode, label));
+                    self.pw_state.next_plan = Some(PasswordPlan {
+                        try_none_first: false,
+                        is_auto_try: false,
+                        try_clipboard: false,
+                        clipboard_label: None,
+                        leading_priority_count: 1,
+                        candidates: vec![VaultCandidate {
+                            secret: pw,
+                            saved_id: None,
+                            label: None,
+                            from_clipboard: false,
+                        }],
+                    });
+                }
+                self.start_and_wake();
             }
-            self.start_and_wake();
         } else if skip_pw_archive {
             self.pw_state.prompting = false;
             zeroize_clear(&mut self.pw_state.input);
             self.pw_state.label_input.clear();
             self.pw_state.selected_saved_id = None;
-            self.pw_state.pending_save = None;
-            self.pw_state.matched_task_id = None;
-            let name = self
-                .paths
-                .get(self.index)
-                .and_then(|p| p.file_name())
-                .unwrap_or_default();
-            self.failures.push(format!(
-                "{} · {}",
-                name.to_string_lossy(),
-                if zh {
-                    "已跳过（需要密码）"
-                } else {
-                    "Skipped (password required)"
-                }
-            ));
-            if self.index + 1 >= self.paths.len() {
-                self.pw_state.batch_once_pw = None;
-                self.finished = Some(format!(
-                    "{} · {}",
-                    if zh { "失败" } else { "Failed" },
-                    self.failures.len()
-                ));
-                self.output = None;
+            if let Some((_, _, reply)) = self.pw_state.pending_nested_reply.take() {
+                let _ = reply.send(crate::task::NestedPasswordReply::Skip);
             } else {
-                self.index += 1;
-                self.start_and_wake();
+                self.pw_state.pending_save = None;
+                self.pw_state.matched_task_id = None;
+                let name = self
+                    .paths
+                    .get(self.index)
+                    .and_then(|p| p.file_name())
+                    .unwrap_or_default();
+                self.failures.push(format!(
+                    "{} · {}",
+                    name.to_string_lossy(),
+                    if zh {
+                        "已跳过（需要密码）"
+                    } else {
+                        "Skipped (password required)"
+                    }
+                ));
+                if self.index + 1 >= self.paths.len() {
+                    self.pw_state.batch_once_pw = None;
+                    self.finished = Some(format!(
+                        "{} · {}",
+                        if zh { "失败" } else { "Failed" },
+                        self.failures.len()
+                    ));
+                    self.output = None;
+                } else {
+                    self.index += 1;
+                    self.start_and_wake();
+                }
             }
         } else if cancel_all_pw {
             self.pw_state.prompting = false;
             zeroize_clear(&mut self.pw_state.input);
             self.pw_state.label_input.clear();
             self.pw_state.selected_saved_id = None;
-            self.pw_state.pending_save = None;
-            self.pw_state.batch_once_pw = None;
-            self.pw_state.matched_task_id = None;
-            self.dialog_cancelled = true;
-            self.finished = Some(if zh { "已取消" } else { "Cancelled" }.into());
+            if let Some((_, _, reply)) = self.pw_state.pending_nested_reply.take() {
+                let _ = reply.send(crate::task::NestedPasswordReply::Cancel);
+                if let Some(t) = &mut self.active {
+                    t.request_cancel();
+                }
+            } else {
+                self.pw_state.pending_save = None;
+                self.pw_state.batch_once_pw = None;
+                self.pw_state.matched_task_id = None;
+                self.dialog_cancelled = true;
+                self.finished = Some(if zh { "已取消" } else { "Cancelled" }.into());
+            }
         }
         if confirm {
             let dest = PathBuf::from(&self.options.input);
@@ -2275,12 +2548,26 @@ mod tests {
                     q.options.settings.open_after_extract = open;
                     q.options.settings.auto_close_progress = close;
                     let mut called = 0;
+                    let ok_report = || core::ExtractReport {
+                        files_written: 1,
+                        dirs_created: 0,
+                        bytes_written: 1,
+                        dest: PathBuf::from("same"),
+                        failed: Vec::new(),
+                        partial: Vec::new(),
+                        nested_extracted: 0,
+                        nested_skipped: Vec::new(),
+                    };
                     q.handle_event(TaskEvent::QuickDone {
                         output: PathBuf::from("same"),
+                        report: ok_report(),
+                        source_delete_warning: None,
                     });
                     assert!(!q.handle_completion(|_| panic!("batch not finished")));
                     q.handle_event(TaskEvent::QuickDone {
                         output: PathBuf::from("same"),
+                        report: ok_report(),
+                        source_delete_warning: None,
                     });
                     assert_eq!(
                         q.handle_completion(|_| {
@@ -2298,6 +2585,17 @@ mod tests {
             for output in ["a", "b"] {
                 q.handle_event(TaskEvent::QuickDone {
                     output: output.into(),
+                    report: core::ExtractReport {
+                        files_written: 1,
+                        dirs_created: 0,
+                        bytes_written: 1,
+                        dest: output.into(),
+                        failed: Vec::new(),
+                        partial: Vec::new(),
+                        nested_extracted: 0,
+                        nested_skipped: Vec::new(),
+                    },
+                    source_delete_warning: None,
                 });
             }
             assert!(!q.handle_completion(|_| panic!("multiple directories")));
@@ -2305,6 +2603,17 @@ mod tests {
             q.options.settings.auto_close_progress = true;
             q.handle_event(TaskEvent::QuickDone {
                 output: "single".into(),
+                report: core::ExtractReport {
+                    files_written: 1,
+                    dirs_created: 0,
+                    bytes_written: 1,
+                    dest: "single".into(),
+                    failed: Vec::new(),
+                    partial: Vec::new(),
+                    nested_extracted: 0,
+                    nested_skipped: Vec::new(),
+                },
+                source_delete_warning: None,
             });
             assert!(!q.handle_completion(|_| Err("open failed".into())));
             assert_eq!(q.cleanup_warnings, ["open failed"]);
@@ -2369,6 +2678,17 @@ mod tests {
             q3.active = Some(active);
             q3.handle_event(TaskEvent::QuickDone {
                 output: PathBuf::from("out_2"),
+                report: core::ExtractReport {
+                    files_written: 1,
+                    dirs_created: 0,
+                    bytes_written: 1,
+                    dest: PathBuf::from("out_2"),
+                    failed: Vec::new(),
+                    partial: Vec::new(),
+                    nested_extracted: 0,
+                    nested_skipped: Vec::new(),
+                },
+                source_delete_warning: None,
             });
             assert_eq!(
                 q3.finished.as_deref(),
@@ -2389,6 +2709,17 @@ mod tests {
             ));
             q4.handle_event(TaskEvent::QuickDone {
                 output: PathBuf::from("out_2"),
+                report: core::ExtractReport {
+                    files_written: 1,
+                    dirs_created: 0,
+                    bytes_written: 1,
+                    dest: PathBuf::from("out_2"),
+                    failed: Vec::new(),
+                    partial: Vec::new(),
+                    nested_extracted: 0,
+                    nested_skipped: Vec::new(),
+                },
+                source_delete_warning: None,
             });
             assert_eq!(
                 q4.finished.as_deref(),
@@ -2868,5 +3199,61 @@ mod tests {
         assert_eq!(q_saved.vault.saved_len(), 1);
         assert_eq!(q_saved.vault.saved_entries()[0].use_count, 1);
         assert_eq!(q_saved.vault.session_len(), 0);
+    }
+
+    #[test]
+    fn quick_direct_recursive_does_not_touch_preexisting_zip() {
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("ok.txt");
+        std::fs::write(&src, b"new content").unwrap();
+        let other = dir.path().join("keep.txt");
+        std::fs::write(&other, b"untouched").unwrap();
+
+        let existing_zip = dir.path().join("existing.zip");
+        core::create(
+            &existing_zip,
+            std::slice::from_ref(&other),
+            &core::CreateOptions::new(core::Format::Zip),
+            None,
+        )
+        .unwrap();
+        std::fs::remove_file(&other).unwrap();
+
+        let inner_zip = dir.path().join("inner_tmp.zip");
+        core::create(
+            &inner_zip,
+            std::slice::from_ref(&src),
+            &core::CreateOptions::new(core::Format::Zip),
+            None,
+        )
+        .unwrap();
+        std::fs::remove_file(&src).unwrap();
+
+        let outer_zip = dir.path().join("outer.zip");
+        core::create(
+            &outer_zip,
+            std::slice::from_ref(&inner_zip),
+            &core::CreateOptions::new(core::Format::Zip),
+            None,
+        )
+        .unwrap();
+        let _ = std::fs::remove_file(&inner_zip);
+
+        let cancel = AtomicBool::new(false);
+        let rep = execute_with_password(
+            &[outer_zip],
+            &Mode::Direct,
+            None,
+            true,
+            &cancel,
+            &mut |_| true,
+            None,
+        )
+        .unwrap();
+        assert_eq!(rep.nested_extracted, 1);
+        assert!(existing_zip.exists(), "existing.zip must NOT be deleted");
+        assert!(!dir.path().join("keep.txt").exists(), "existing.zip must NOT be extracted");
+        assert!(!dir.path().join("inner_tmp.zip").exists());
+        assert_eq!(std::fs::read_to_string(dir.path().join("ok.txt")).unwrap(), "new content");
     }
 }

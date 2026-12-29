@@ -220,6 +220,18 @@ pub struct ExtractReport {
     /// purpose; they are listed so nobody mistakes one for the whole file.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub partial: Vec<String>,
+    /// Number of nested archives that were extracted (and removed if requested)
+    /// during recursive extraction.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub nested_extracted: u64,
+    /// Nested archives that were skipped, failed, or left on disk (e.g. password
+    /// cancelled, user skipped, corrupt, or exceeded `max_depth`), each as `path: reason`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub nested_skipped: Vec<String>,
+}
+
+fn is_zero(n: &u64) -> bool {
+    *n == 0
 }
 
 /// Result of a create operation.

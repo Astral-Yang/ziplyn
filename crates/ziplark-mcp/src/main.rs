@@ -6,15 +6,17 @@
 //! transport). Logs go to stderr so they never corrupt the protocol stream.
 
 use ziplark_core::{
-    add, convert, create, detect, detect_by_extension, diff, extract, grep, hash, list,
-    parse_byte_size, read_entry, remove, rename, resolve_presets, test, ConvertOptions,
-    CreateFilter, CreateOptions, DiffOptions, ExtractOptions, Format, GrepOptions, HashAlgorithm,
-    HashOptions, Level, ListOptions, MatchMode, ReadOptions, RemoveOptions, RenameOptions,
-    Selector, DEFAULT_GREP_MAX_FILE_SIZE, DEFAULT_GREP_MAX_MATCHES,
+    add, convert, create, detect, detect_by_extension, diff, extract,
+    extract_recursive_with_cancel, grep, hash, list, parse_byte_size, read_entry, remove, rename,
+    resolve_presets, test, ConvertOptions, CreateFilter, CreateOptions, DiffOptions,
+    ExtractOptions, Format, GrepOptions, HashAlgorithm, HashOptions, Level, ListOptions, MatchMode,
+    ReadOptions, RecursiveOptions, RemoveOptions, RenameOptions, Selector,
+    DEFAULT_GREP_MAX_FILE_SIZE, DEFAULT_GREP_MAX_MATCHES, MAX_RECURSIVE_DEPTH,
 };
 use serde_json::{json, Value};
 use std::io::{BufRead, Write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::AtomicBool;
 
 const PROTOCOL_VERSION: &str = "2024-11-05";
 
@@ -227,7 +229,16 @@ a directory takes everything under it." },
                     "keep_broken": { "type": "boolean",
                         "description": "Carry on past entries that cannot be extracted and list \
 them in `failed`, instead of failing the whole operation at the first one. This is how you get the \
-readable files out of a damaged archive, or out of a volume set with a volume missing." }
+readable files out of a damaged archive, or out of a volume set with a volume missing." },
+                    "recursive": { "type": "boolean",
+                        "description": "Recursively extract nested pure archives (zip/7z/rar/tar.*) \
+discovered inside the extracted output (default: false). Never unpacks document/package containers \
+like .docx, .jar, or .apk, and never scans pre-existing files in `dest`." },
+                    "max_depth": { "type": "integer",
+                        "description": "Maximum nesting depth when `recursive` is true (default: 5)." },
+                    "keep_nested": { "type": "boolean",
+                        "description": "Keep successfully extracted inner nested archives on disk instead \
+of deleting them when `recursive` is true." }
                 } }
         }));
         tools.push(json!({
@@ -604,15 +615,40 @@ fn call_extract(args: &Value) -> Result<String, String> {
         encoding: opt_str(args, "encoding"),
         limits: ziplark_core::ExtractLimits::default(),
     };
-    let report = extract(path, &opts, None).map_err(|e| e.to_string())?;
+    let recursive = args.get("recursive").and_then(|v| v.as_bool()).unwrap_or(false);
+    let max_depth = args
+        .get("max_depth")
+        .and_then(|v| v.as_u64())
+        .map(|n| n as usize)
+        .unwrap_or(MAX_RECURSIVE_DEPTH);
+    let keep_nested = args.get("keep_nested").and_then(|v| v.as_bool()).unwrap_or(false);
+    let report = if recursive {
+        let rec = RecursiveOptions {
+            max_depth,
+            delete_nested: !keep_nested,
+        };
+        extract_recursive_with_cancel(
+            Path::new(path),
+            &opts,
+            &rec,
+            None,
+            &AtomicBool::new(false),
+            None,
+        )
+        .map_err(|e| e.to_string())?
+    } else {
+        extract(path, &opts, None).map_err(|e| e.to_string())?
+    };
 
     let mut out = serde_json::to_value(&report).map_err(|e| e.to_string())?;
     // A partial success has to read as one: the counts on their own look like a
     // clean extraction.
-    if !report.failed.is_empty() || !report.partial.is_empty() {
+    if !report.failed.is_empty() || !report.partial.is_empty() || !report.nested_skipped.is_empty() {
         let listed = report.failed.len().min(TEST_MAX_LISTED_BAD);
-        out["failed"] = json!(report.failed[..listed]);
-        out["failed_count"] = json!(report.failed.len());
+        if !report.failed.is_empty() {
+            out["failed"] = json!(report.failed[..listed]);
+            out["failed_count"] = json!(report.failed.len());
+        }
         let mut hint = format!("{} files were written.", report.files_written);
         if !report.failed.is_empty() {
             hint.push_str(&format!(
@@ -624,6 +660,12 @@ fn call_extract(args: &Value) -> Result<String, String> {
             hint.push_str(&format!(
                 " {} file(s) are on disk but incomplete, holding only what the archive actually contained — see `partial`.",
                 report.partial.len()
+            ));
+        }
+        if !report.nested_skipped.is_empty() {
+            hint.push_str(&format!(
+                " {} nested archive(s) were skipped or preserved — see `nested_skipped`.",
+                report.nested_skipped.len()
             ));
         }
         out["hint"] = json!(hint);

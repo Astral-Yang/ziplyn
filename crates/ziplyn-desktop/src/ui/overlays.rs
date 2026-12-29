@@ -956,6 +956,40 @@ fn render_settings_sheet(app: &mut ZiplynApp, ui: &mut Ui<'_>) {
                                 &mut app.preferences.open_after_extract,
                                 text("解压完成后打开文件夹", "Open folder after extraction"),
                             );
+                            ui.switch(
+                                &mut app.preferences.recursive_extract,
+                                app.lang.s("settings_recursive_extract"),
+                            );
+                            ui.text(app.lang.s("settings_recursive_extract_desc"))
+                                .muted()
+                                .text_sm();
+                            let delete_opts = [
+                                (
+                                    crate::preferences::PostExtractDelete::None,
+                                    app.lang.s("post_delete_none"),
+                                ),
+                                (
+                                    crate::preferences::PostExtractDelete::Trash,
+                                    app.lang.s("post_delete_trash"),
+                                ),
+                                (
+                                    crate::preferences::PostExtractDelete::Permanent,
+                                    app.lang.s("post_delete_permanent"),
+                                ),
+                            ];
+                            ui.column().w_fill().gap(8).children(|ui| {
+                                ui.text(app.lang.s("settings_delete_after_extract"))
+                                    .font_medium()
+                                    .text_sm();
+                                ui.select(
+                                    &mut app.preferences.delete_archive_after_extract,
+                                    &delete_opts,
+                                )
+                                .w_fill();
+                                ui.text(app.lang.s("settings_delete_after_extract_desc"))
+                                    .muted()
+                                    .text_sm();
+                            });
                             ui.separator();
                             ui.switch(
                                 &mut app.preferences.auto_try_saved_passwords,
@@ -2413,9 +2447,12 @@ fn render_password_dialog(app: &mut ZiplynApp, ui: &mut Ui<'_>) {
     let pick_saved_options =
         crate::vault::saved_picker_options(app.vault.saved_entries(), lbl_pick_saved, zh);
 
+    let is_nested = app.pending_nested_password.is_some();
+    let lbl_skip_nested = app.t("btn_skip_nested");
     let mut submit_pw = false;
     let mut try_saved_clicked = false;
     let mut try_clipboard_clicked = false;
+    let mut skip_nested_clicked = false;
     let mut cancel_pw = ui.dialog_dismissed(DLG_PASSWORD);
     let prompt_msg = app.password_prompt_msg.clone();
 
@@ -2520,6 +2557,11 @@ fn render_password_dialog(app: &mut ZiplynApp, ui: &mut Ui<'_>) {
                     try_clipboard_clicked = true;
                 }
                 ui.spacer();
+                if is_nested
+                    && ui.button(lbl_skip_nested).outline().small().clicked()
+                {
+                    skip_nested_clicked = true;
+                }
                 if ui.button(lbl_cancel).ghost().clicked() {
                     cancel_pw = true;
                 }
@@ -2535,13 +2577,24 @@ fn render_password_dialog(app: &mut ZiplynApp, ui: &mut Ui<'_>) {
         });
     });
 
-    if try_clipboard_clicked {
+    if skip_nested_clicked {
         ui.close_dialog(DLG_PASSWORD);
         crate::vault::zeroize_clear(&mut app.password_input);
         app.password_label_input.clear();
         app.password_selected_saved_id = None;
         app.password_skipped_auto = false;
-        if let Some(retry) = app.password_retry.take() {
+        if let Some((_, _, _, reply)) = app.pending_nested_password.take() {
+            let _ = reply.send(crate::task::NestedPasswordReply::Skip);
+        }
+    } else if try_clipboard_clicked {
+        ui.close_dialog(DLG_PASSWORD);
+        crate::vault::zeroize_clear(&mut app.password_input);
+        app.password_label_input.clear();
+        app.password_selected_saved_id = None;
+        app.password_skipped_auto = false;
+        if let Some((_, _, _, reply)) = app.pending_nested_password.take() {
+            let _ = reply.send(crate::task::NestedPasswordReply::TryClipboard);
+        } else if let Some(retry) = app.password_retry.take() {
             app.dispatch_password_retry_clipboard(retry);
         }
     } else if try_saved_clicked {
@@ -2550,7 +2603,9 @@ fn render_password_dialog(app: &mut ZiplynApp, ui: &mut Ui<'_>) {
         app.password_label_input.clear();
         app.password_selected_saved_id = None;
         app.password_skipped_auto = false;
-        if let Some(retry) = app.password_retry.take() {
+        if let Some((_, _, _, reply)) = app.pending_nested_password.take() {
+            let _ = reply.send(crate::task::NestedPasswordReply::TrySaved);
+        } else if let Some(retry) = app.password_retry.take() {
             app.dispatch_password_retry_with_vault(retry);
         }
     } else if submit_pw && !app.password_input.is_empty() {
@@ -2561,7 +2616,26 @@ fn render_password_dialog(app: &mut ZiplynApp, ui: &mut Ui<'_>) {
                 .any(|e| e.id == id && e.secret.as_str() == app.password_input.as_str())
         });
         ui.close_dialog(DLG_PASSWORD);
-        if let Some(saved_id) = selected_saved {
+        if let Some((_, _, _, reply)) = app.pending_nested_password.take() {
+            let pw_plain = std::mem::take(&mut app.password_input);
+            let pw_z = zeroize::Zeroizing::new(pw_plain);
+            let raw_label = std::mem::take(&mut app.password_label_input);
+            let label = if raw_label.trim().is_empty() {
+                None
+            } else {
+                Some(raw_label)
+            };
+            let mode = app.password_save_mode;
+            if selected_saved.is_none() {
+                app.preferences.password_save_mode = mode;
+            }
+            let _ = reply.send(crate::task::NestedPasswordReply::Password {
+                secret: crate::task::RedactedSecret(pw_z),
+                save_mode: mode,
+                label,
+                saved_id: selected_saved,
+            });
+        } else if let Some(saved_id) = selected_saved {
             crate::vault::zeroize_clear(&mut app.password_input);
             app.password_label_input.clear();
             app.password_skipped_auto = false;
@@ -2592,6 +2666,12 @@ fn render_password_dialog(app: &mut ZiplynApp, ui: &mut Ui<'_>) {
         crate::vault::zeroize_clear(&mut app.password_input);
         app.password_label_input.clear();
         app.password_selected_saved_id = None;
+        if let Some((_, _, _, reply)) = app.pending_nested_password.take() {
+            let _ = reply.send(crate::task::NestedPasswordReply::Cancel);
+            if let Some(task) = app.active_task.as_mut() {
+                task.request_cancel();
+            }
+        }
         app.password_retry = None;
         app.pending_select_entry = None;
         app.password_skipped_auto = false;

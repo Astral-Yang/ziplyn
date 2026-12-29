@@ -277,6 +277,16 @@ enum InlinePreviewOutcome {
     Error(String),
 }
 
+/// Metadata captured when an extraction task starts so post-extract deletion
+/// safety checks operate on the exact request that ran.
+#[derive(Debug, Clone)]
+pub(crate) struct PendingExtractContext {
+    pub source: PathBuf,
+    pub is_full_extract: bool,
+    pub is_nested_session: bool,
+    pub delete_mode: crate::preferences::PostExtractDelete,
+}
+
 /// Operation waiting for a password (either auto-tried from SessionVault or entered by user).
 #[derive(Debug, Clone)]
 pub enum PasswordRetry {
@@ -560,6 +570,13 @@ pub struct ZiplynApp {
     pub(crate) password_last_tried_count: usize,
     pub(crate) password_skipped_auto: bool,
     pub(crate) need_open_password_dialog: bool,
+    pub(crate) pending_extract_ctx: Option<(u64, PendingExtractContext)>,
+    pub(crate) pending_nested_password: Option<(
+        u64,
+        String,
+        usize,
+        std::sync::mpsc::Sender<crate::task::NestedPasswordReply>,
+    )>,
     task_started_during_vault_init: Option<u64>,
     pending_vault_retry: Option<(PasswordRetry, bool)>,
 
@@ -684,6 +701,8 @@ impl ZiplynApp {
             password_last_tried_count: 0,
             password_skipped_auto: false,
             need_open_password_dialog: false,
+            pending_extract_ctx: None,
+            pending_nested_password: None,
             task_started_during_vault_init: None,
             pending_vault_retry: None,
             overwrite_prompt_msg: String::new(),
@@ -809,6 +828,9 @@ impl ZiplynApp {
     }
 
     pub fn cancel_active_task(&mut self) {
+        if let Some((_, _, _, reply)) = self.pending_nested_password.take() {
+            let _ = reply.send(crate::task::NestedPasswordReply::Cancel);
+        }
         if let Some(task) = &mut self.active_task {
             task.request_cancel();
         }
@@ -1953,14 +1975,35 @@ impl ZiplynApp {
         self.hash_report = None;
     }
 
-    pub(crate) fn start_extract(&mut self, req: ExtractRequest) {
+    pub(crate) fn start_extract(&mut self, mut req: ExtractRequest) {
         if self.active_task.is_some() {
             return;
         }
+        req.recursive = self.preferences.recursive_extract;
+        let is_full_extract = req.include.is_empty();
+        let source = req.archive.clone();
+        let is_nested_session = self.archive.as_ref().is_some_and(|a| {
+            a.nested_session.is_some()
+                && a.info.path == source
+        });
+        let delete_mode = self.preferences.delete_archive_after_extract;
         self.last_extract_req = Some(req.clone());
         self.last_retry_context = Some(PasswordRetry::Extract(req.clone()));
         self.prepare_password_plan(req.password.as_deref());
-        self.active_task = Some(self.runner.spawn_extract(req));
+        let nested_cfg =
+            crate::task::NestedPasswordConfig::from_vault(&self.vault, &self.preferences, self.lang);
+        self.runner.set_nested_password_config(nested_cfg);
+        let task = self.runner.spawn_extract(req);
+        self.pending_extract_ctx = Some((
+            task.id,
+            PendingExtractContext {
+                source,
+                is_full_extract,
+                is_nested_session,
+                delete_mode,
+            },
+        ));
+        self.active_task = Some(task);
     }
 
     pub(crate) fn start_extract_here(&mut self, keep_broken: bool) {
@@ -1971,19 +2014,32 @@ impl ZiplynApp {
             return;
         };
         let path = arc.info.path.clone();
+        let is_nested_session = arc.nested_session.is_some();
         let password = arc.password.clone();
         let encoding = arc.encoding.as_core_param();
+        let delete_mode = self.preferences.delete_archive_after_extract;
         self.last_retry_context = Some(PasswordRetry::ExtractHere {
             path: path.clone(),
             encoding: encoding.clone(),
             keep_broken,
         });
         self.prepare_password_plan(password.as_deref());
-        self.active_task =
-            Some(
-                self.runner
-                    .spawn_extract_here(path, password, encoding, keep_broken),
-            );
+        let nested_cfg =
+            crate::task::NestedPasswordConfig::from_vault(&self.vault, &self.preferences, self.lang);
+        self.runner.set_nested_password_config(nested_cfg);
+        let task = self
+            .runner
+            .spawn_extract_here(path.clone(), password, encoding, keep_broken);
+        self.pending_extract_ctx = Some((
+            task.id,
+            PendingExtractContext {
+                source: path,
+                is_full_extract: true,
+                is_nested_session,
+                delete_mode,
+            },
+        ));
+        self.active_task = Some(task);
     }
 
     pub(crate) fn start_verify(&mut self) {
@@ -2485,8 +2541,51 @@ impl ZiplynApp {
             }
             TaskEvent::Extracted { id, report } => {
                 self.clear_active_task(id);
+                if self
+                    .pending_nested_password
+                    .as_ref()
+                    .is_some_and(|(tid, ..)| *tid == id)
+                {
+                    self.pending_nested_password = None;
+                }
+                let extract_ctx = self
+                    .pending_extract_ctx
+                    .take()
+                    .filter(|(tid, _)| *tid == id)
+                    .map(|(_, c)| c);
                 self.commit_pending_save_password();
                 self.last_output_path = Some(report.dest.clone());
+                let zh = self.lang == Lang::ZhCn;
+
+                // Post-extract original archive deletion (strictly guarded; runs off the UI thread).
+                if let Some(ctx) = extract_ctx {
+                    if crate::platform::can_delete_source_after_extract(
+                        ctx.delete_mode,
+                        ctx.is_full_extract,
+                        false,
+                        &report,
+                        ctx.is_nested_session,
+                    ) {
+                        let (_primary, vols) =
+                            ziplark_core::volumes::archive_volume_files(&ctx.source);
+                        let is_open_archive = self.archive.as_ref().is_some_and(|a| {
+                            a.nested_session.is_none()
+                                && (a.info.path == ctx.source || vols.contains(&a.info.path))
+                        });
+                        if is_open_archive {
+                            // Release OS handles (e.g. ArchiveReadSession) before deleting on Windows.
+                            self.clear_inline_preview();
+                            if let Some(arc) = &self.archive {
+                                if let Ok(mut session) = arc.preview_session.lock() {
+                                    session.clear();
+                                }
+                            }
+                        }
+                        self.runner
+                            .spawn_source_delete(ctx.source, vols, ctx.delete_mode);
+                    }
+                }
+
                 if self.preferences.open_after_extract
                     && report.failed.is_empty()
                     && report.partial.is_empty()
@@ -2497,8 +2596,7 @@ impl ZiplynApp {
                         let _ = reveal_in_file_manager(&dir);
                     });
                 }
-                let zh = self.lang == Lang::ZhCn;
-                let summary = if report.failed.is_empty() {
+                let mut summary = if report.failed.is_empty() {
                     if zh {
                         format!(
                             "已解压 {} 个文件（{}）",
@@ -2537,8 +2635,28 @@ impl ZiplynApp {
                         report.failed.len()
                     )
                 };
+                if report.nested_extracted > 0 {
+                    if zh {
+                        summary.push_str(&format!("，展开 {} 个内层包", report.nested_extracted));
+                    } else {
+                        summary.push_str(&format!(", {} nested unpacked", report.nested_extracted));
+                    }
+                }
+                if !report.nested_skipped.is_empty() {
+                    if zh {
+                        summary.push_str(&format!(
+                            "，跳过/保留 {} 个内层包",
+                            report.nested_skipped.len()
+                        ));
+                    } else {
+                        summary.push_str(&format!(
+                            ", {} nested kept",
+                            report.nested_skipped.len()
+                        ));
+                    }
+                }
                 self.push_toast(
-                    if report.failed.is_empty() {
+                    if report.failed.is_empty() && report.nested_skipped.is_empty() {
                         ToastKind::Success
                     } else {
                         ToastKind::Info
@@ -2829,12 +2947,142 @@ impl ZiplynApp {
                 };
                 self.push_toast(ToastKind::Info, msg, None);
             }
+            TaskEvent::NestedPasswordPrompt {
+                id,
+                display_path,
+                depth,
+                bad_password,
+                tried_count,
+                notice,
+                reply,
+            } => {
+                if self.active_task.as_ref().is_some_and(|t| t.id == id) {
+                    let zh = self.lang == Lang::ZhCn;
+                    zeroize_clear(&mut self.password_input);
+                    self.password_label_input.clear();
+                    self.password_selected_saved_id = None;
+                    self.password_save_mode = self.preferences.password_save_mode;
+                    self.password_skipped_auto = false;
+                    self.password_last_tried_count = tried_count;
+                    self.password_prompt_msg = if let Some(msg) = notice {
+                        format!("[{display_path}] {msg}")
+                    } else if bad_password {
+                        if zh {
+                            format!("内层压缩包「{display_path}」密码不正确，请重新输入。")
+                        } else {
+                            format!("Incorrect password for nested archive \"{display_path}\".")
+                        }
+                    } else if tried_count > 0 {
+                        if zh {
+                            format!("内层压缩包「{display_path}」已自动尝试 {tried_count} 个候选密码均未解锁，请手动输入。")
+                        } else {
+                            format!("Tried {tried_count} candidate password(s) for nested archive \"{display_path}\"; enter password manually.")
+                        }
+                    } else if zh {
+                        format!("内层压缩包「{display_path}」已加密，请输入解压密码。")
+                    } else {
+                        format!("Nested archive \"{display_path}\" is encrypted — enter password.")
+                    };
+                    self.pending_nested_password = Some((id, display_path, depth, reply));
+                    self.need_open_password_dialog = true;
+                }
+            }
+            TaskEvent::NestedPasswordAccepted {
+                secret,
+                save_mode,
+                label,
+                saved_id,
+                from_clipboard,
+                ..
+            } => {
+                // Intentionally never modifies `self.archive.password` and never gated
+                // by `matched_task_id` / `pending_save_password`.
+                crate::task::apply_nested_password_accepted(
+                    &mut self.vault,
+                    &self.vault_worker,
+                    self.preferences.password_save_mode,
+                    secret.0,
+                    save_mode,
+                    label,
+                    saved_id,
+                    from_clipboard,
+                );
+            }
+            TaskEvent::SourceDeleted {
+                source,
+                mode,
+                result,
+            } => {
+                let zh = self.lang == Lang::ZhCn;
+                match result {
+                    Ok(()) => {
+                        let (_primary, vols) =
+                            ziplark_core::volumes::archive_volume_files(&source);
+                        let is_open_archive = self.archive.as_ref().is_some_and(|a| {
+                            a.nested_session.is_none()
+                                && (a.info.path == source || vols.contains(&a.info.path))
+                        });
+                        if is_open_archive {
+                            self.close_archive();
+                        }
+                        let msg = match (mode, zh) {
+                            (crate::preferences::PostExtractDelete::Trash, true) => {
+                                "原压缩包已移至回收站"
+                            }
+                            (crate::preferences::PostExtractDelete::Permanent, true) => {
+                                "原压缩包已永久删除"
+                            }
+                            (crate::preferences::PostExtractDelete::Trash, false) => {
+                                "Original archive moved to Trash"
+                            }
+                            (crate::preferences::PostExtractDelete::Permanent, false) => {
+                                "Original archive deleted"
+                            }
+                            _ => "",
+                        };
+                        if !msg.is_empty() {
+                            self.push_toast(
+                                ToastKind::Success,
+                                msg,
+                                source
+                                    .file_name()
+                                    .map(|n| n.to_string_lossy().into_owned()),
+                            );
+                        }
+                    }
+                    Err(err) => {
+                        self.push_toast(
+                            ToastKind::Error,
+                            if zh {
+                                "删除原压缩包失败"
+                            } else {
+                                "Failed to delete original archive"
+                            },
+                            Some(err),
+                        );
+                    }
+                }
+            }
             TaskEvent::Cancelled {
                 id,
                 kind,
                 cleanup_warning,
             } => {
                 self.clear_active_task(id);
+                if self
+                    .pending_nested_password
+                    .as_ref()
+                    .is_some_and(|(tid, ..)| *tid == id)
+                {
+                    self.pending_nested_password = None;
+                }
+                if self
+                    .pending_extract_ctx
+                    .as_ref()
+                    .is_some_and(|(tid, _)| *tid == id)
+                {
+                    self.pending_extract_ctx = None;
+                }
                 self.clear_pending_save_password();
                 let zh = self.lang == Lang::ZhCn;
                 if let Some(detail) = cleanup_warning {
@@ -2867,6 +3115,20 @@ impl ZiplynApp {
             }
             TaskEvent::Failed { id, kind, error } => {
                 self.clear_active_task(id);
+                if self
+                    .pending_nested_password
+                    .as_ref()
+                    .is_some_and(|(tid, ..)| *tid == id)
+                {
+                    self.pending_nested_password = None;
+                }
+                if self
+                    .pending_extract_ctx
+                    .as_ref()
+                    .is_some_and(|(tid, _)| *tid == id)
+                {
+                    self.pending_extract_ctx = None;
+                }
                 if kind == TaskKind::Create {
                     self.create.show_progress = false;
                     self.create.current_job = None;
@@ -3140,25 +3402,68 @@ impl ZiplynApp {
             }
             PasswordRetry::Extract(mut req) => {
                 req.password = Some(pw.clone());
+                req.recursive = self.preferences.recursive_extract;
+                let is_full_extract = req.include.is_empty();
+                let source = req.archive.clone();
+                let is_nested_session = self
+                    .archive
+                    .as_ref()
+                    .is_some_and(|a| a.nested_session.is_some() && a.info.path == source);
+                let delete_mode = self.preferences.delete_archive_after_extract;
                 self.last_extract_req = Some(req.clone());
                 self.last_retry_context = Some(PasswordRetry::Extract(req.clone()));
-                self.active_task = Some(self.runner.spawn_extract(req));
+                let nested_cfg = crate::task::NestedPasswordConfig::from_vault(
+                    &self.vault,
+                    &self.preferences,
+                    self.lang,
+                );
+                self.runner.set_nested_password_config(nested_cfg);
+                let task = self.runner.spawn_extract(req);
+                self.pending_extract_ctx = Some((
+                    task.id,
+                    PendingExtractContext {
+                        source,
+                        is_full_extract,
+                        is_nested_session,
+                        delete_mode,
+                    },
+                ));
+                self.active_task = Some(task);
             }
             PasswordRetry::ExtractHere {
                 path,
                 encoding,
                 keep_broken,
             } => {
+                let is_nested_session = self
+                    .archive
+                    .as_ref()
+                    .is_some_and(|a| a.nested_session.is_some() && a.info.path == path);
+                let delete_mode = self.preferences.delete_archive_after_extract;
                 self.last_retry_context = Some(PasswordRetry::ExtractHere {
                     path: path.clone(),
                     encoding: encoding.clone(),
                     keep_broken,
                 });
-                self.active_task =
-                    Some(
-                        self.runner
-                            .spawn_extract_here(path, Some(pw), encoding, keep_broken),
-                    );
+                let nested_cfg = crate::task::NestedPasswordConfig::from_vault(
+                    &self.vault,
+                    &self.preferences,
+                    self.lang,
+                );
+                self.runner.set_nested_password_config(nested_cfg);
+                let task =
+                    self.runner
+                        .spawn_extract_here(path.clone(), Some(pw), encoding, keep_broken);
+                self.pending_extract_ctx = Some((
+                    task.id,
+                    PendingExtractContext {
+                        source: path,
+                        is_full_extract: true,
+                        is_nested_session,
+                        delete_mode,
+                    },
+                ));
+                self.active_task = Some(task);
             }
             PasswordRetry::Verify { path, encoding } => {
                 self.last_retry_context = Some(PasswordRetry::Verify {
@@ -3373,6 +3678,7 @@ impl ZiplynApp {
                         exact: only_selected,
                         keep_broken,
                         smart: !only_selected,
+                        recursive: self.preferences.recursive_extract && !only_selected,
                     });
                 }
             }
@@ -3396,6 +3702,7 @@ impl ZiplynApp {
                     exact: true,
                     keep_broken: false,
                     smart: false,
+                    recursive: false,
                 });
             }
         }

@@ -460,6 +460,8 @@ pub fn extract(
         dest: opts.dest.clone(),
         failed: Vec::new(),
         partial: Vec::new(),
+        nested_extracted: 0,
+        nested_skipped: Vec::new(),
     };
 
     let expand_pkg = fmt == Format::Pkg || parsed.nodes.iter().any(|n| n.is_pkg_cpio_payload());

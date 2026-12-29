@@ -131,6 +131,8 @@ pub fn extract(
         dest: opts.dest.clone(),
         failed: Vec::new(),
         partial: Vec::new(),
+        nested_extracted: 0,
+        nested_skipped: Vec::new(),
     };
 
     let mut guard = DestGuard::new(&opts.dest);

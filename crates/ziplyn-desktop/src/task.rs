@@ -478,6 +478,98 @@ pub struct ExtractRequest {
     pub exact: bool,
     pub keep_broken: bool,
     pub smart: bool,
+    pub recursive: bool,
+}
+
+/// Reply sent from the UI back to a worker waiting on a nested archive password prompt.
+#[derive(Debug)]
+pub enum NestedPasswordReply {
+    Password {
+        secret: RedactedSecret,
+        save_mode: crate::vault::PasswordSaveMode,
+        label: Option<String>,
+        saved_id: Option<u64>,
+    },
+    TryClipboard,
+    TrySaved,
+    Skip,
+    Cancel,
+}
+
+/// Configuration for automatic unlocking and interactive prompting of encrypted
+/// nested archives encountered during recursive extraction.
+#[derive(Clone, Default)]
+pub struct NestedPasswordConfig {
+    pub enabled: bool,
+    pub auto_try_clipboard: bool,
+    pub auto_try_saved: bool,
+    pub clipboard_label: String,
+    pub last_matched: Option<VaultCandidate>,
+    pub session_candidates: Vec<VaultCandidate>,
+    pub saved_candidates: Vec<VaultCandidate>,
+    pub lang: crate::i18n::Lang,
+}
+
+impl NestedPasswordConfig {
+    pub fn from_vault(
+        vault: &crate::vault::PasswordVault,
+        settings: &crate::preferences::Settings,
+        lang: crate::i18n::Lang,
+    ) -> Self {
+        let last_matched = vault
+            .last_matched_secret()
+            .filter(|s| !s.is_empty())
+            .map(|secret| {
+                let saved = vault
+                    .saved_entries()
+                    .iter()
+                    .find(|s| s.secret.as_str() == secret.as_str());
+                VaultCandidate {
+                    secret: secret.clone(),
+                    saved_id: saved.map(|s| s.id),
+                    label: saved.and_then(|s| s.label.clone()),
+                    from_clipboard: false,
+                }
+            });
+        let session_candidates: Vec<VaultCandidate> = vault
+            .session_entries()
+            .iter()
+            .filter(|e| !e.secret.is_empty())
+            .map(|e| {
+                let saved = vault
+                    .saved_entries()
+                    .iter()
+                    .find(|s| s.secret.as_str() == e.secret.as_str());
+                VaultCandidate {
+                    secret: e.secret.clone(),
+                    saved_id: saved.map(|s| s.id),
+                    label: saved.and_then(|s| s.label.clone()),
+                    from_clipboard: false,
+                }
+            })
+            .collect();
+        let saved_candidates: Vec<VaultCandidate> = vault
+            .saved_entries()
+            .iter()
+            .filter(|e| e.enabled && !e.secret.is_empty())
+            .map(|e| VaultCandidate {
+                secret: e.secret.clone(),
+                saved_id: Some(e.id),
+                label: e.label.clone(),
+                from_clipboard: false,
+            })
+            .collect();
+        Self {
+            enabled: settings.recursive_extract,
+            auto_try_clipboard: settings.auto_try_clipboard_password,
+            auto_try_saved: settings.auto_try_saved_passwords,
+            clipboard_label: lang.s("vault_clipboard_label").to_string(),
+            last_matched,
+            session_candidates,
+            saved_candidates,
+            lang,
+        }
+    }
 }
 
 /// Request specification for creating an archive.
@@ -584,8 +676,34 @@ pub enum TaskEvent {
         signature: Vec<String>,
         archive_folder: bool,
     },
+    NestedPasswordPrompt {
+        id: u64,
+        display_path: String,
+        depth: usize,
+        bad_password: bool,
+        tried_count: usize,
+        notice: Option<String>,
+        reply: Sender<NestedPasswordReply>,
+    },
+    NestedPasswordAccepted {
+        id: u64,
+        secret: RedactedSecret,
+        /// `None` = auto-unlocked (apply current `preferences.password_save_mode`);
+        /// `Some(mode)` = user explicitly chose `mode` in the nested prompt.
+        save_mode: Option<crate::vault::PasswordSaveMode>,
+        label: Option<String>,
+        saved_id: Option<u64>,
+        from_clipboard: bool,
+    },
+    SourceDeleted {
+        source: PathBuf,
+        mode: crate::preferences::PostExtractDelete,
+        result: Result<(), String>,
+    },
     QuickDone {
         output: PathBuf,
+        report: ExtractReport,
+        source_delete_warning: Option<String>,
     },
     Cancelled {
         id: u64,
@@ -633,6 +751,7 @@ pub struct TaskRunner {
     rx: Receiver<TaskEvent>,
     pub(crate) waker: Option<Waker>,
     pending_password_plan: Option<PasswordPlan>,
+    pending_nested_cfg: Option<NestedPasswordConfig>,
 }
 
 impl Default for TaskRunner {
@@ -652,11 +771,46 @@ impl TaskRunner {
             rx,
             waker: None,
             pending_password_plan: None,
+            pending_nested_cfg: None,
         }
     }
 
     pub fn set_password_plan(&mut self, plan: PasswordPlan) {
         self.pending_password_plan = Some(plan);
+    }
+
+    pub fn set_nested_password_config(&mut self, cfg: NestedPasswordConfig) {
+        self.pending_nested_cfg = Some(cfg);
+    }
+
+    /// Delete (or move to Trash) an original source archive and its volumes on
+    /// a background thread, notifying the UI via [`TaskEvent::SourceDeleted`].
+    pub fn spawn_source_delete(
+        &self,
+        source: PathBuf,
+        volumes: Vec<PathBuf>,
+        mode: crate::preferences::PostExtractDelete,
+    ) {
+        let tx = self.tx.clone();
+        let waker = self.waker.clone();
+        thread::spawn(move || {
+            let result = crate::platform::delete_files_after_extract(&volumes, mode);
+            send_and_wake(
+                &tx,
+                &waker,
+                TaskEvent::SourceDeleted {
+                    source,
+                    mode,
+                    result,
+                },
+            );
+        });
+    }
+
+    fn take_nested_password_config(&mut self, enabled: bool) -> NestedPasswordConfig {
+        let mut cfg = self.pending_nested_cfg.take().unwrap_or_default();
+        cfg.enabled = enabled;
+        cfg
     }
 
     pub(crate) fn next_task_id(&self) -> u64 {
@@ -858,6 +1012,7 @@ impl TaskRunner {
         let id = task.id;
         let skip_auto = Arc::clone(&task.skip_auto_password);
         let plan = self.take_password_plan(req.password.clone());
+        let nested_cfg = self.take_nested_password_config(req.recursive);
         let probe_multi = plan.candidates.len() > 1 || plan.try_clipboard;
         let clean_enc = clean_encoding(req.encoding);
 
@@ -882,7 +1037,26 @@ impl TaskRunner {
                     limits: ExtractLimits::default(),
                 };
                 let mut on_progress = make_progress_cb(id, &cancel, &tx, &waker);
-                extract_request(&req.archive, &opts, &mut on_progress, &cancel)
+                if nested_cfg.enabled && opts.include.is_empty() {
+                    let mut resolver = make_nested_password_resolver(
+                        id,
+                        nested_cfg.clone(),
+                        clean_enc.clone(),
+                        cancel.clone(),
+                        tx.clone(),
+                        waker.clone(),
+                    );
+                    ziplark_core::extract_recursive_with_cancel(
+                        &req.archive,
+                        &opts,
+                        &ziplark_core::RecursiveOptions::default(),
+                        Some(&mut on_progress),
+                        &cancel,
+                        Some(&mut resolver),
+                    )
+                } else {
+                    extract_request(&req.archive, &opts, &mut on_progress, &cancel)
+                }
             });
 
             let event = match outcome {
@@ -919,6 +1093,7 @@ impl TaskRunner {
         let id = task.id;
         let skip_auto = Arc::clone(&task.skip_auto_password);
         let plan = self.take_password_plan(password);
+        let nested_cfg = self.pending_nested_cfg.take().unwrap_or_default();
         let probe_multi = plan.candidates.len() > 1 || plan.try_clipboard;
         let clean_enc = clean_encoding(encoding);
 
@@ -940,12 +1115,31 @@ impl TaskRunner {
                     ..ExtractOptions::new(&parent)
                 };
                 let mut on_progress = make_progress_cb(id, &cancel, &tx, &waker);
-                ziplark_core::extract_smart_with_cancel(
-                    &archive,
-                    &opts,
-                    Some(&mut on_progress),
-                    &cancel,
-                )
+                if nested_cfg.enabled {
+                    let mut resolver = make_nested_password_resolver(
+                        id,
+                        nested_cfg.clone(),
+                        clean_enc.clone(),
+                        cancel.clone(),
+                        tx.clone(),
+                        waker.clone(),
+                    );
+                    ziplark_core::extract_recursive_with_cancel(
+                        &archive,
+                        &opts,
+                        &ziplark_core::RecursiveOptions::default(),
+                        Some(&mut on_progress),
+                        &cancel,
+                        Some(&mut resolver),
+                    )
+                } else {
+                    ziplark_core::extract_smart_with_cancel(
+                        &archive,
+                        &opts,
+                        Some(&mut on_progress),
+                        &cancel,
+                    )
+                }
             });
 
             let event = match outcome {
@@ -1637,6 +1831,433 @@ impl TaskRunner {
     }
 }
 
+/// Apply an accepted nested-archive password to the vault without touching the
+/// outer archive's password or `matched_task_id` / `pending_save_password` state.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn apply_nested_password_accepted(
+    vault: &mut crate::vault::PasswordVault,
+    vault_worker: &crate::vault::VaultWorker,
+    default_mode: crate::vault::PasswordSaveMode,
+    secret: Zeroizing<String>,
+    save_mode: Option<crate::vault::PasswordSaveMode>,
+    label: Option<String>,
+    saved_id: Option<u64>,
+    from_clipboard: bool,
+) {
+    use crate::vault::PasswordSaveMode;
+
+    let existing_saved_id = saved_id.or_else(|| {
+        vault
+            .saved_entries()
+            .iter()
+            .find(|e| e.secret.as_str() == secret.as_str())
+            .map(|e| e.id)
+    });
+    if let Some(sid) = existing_saved_id {
+        if let Some(rid) = vault.record_match(&secret, Some(sid)) {
+            if let Some(path) = vault.vault_path() {
+                vault_worker.record_usage(path.to_path_buf(), rid);
+            }
+        }
+        return;
+    }
+
+    let in_session = vault
+        .session_entries()
+        .iter()
+        .any(|e| e.secret.as_str() == secret.as_str());
+    if in_session && save_mode.is_none() {
+        let _ = vault.record_match(&secret, None);
+        return;
+    }
+
+    let effective_mode = save_mode.unwrap_or(if from_clipboard {
+        default_mode
+    } else {
+        PasswordSaveMode::Session
+    });
+
+    match effective_mode {
+        PasswordSaveMode::Once => {}
+        PasswordSaveMode::Session => {
+            vault.add_session(&secret);
+            if let Some(rid) = vault.record_match(&secret, None) {
+                if let Some(path) = vault.vault_path() {
+                    vault_worker.record_usage(path.to_path_buf(), rid);
+                }
+            }
+        }
+        PasswordSaveMode::Permanent => {
+            if vault.can_persist() {
+                vault.apply_local_add_saved(&secret, label.clone(), true);
+                if let Some(path) = vault.vault_path() {
+                    let _ = vault_worker.add_saved(path.to_path_buf(), secret, label, true);
+                }
+            } else {
+                vault.add_session(&secret);
+                let _ = vault.record_match(&secret, None);
+            }
+        }
+    }
+}
+
+/// Build a reusable nested-archive password resolver closure for recursive
+/// extraction. Tries parent matched password → previously matched nested
+/// passwords → clipboard (if enabled) → `vault.last_matched` → session
+/// passwords → frequency-sorted saved vault entries, then pauses and prompts
+/// the UI via a bidirectional channel if all automatic candidates miss.
+pub(crate) fn make_nested_password_resolver(
+    id: u64,
+    cfg: NestedPasswordConfig,
+    encoding: Option<String>,
+    cancel: Arc<AtomicBool>,
+    tx: Sender<TaskEvent>,
+    waker: Option<Waker>,
+) -> impl FnMut(
+    &ziplark_core::NestedPasswordRequest<'_>,
+    Option<&str>,
+) -> ziplark_core::NestedPasswordDecision {
+    let no_skip = AtomicBool::new(false);
+    let mut extra_session: Vec<Zeroizing<String>> = Vec::new();
+    let mut last_path: Option<PathBuf> = None;
+    let mut tried_for_path: Vec<Zeroizing<String>> = Vec::new();
+    let mut auto_done = false;
+    let mut auto_tried_count = 0usize;
+
+    let push_extra_session = |extra: &mut Vec<Zeroizing<String>>, secret: &Zeroizing<String>| {
+        if !secret.is_empty() && !extra.iter().any(|z| z.as_str() == secret.as_str()) {
+            extra.push(secret.clone());
+        }
+    };
+
+    move |req, parent_pw| {
+        use ziplark_core::NestedPasswordDecision;
+
+        if cancel.load(Ordering::Relaxed) {
+            return NestedPasswordDecision::Cancel;
+        }
+
+        if last_path.as_deref() != Some(req.path) {
+            last_path = Some(req.path.to_path_buf());
+            tried_for_path.clear();
+            auto_done = false;
+            auto_tried_count = 0;
+        }
+
+        let already_tried = |pw: &str, tried: &[Zeroizing<String>]| {
+            tried.iter().any(|t| t.as_str() == pw)
+        };
+
+        let try_candidate = |secret: &Zeroizing<String>,
+                             saved_id: Option<u64>,
+                             from_clipboard: bool,
+                             record_match: bool,
+                             tried: &mut Vec<Zeroizing<String>>,
+                             count: &mut usize|
+         -> Option<NestedPasswordDecision> {
+            if cancel.load(Ordering::Relaxed) {
+                return Some(NestedPasswordDecision::Cancel);
+            }
+            if secret.is_empty() || already_tried(secret.as_str(), tried) {
+                return None;
+            }
+            tried.push(secret.clone());
+            *count += 1;
+            let opt = Some(secret.as_str().to_string());
+            match probe_archive_password(req.path, &opt, &encoding, &cancel, &no_skip) {
+                Ok(()) => {
+                    if record_match {
+                        send_and_wake(
+                            &tx,
+                            &waker,
+                            TaskEvent::NestedPasswordAccepted {
+                                id,
+                                secret: RedactedSecret(secret.clone()),
+                                save_mode: None,
+                                label: None,
+                                saved_id,
+                                from_clipboard,
+                            },
+                        );
+                    }
+                    Some(NestedPasswordDecision::Password(opt))
+                }
+                Err(Error::Cancelled) => Some(NestedPasswordDecision::Cancel),
+                Err(Error::PasswordRequired | Error::BadPassword) => None,
+                // Surface concrete non-password errors immediately instead of burning through the vault.
+                Err(_) => Some(NestedPasswordDecision::Password(opt)),
+            }
+        };
+
+        if !auto_done {
+            auto_done = true;
+
+            // 1. Parent / outer matched password.
+            if let Some(p) = parent_pw.filter(|s| !s.is_empty()) {
+                let z = Zeroizing::new(p.to_string());
+                if let Some(dec) = try_candidate(
+                    &z,
+                    None,
+                    false,
+                    false,
+                    &mut tried_for_path,
+                    &mut auto_tried_count,
+                ) {
+                    return dec;
+                }
+            }
+
+            // 2. Passwords unlocked for earlier nested archives in this job.
+            for z in &extra_session {
+                if let Some(dec) = try_candidate(
+                    z,
+                    None,
+                    false,
+                    false,
+                    &mut tried_for_path,
+                    &mut auto_tried_count,
+                ) {
+                    return dec;
+                }
+            }
+
+            // 3. Clipboard candidates (lazily read only when enabled & earlier steps missed).
+            if cfg.auto_try_clipboard && !cancel.load(Ordering::Relaxed) {
+                for z in crate::platform::read_clipboard_password_candidates() {
+                    if let Some(dec) = try_candidate(
+                        &z,
+                        None,
+                        true,
+                        true,
+                        &mut tried_for_path,
+                        &mut auto_tried_count,
+                    ) {
+                        if matches!(dec, NestedPasswordDecision::Password(Some(_))) {
+                            push_extra_session(&mut extra_session, &z);
+                        }
+                        return dec;
+                    }
+                }
+            }
+
+            // 4. Vault `last_matched` password (prioritized ahead of session passwords).
+            if let Some(ref cand) = cfg.last_matched {
+                if let Some(dec) = try_candidate(
+                    &cand.secret,
+                    cand.saved_id,
+                    false,
+                    true,
+                    &mut tried_for_path,
+                    &mut auto_tried_count,
+                ) {
+                    if matches!(dec, NestedPasswordDecision::Password(Some(_))) {
+                        push_extra_session(&mut extra_session, &cand.secret);
+                    }
+                    return dec;
+                }
+            }
+
+            // 5. Session passwords.
+            for cand in &cfg.session_candidates {
+                if let Some(dec) = try_candidate(
+                    &cand.secret,
+                    cand.saved_id,
+                    false,
+                    true,
+                    &mut tried_for_path,
+                    &mut auto_tried_count,
+                ) {
+                    if matches!(dec, NestedPasswordDecision::Password(Some(_))) {
+                        push_extra_session(&mut extra_session, &cand.secret);
+                    }
+                    return dec;
+                }
+            }
+
+            // 6. Enabled saved vault passwords (already frequency-sorted).
+            if cfg.auto_try_saved {
+                for cand in &cfg.saved_candidates {
+                    if let Some(dec) = try_candidate(
+                        &cand.secret,
+                        cand.saved_id,
+                        false,
+                        true,
+                        &mut tried_for_path,
+                        &mut auto_tried_count,
+                    ) {
+                        if matches!(dec, NestedPasswordDecision::Password(Some(_))) {
+                            push_extra_session(&mut extra_session, &cand.secret);
+                        }
+                        return dec;
+                    }
+                }
+            }
+        }
+
+        // All automatic candidates failed — interactively prompt the UI.
+        let mut bad_password = req.bad_password;
+        let mut notice: Option<String> = None;
+        loop {
+            if cancel.load(Ordering::Relaxed) {
+                return NestedPasswordDecision::Cancel;
+            }
+            let (reply_tx, reply_rx) = mpsc::channel();
+            send_and_wake(
+                &tx,
+                &waker,
+                TaskEvent::NestedPasswordPrompt {
+                    id,
+                    display_path: req.display_path.clone(),
+                    depth: req.depth,
+                    bad_password,
+                    tried_count: auto_tried_count,
+                    notice: notice.take(),
+                    reply: reply_tx,
+                },
+            );
+
+            let reply = loop {
+                match reply_rx.recv_timeout(PROGRESS_INTERVAL) {
+                    Ok(r) => break r,
+                    Err(mpsc::RecvTimeoutError::Timeout) => {
+                        if cancel.load(Ordering::Relaxed) {
+                            return NestedPasswordDecision::Cancel;
+                        }
+                    }
+                    Err(mpsc::RecvTimeoutError::Disconnected) => {
+                        return NestedPasswordDecision::Cancel;
+                    }
+                }
+            };
+            if cancel.load(Ordering::Relaxed) {
+                return NestedPasswordDecision::Cancel;
+            }
+
+            match reply {
+                NestedPasswordReply::Cancel => return NestedPasswordDecision::Cancel,
+                NestedPasswordReply::Skip => return NestedPasswordDecision::Skip,
+                NestedPasswordReply::TryClipboard => {
+                    let clip = crate::platform::read_clipboard_password_candidates();
+                    if clip.is_empty() {
+                        notice = Some(cfg.lang.s("pw_clipboard_empty").to_string());
+                        bad_password = false;
+                        continue;
+                    }
+                    let mut hit = None;
+                    for z in clip {
+                        let opt = Some(z.as_str().to_string());
+                        match probe_archive_password(req.path, &opt, &encoding, &cancel, &no_skip) {
+                            Ok(()) => {
+                                push_extra_session(&mut extra_session, &z);
+                                send_and_wake(
+                                    &tx,
+                                    &waker,
+                                    TaskEvent::NestedPasswordAccepted {
+                                        id,
+                                        secret: RedactedSecret(z),
+                                        save_mode: None,
+                                        label: None,
+                                        saved_id: None,
+                                        from_clipboard: true,
+                                    },
+                                );
+                                hit = Some(opt);
+                                break;
+                            }
+                            Err(Error::Cancelled) => return NestedPasswordDecision::Cancel,
+                            Err(Error::PasswordRequired | Error::BadPassword) => {}
+                            Err(_) => return NestedPasswordDecision::Password(opt),
+                        }
+                    }
+                    if let Some(pw) = hit {
+                        return NestedPasswordDecision::Password(pw);
+                    }
+                    notice = Some(cfg.lang.s("pw_clipboard_failed").to_string());
+                    bad_password = false;
+                }
+                NestedPasswordReply::TrySaved => {
+                    let mut hit = None;
+                    for cand in cfg
+                        .last_matched
+                        .iter()
+                        .chain(cfg.session_candidates.iter())
+                        .chain(cfg.saved_candidates.iter())
+                    {
+                        let opt = Some(cand.secret.as_str().to_string());
+                        match probe_archive_password(req.path, &opt, &encoding, &cancel, &no_skip) {
+                            Ok(()) => {
+                                push_extra_session(&mut extra_session, &cand.secret);
+                                send_and_wake(
+                                    &tx,
+                                    &waker,
+                                    TaskEvent::NestedPasswordAccepted {
+                                        id,
+                                        secret: RedactedSecret(cand.secret.clone()),
+                                        save_mode: None,
+                                        label: None,
+                                        saved_id: cand.saved_id,
+                                        from_clipboard: false,
+                                    },
+                                );
+                                hit = Some(opt);
+                                break;
+                            }
+                            Err(Error::Cancelled) => return NestedPasswordDecision::Cancel,
+                            Err(Error::PasswordRequired | Error::BadPassword) => {}
+                            Err(_) => return NestedPasswordDecision::Password(opt),
+                        }
+                    }
+                    if let Some(pw) = hit {
+                        return NestedPasswordDecision::Password(pw);
+                    }
+                    notice = Some(if cfg.lang == crate::i18n::Lang::ZhCn {
+                        "已保存密码均未解锁此内层压缩包。".to_string()
+                    } else {
+                        "None of the saved passwords unlocked this nested archive.".to_string()
+                    });
+                    bad_password = false;
+                }
+                NestedPasswordReply::Password {
+                    secret,
+                    save_mode,
+                    label,
+                    saved_id,
+                } => {
+                    let opt = Some(secret.0.as_str().to_string());
+                    match probe_archive_password(req.path, &opt, &encoding, &cancel, &no_skip) {
+                        Ok(()) => {
+                            if save_mode != crate::vault::PasswordSaveMode::Once {
+                                push_extra_session(&mut extra_session, &secret.0);
+                            }
+                            send_and_wake(
+                                &tx,
+                                &waker,
+                                TaskEvent::NestedPasswordAccepted {
+                                    id,
+                                    secret,
+                                    save_mode: Some(save_mode),
+                                    label,
+                                    saved_id,
+                                    from_clipboard: false,
+                                },
+                            );
+                            return NestedPasswordDecision::Password(opt);
+                        }
+                        Err(Error::Cancelled) => return NestedPasswordDecision::Cancel,
+                        Err(Error::PasswordRequired | Error::BadPassword) => {
+                            bad_password = true;
+                        }
+                        Err(_) => {
+                            // Let core extraction surface the concrete non-password error.
+                            return NestedPasswordDecision::Password(opt);
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
 fn extract_request(
     path: &Path,
     opts: &ExtractOptions,
@@ -1817,6 +2438,7 @@ mod tests {
             exact: false,
             keep_broken: false,
             smart: false,
+            recursive: false,
         });
 
         let mut saw_progress = false;
@@ -1860,6 +2482,7 @@ mod tests {
             exact: false,
             keep_broken: false,
             smart: false,
+            recursive: false,
         });
         active.request_cancel();
 
@@ -1936,6 +2559,7 @@ mod tests {
             exact: false,
             keep_broken: false,
             smart: false,
+            recursive: false,
         });
         t1.request_cancel();
         let mut ev1 = None;
@@ -2065,6 +2689,7 @@ mod tests {
                     exact: false,
                     keep_broken: false,
                     smart: false,
+                    recursive: false,
                 })
             };
 
@@ -2607,6 +3232,7 @@ mod tests {
             exact: false,
             keep_broken: false,
             smart: false,
+            recursive: false,
         });
 
         let mut matched_id = None;
@@ -2634,5 +3260,376 @@ mod tests {
             fs::read(dest.join("secret.txt")).unwrap(),
             b"ziplyn-secret-payload"
         );
+    }
+
+    #[test]
+    fn recursive_nested_encrypted_prompt_unlocks_and_skips() {
+        fn make_enc_zip(path: &Path, name: &str, body: &[u8], pw: &str) {
+            let mut w = zip::ZipWriter::new(fs::File::create(path).unwrap());
+            let opts = zip::write::SimpleFileOptions::default()
+                .with_aes_encryption(zip::AesMode::Aes256, pw);
+            w.start_file(name, opts).unwrap();
+            w.write_all(body).unwrap();
+            w.finish().unwrap();
+        }
+        fn make_plain_zip(path: &Path, entries: &[(&str, &Path)]) {
+            let mut w = zip::ZipWriter::new(fs::File::create(path).unwrap());
+            let opts = zip::write::SimpleFileOptions::default();
+            for (name, src) in entries {
+                w.start_file(*name, opts).unwrap();
+                w.write_all(&fs::read(src).unwrap()).unwrap();
+            }
+            w.finish().unwrap();
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let inner = dir.path().join("inner.zip");
+        let outer = dir.path().join("outer.zip");
+        make_enc_zip(&inner, "secret.txt", b"hidden payload", "nested-pw");
+        make_plain_zip(&outer, &[("sub/inner.zip", &inner)]);
+
+        // Case 1: Unlock interactively via NestedPasswordReply::Password.
+        let dest1 = dir.path().join("out_unlock");
+        let mut runner = TaskRunner::new();
+        let cfg = NestedPasswordConfig {
+            enabled: true,
+            ..Default::default()
+        };
+        runner.set_nested_password_config(cfg);
+        let _t = runner.spawn_extract(ExtractRequest {
+            archive: outer.clone(),
+            dest: dest1.clone(),
+            password: None,
+            encoding: None,
+            overwrite: false,
+            include: Vec::new(),
+            exact: false,
+            keep_broken: false,
+            smart: true,
+            recursive: true,
+        });
+
+        let mut prompted_path = None;
+        let mut extracted_report = None;
+        for _ in 0..400 {
+            for ev in runner.drain_events() {
+                match ev {
+                    TaskEvent::NestedPasswordPrompt {
+                        display_path,
+                        reply,
+                        ..
+                    } => {
+                        prompted_path = Some(display_path);
+                        let _ = reply.send(NestedPasswordReply::Password {
+                            secret: RedactedSecret(Zeroizing::new("nested-pw".into())),
+                            save_mode: crate::vault::PasswordSaveMode::Once,
+                            label: None,
+                            saved_id: None,
+                        });
+                    }
+                    TaskEvent::Extracted { report, .. } => {
+                        extracted_report = Some(report);
+                    }
+                    _ => {}
+                }
+            }
+            if extracted_report.is_some() {
+                break;
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert!(
+            prompted_path
+                .as_deref()
+                .is_some_and(|p| p.ends_with("inner.zip")),
+            "expected prompt for inner.zip, got {prompted_path:?}"
+        );
+        let rep = extracted_report.expect("expected Extracted report");
+        assert_eq!(rep.nested_extracted, 1);
+        assert!(rep.nested_skipped.is_empty());
+        assert_eq!(
+            fs::read_to_string(dest1.join("sub/secret.txt")).unwrap(),
+            "hidden payload"
+        );
+        assert!(!dest1.join("sub/inner.zip").exists());
+
+        // Case 2: Skip via NestedPasswordReply::Skip preserves inner archive.
+        let dest2 = dir.path().join("out_skip");
+        let mut runner2 = TaskRunner::new();
+        let cfg2 = NestedPasswordConfig {
+            enabled: true,
+            ..Default::default()
+        };
+        runner2.set_nested_password_config(cfg2);
+        let _t2 = runner2.spawn_extract(ExtractRequest {
+            archive: outer,
+            dest: dest2.clone(),
+            password: None,
+            encoding: None,
+            overwrite: false,
+            include: Vec::new(),
+            exact: false,
+            keep_broken: false,
+            smart: true,
+            recursive: true,
+        });
+        let mut skip_report = None;
+        for _ in 0..400 {
+            for ev in runner2.drain_events() {
+                match ev {
+                    TaskEvent::NestedPasswordPrompt { reply, .. } => {
+                        let _ = reply.send(NestedPasswordReply::Skip);
+                    }
+                    TaskEvent::Extracted { report, .. } => skip_report = Some(report),
+                    _ => {}
+                }
+            }
+            if skip_report.is_some() {
+                break;
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+        let rep2 = skip_report.expect("expected Extracted report on skip");
+        assert_eq!(rep2.nested_extracted, 0);
+        assert_eq!(rep2.nested_skipped.len(), 1);
+        assert!(dest2.join("sub/inner.zip").exists());
+        assert!(!dest2.join("sub/secret.txt").exists());
+    }
+
+    #[test]
+    fn nested_password_prompt_cancel_unblocks_promptly() {
+        fn make_enc_zip(path: &Path, name: &str, body: &[u8], pw: &str) {
+            let mut w = zip::ZipWriter::new(fs::File::create(path).unwrap());
+            let opts = zip::write::SimpleFileOptions::default()
+                .with_aes_encryption(zip::AesMode::Aes256, pw);
+            w.start_file(name, opts).unwrap();
+            w.write_all(body).unwrap();
+            w.finish().unwrap();
+        }
+        fn make_plain_zip(path: &Path, entries: &[(&str, &Path)]) {
+            let mut w = zip::ZipWriter::new(fs::File::create(path).unwrap());
+            let opts = zip::write::SimpleFileOptions::default();
+            for (name, src) in entries {
+                w.start_file(*name, opts).unwrap();
+                w.write_all(&fs::read(src).unwrap()).unwrap();
+            }
+            w.finish().unwrap();
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let inner = dir.path().join("locked.zip");
+        let outer = dir.path().join("outer.zip");
+        make_enc_zip(&inner, "s.txt", b"secret", "unknown-pw");
+        make_plain_zip(&outer, &[("locked.zip", &inner)]);
+
+        let mut runner = TaskRunner::new();
+        runner.set_nested_password_config(NestedPasswordConfig {
+            enabled: true,
+            ..Default::default()
+        });
+        let mut active = runner.spawn_extract(ExtractRequest {
+            archive: outer,
+            dest: dir.path().join("out"),
+            password: None,
+            encoding: None,
+            overwrite: false,
+            include: Vec::new(),
+            exact: false,
+            keep_broken: false,
+            smart: true,
+            recursive: true,
+        });
+
+        // Hold onto the reply sender without sending anything — simulating a UI cancel
+        // while the password prompt is still open.
+        let mut held_reply = None;
+        for _ in 0..400 {
+            for ev in runner.drain_events() {
+                if let TaskEvent::NestedPasswordPrompt { reply, .. } = ev {
+                    held_reply = Some(reply);
+                }
+            }
+            if held_reply.is_some() {
+                break;
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert!(held_reply.is_some(), "expected NestedPasswordPrompt");
+
+        let started = Instant::now();
+        active.request_cancel();
+        let mut saw_cancelled = false;
+        while started.elapsed() < Duration::from_secs(2) {
+            for ev in runner.drain_events() {
+                if matches!(ev, TaskEvent::Cancelled { .. }) {
+                    saw_cancelled = true;
+                }
+            }
+            if saw_cancelled {
+                break;
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+        drop(held_reply);
+        assert!(
+            saw_cancelled,
+            "worker should unblock and emit Cancelled even while reply sender stays alive"
+        );
+    }
+
+    #[test]
+    fn nested_auto_unlock_keeps_outer_password_and_records_both() {
+        fn make_enc_zip(path: &Path, entries: &[(&str, Vec<u8>)], pw: &str) {
+            let mut w = zip::ZipWriter::new(fs::File::create(path).unwrap());
+            let opts = zip::write::SimpleFileOptions::default()
+                .with_aes_encryption(zip::AesMode::Aes256, pw);
+            for (name, body) in entries {
+                w.start_file(*name, opts).unwrap();
+                w.write_all(body).unwrap();
+            }
+            w.finish().unwrap();
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let inner = dir.path().join("inner.zip");
+        let outer = dir.path().join("outer.zip");
+        make_enc_zip(&inner, &[("in.txt", b"inner-ok".to_vec())], "pw-inner");
+        make_enc_zip(&outer, &[("inner.zip", fs::read(&inner).unwrap())], "pw-outer");
+
+        let mut app = crate::app::ZiplynApp::new(None);
+        app.preferences.recursive_extract = true;
+        app.preferences.auto_try_saved_passwords = true;
+        app.vault
+            .apply_local_add_saved("pw-outer", Some("Outer".into()), false);
+        app.vault
+            .apply_local_add_saved("pw-inner", Some("Inner".into()), false);
+        let id_outer = app
+            .vault
+            .saved_entries()
+            .iter()
+            .find(|e| e.secret.as_str() == "pw-outer")
+            .unwrap()
+            .id;
+        let id_inner = app
+            .vault
+            .saved_entries()
+            .iter()
+            .find(|e| e.secret.as_str() == "pw-inner")
+            .unwrap()
+            .id;
+
+        // Pretend the outer archive is currently open with password A (`pw-outer`).
+        let info = ziplark_core::list(
+            &outer,
+            &ListOptions {
+                password: Some("pw-outer".into()),
+                encoding: None,
+            },
+        )
+        .unwrap();
+        let tree = ArchiveTree::from_entries(&info.entries);
+        app.archive = Some(crate::app::OpenArchive {
+            info,
+            tree,
+            password: Some("pw-outer".into()),
+            encoding: crate::app::EncodingChoice::Auto,
+            display_name: "outer.zip".into(),
+            nested_session: None,
+            preview_session: std::sync::Arc::new(std::sync::Mutex::new(
+                ziplark_core::ArchiveReadSession::new(),
+            )),
+        });
+
+        let dest = dir.path().join("out");
+        let mut runner = TaskRunner::new();
+        runner.set_password_plan(PasswordPlan {
+            try_none_first: false,
+            is_auto_try: false,
+            try_clipboard: false,
+            clipboard_label: None,
+            leading_priority_count: 1,
+            candidates: vec![VaultCandidate {
+                secret: Zeroizing::new("pw-outer".into()),
+                saved_id: Some(id_outer),
+                label: Some("Outer".into()),
+                from_clipboard: false,
+            }],
+        });
+        runner.set_nested_password_config(NestedPasswordConfig::from_vault(
+            &app.vault,
+            &app.preferences,
+            app.lang,
+        ));
+        let active = runner.spawn_extract(ExtractRequest {
+            archive: outer,
+            dest: dest.clone(),
+            password: Some("pw-outer".into()),
+            encoding: None,
+            overwrite: false,
+            include: Vec::new(),
+            exact: false,
+            keep_broken: false,
+            smart: true,
+            recursive: true,
+        });
+        let task_id = active.id;
+        app.active_task = Some(active);
+
+        let mut saw_outer_matched = false;
+        let mut saw_nested_accepted = false;
+        let mut extracted = false;
+        for _ in 0..400 {
+            for ev in runner.drain_events() {
+                match &ev {
+                    TaskEvent::PasswordMatched { saved_id, .. } => {
+                        assert_eq!(*saved_id, Some(id_outer));
+                        saw_outer_matched = true;
+                    }
+                    TaskEvent::NestedPasswordAccepted {
+                        saved_id,
+                        save_mode,
+                        ..
+                    } => {
+                        assert_eq!(*saved_id, Some(id_inner));
+                        assert_eq!(*save_mode, None);
+                        saw_nested_accepted = true;
+                    }
+                    TaskEvent::Extracted { id, .. } => {
+                        assert_eq!(*id, task_id);
+                        extracted = true;
+                    }
+                    _ => {}
+                }
+                app.handle_task_event(ev);
+            }
+            if extracted {
+                break;
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+
+        assert!(extracted && saw_outer_matched && saw_nested_accepted);
+        assert_eq!(fs::read_to_string(dest.join("in.txt")).unwrap(), "inner-ok");
+        assert_eq!(
+            app.archive.as_ref().and_then(|a| a.password.as_deref()),
+            Some("pw-outer"),
+            "outer archive password must remain pw-outer"
+        );
+        let outer_hits = app
+            .vault
+            .saved_entries()
+            .iter()
+            .find(|e| e.id == id_outer)
+            .unwrap()
+            .use_count;
+        let inner_hits = app
+            .vault
+            .saved_entries()
+            .iter()
+            .find(|e| e.id == id_inner)
+            .unwrap()
+            .use_count;
+        assert_eq!(outer_hits, 1, "outer saved password must increment once");
+        assert_eq!(inner_hits, 1, "inner saved password must increment once");
     }
 }

@@ -25,10 +25,11 @@ mod filter;
 mod formats;
 mod matcher;
 mod model;
+mod recursive;
 pub mod shell;
 pub mod volumes;
 
-pub use detect::{detect, detect_by_extension};
+pub use detect::{detect, detect_by_extension, detect_magic};
 pub use error::{Error, Result};
 pub use filter::{resolve_presets, CreateFilter, ExcludePreset};
 #[doc(hidden)]
@@ -39,7 +40,12 @@ pub use model::{
     DiffReport, DiffStatus, EntryContent, EntryHash, ExtractReport, Format, GrepMatch, GrepReport,
     HashAlgorithm, HashReport, Progress, RemoveReport, RenameReport, TestReport,
 };
-pub use volumes::VolumeSet;
+pub use recursive::{
+    extract_recursive_from_produced, extract_recursive_with_cancel,
+    is_recursive_archive_candidate, is_recursive_archive_extension, NestedPasswordDecision,
+    NestedPasswordFn, NestedPasswordRequest, RecursiveOptions, MAX_RECURSIVE_DEPTH,
+};
+pub use volumes::{archive_volume_files, VolumeSet};
 
 use std::collections::HashSet;
 use std::io;

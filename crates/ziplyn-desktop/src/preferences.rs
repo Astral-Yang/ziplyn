@@ -11,6 +11,15 @@ use std::{
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "lowercase")]
+pub enum PostExtractDelete {
+    #[default]
+    None,
+    Trash,
+    Permanent,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
 pub enum Density {
     Compact,
     #[default]
@@ -147,6 +156,8 @@ pub struct Settings {
     pub auto_try_saved_passwords: bool,
     pub auto_try_clipboard_password: bool,
     pub password_save_mode: PasswordSaveMode,
+    pub recursive_extract: bool,
+    pub delete_archive_after_extract: PostExtractDelete,
     pub compression_filter: CompressionFilterSettings,
 }
 
@@ -162,6 +173,8 @@ impl Default for Settings {
             auto_try_saved_passwords: true,
             auto_try_clipboard_password: true,
             password_save_mode: PasswordSaveMode::Session,
+            recursive_extract: true,
+            delete_archive_after_extract: PostExtractDelete::None,
             compression_filter: CompressionFilterSettings::default(),
         }
     }
@@ -266,6 +279,13 @@ impl Preferences {
                     .unwrap_or(defaults.auto_try_clipboard_password),
                 password_save_mode: serde_json::from_value(settings["password_save_mode"].clone())
                     .unwrap_or(defaults.password_save_mode),
+                recursive_extract: settings["recursive_extract"]
+                    .as_bool()
+                    .unwrap_or(defaults.recursive_extract),
+                delete_archive_after_extract: serde_json::from_value(
+                    settings["delete_archive_after_extract"].clone(),
+                )
+                .unwrap_or(defaults.delete_archive_after_extract),
                 compression_filter: CompressionFilterSettings::parse_json(
                     &settings["compression_filter"],
                 ),
@@ -351,6 +371,12 @@ fn save_changes(file: &Path, before: Preferences, after: Preferences) -> io::Res
     }
     if old.password_save_mode != new.password_save_mode {
         latest.settings.password_save_mode = new.password_save_mode;
+    }
+    if old.recursive_extract != new.recursive_extract {
+        latest.settings.recursive_extract = new.recursive_extract;
+    }
+    if old.delete_archive_after_extract != new.delete_archive_after_extract {
+        latest.settings.delete_archive_after_extract = new.delete_archive_after_extract;
     }
     CompressionFilterSettings::merge_into(
         &mut latest.settings.compression_filter,
@@ -513,6 +539,8 @@ mod tests {
                 auto_try_saved_passwords: false,
                 auto_try_clipboard_password: false,
                 password_save_mode: PasswordSaveMode::Permanent,
+                recursive_extract: false,
+                delete_archive_after_extract: PostExtractDelete::Trash,
                 compression_filter: CompressionFilterSettings {
                     respect_gitignore: true,
                     exclude_os_clutter: true,
@@ -547,6 +575,11 @@ mod tests {
         assert!(old.settings.auto_try_saved_passwords);
         assert!(old.settings.auto_try_clipboard_password);
         assert_eq!(old.settings.password_save_mode, PasswordSaveMode::Session);
+        assert!(old.settings.recursive_extract);
+        assert_eq!(
+            old.settings.delete_archive_after_extract,
+            PostExtractDelete::None
+        );
     }
 
     #[test]
@@ -556,6 +589,7 @@ mod tests {
             "double_click_smart_extract":"true","density":"unknown",
             "password_save_mode":"invalid","auto_try_saved_passwords":"yes",
             "auto_try_clipboard_password":"no",
+            "recursive_extract":"false","delete_archive_after_extract":"shred",
             "open_after_extract":false,"auto_close_progress":true
         }}"#,
         );
@@ -564,6 +598,11 @@ mod tests {
         assert!(prefs.settings.auto_try_saved_passwords);
         assert!(prefs.settings.auto_try_clipboard_password);
         assert_eq!(prefs.settings.password_save_mode, PasswordSaveMode::Session);
+        assert!(prefs.settings.recursive_extract);
+        assert_eq!(
+            prefs.settings.delete_archive_after_extract,
+            PostExtractDelete::None
+        );
         assert!(!prefs.settings.open_after_extract);
         assert!(prefs.settings.auto_close_progress);
     }

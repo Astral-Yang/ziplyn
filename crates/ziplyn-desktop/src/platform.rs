@@ -668,6 +668,362 @@ pub(crate) fn open_document(path: &Path) -> std::io::Result<()> {
     Ok(())
 }
 
+/// Decide whether the original source archive (and its volumes) may be deleted
+/// after extraction finishes. ALL safety guards must hold.
+pub fn can_delete_source_after_extract(
+    mode: crate::preferences::PostExtractDelete,
+    is_full_extract: bool,
+    cancelled: bool,
+    report: &ziplark_core::ExtractReport,
+    is_nested_session: bool,
+) -> bool {
+    mode != crate::preferences::PostExtractDelete::None
+        && is_full_extract
+        && !cancelled
+        && report.failed.is_empty()
+        && report.partial.is_empty()
+        && report.nested_skipped.is_empty()
+        && !is_nested_session
+}
+
+/// Delete (permanently or via OS Trash / Recycle Bin) every existing file in
+/// `paths`, collecting all errors without silently swallowing failures.
+pub fn delete_files_after_extract(
+    paths: &[std::path::PathBuf],
+    mode: crate::preferences::PostExtractDelete,
+) -> Result<(), String> {
+    use crate::preferences::PostExtractDelete;
+    match mode {
+        PostExtractDelete::None => Ok(()),
+        PostExtractDelete::Permanent => {
+            let mut errors = Vec::new();
+            for p in paths {
+                if let Err(err) = std::fs::remove_file(p) {
+                    if err.kind() != std::io::ErrorKind::NotFound {
+                        errors.push(format!("{}: {err}", p.display()));
+                    }
+                }
+            }
+            if errors.is_empty() {
+                Ok(())
+            } else {
+                Err(errors.join("; "))
+            }
+        }
+        PostExtractDelete::Trash => {
+            let existing: Vec<std::path::PathBuf> = paths
+                .iter()
+                .filter(|p| std::fs::symlink_metadata(p).is_ok())
+                .cloned()
+                .collect();
+            if existing.is_empty() {
+                return Ok(());
+            }
+            move_to_trash(&existing)
+        }
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn move_to_trash(paths: &[std::path::PathBuf]) -> Result<(), String> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::UI::Shell::{
+        SHFileOperationW, FOF_ALLOWUNDO, FOF_NOCONFIRMATION, FOF_NOERRORUI, FOF_SILENT, FO_DELETE,
+        SHFILEOPSTRUCTW,
+    };
+
+    let mut double_nul: Vec<u16> = Vec::new();
+    for p in paths {
+        let abs = if p.is_absolute() {
+            p.clone()
+        } else {
+            std::env::current_dir().map_or_else(|_| p.clone(), |cwd| cwd.join(p))
+        };
+        // Strip extended-length `\\?\` prefix if present because SHFileOperationW
+        // can reject verbatim paths when moving to Recycle Bin.
+        let s = abs.to_string_lossy();
+        let cleaned = s.strip_prefix(r"\\?\").unwrap_or(&s);
+        let wide: Vec<u16> = std::ffi::OsStr::new(cleaned)
+            .encode_wide()
+            .map(|u| if u == b'/' as u16 { b'\\' as u16 } else { u })
+            .collect();
+        double_nul.extend_from_slice(&wide);
+        double_nul.push(0);
+    }
+    double_nul.push(0);
+
+    let mut op = SHFILEOPSTRUCTW {
+        hwnd: std::ptr::null_mut(),
+        wFunc: FO_DELETE,
+        pFrom: double_nul.as_ptr(),
+        pTo: std::ptr::null(),
+        fFlags: (FOF_ALLOWUNDO | FOF_NOCONFIRMATION | FOF_NOERRORUI | FOF_SILENT) as u16,
+        fAnyOperationsAborted: 0,
+        hNameMappings: std::ptr::null_mut(),
+        lpszProgressTitle: std::ptr::null(),
+    };
+    let ret = unsafe { SHFileOperationW(&mut op) };
+    if ret != 0 {
+        return Err(format!("SHFileOperationW failed with code {ret}"));
+    }
+    if op.fAnyOperationsAborted != 0 {
+        return Err("Move to Recycle Bin was aborted".to_string());
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "macos")]
+fn move_to_trash(paths: &[std::path::PathBuf]) -> Result<(), String> {
+    use objc2::rc::autoreleasepool;
+    use objc2::runtime::AnyObject;
+    use objc2::{class, msg_send};
+    use objc2_foundation::{NSError, NSString, NSURL};
+
+    let mut errors = Vec::new();
+    for p in paths {
+        let abs = if p.is_absolute() {
+            p.clone()
+        } else {
+            std::env::current_dir().map_or_else(|_| p.clone(), |cwd| cwd.join(p))
+        };
+        let err_msg = autoreleasepool(|_| {
+            let ns_path = NSString::from_str(&abs.to_string_lossy());
+            let url = NSURL::fileURLWithPath(&ns_path);
+            let mut err_ptr: *mut NSError = std::ptr::null_mut();
+            let ok: bool = unsafe {
+                let mgr: *mut AnyObject = msg_send![class!(NSFileManager), defaultManager];
+                msg_send![
+                    mgr,
+                    trashItemAtURL: &*url,
+                    resultingItemURL: std::ptr::null_mut::<*mut NSURL>(),
+                    error: &mut err_ptr
+                ]
+            };
+            if ok {
+                None
+            } else if !err_ptr.is_null() {
+                Some(unsafe { (*err_ptr).localizedDescription().to_string() })
+            } else {
+                Some("unknown error".to_string())
+            }
+        });
+        if let Some(detail) = err_msg {
+            errors.push(format!("{}: {detail}", p.display()));
+        }
+    }
+    if errors.is_empty() {
+        Ok(())
+    } else {
+        Err(errors.join("; "))
+    }
+}
+
+#[cfg(not(any(target_os = "windows", target_os = "macos")))]
+const TRASH_CMD_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+
+#[cfg(not(any(target_os = "windows", target_os = "macos")))]
+fn run_command_status_bounded(
+    program: &str,
+    args: &[&std::ffi::OsStr],
+    timeout: std::time::Duration,
+) -> bool {
+    use std::process::{Command, Stdio};
+
+    let Ok(mut child) = Command::new(program)
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+    else {
+        return false;
+    };
+
+    let start = std::time::Instant::now();
+    loop {
+        match child.try_wait() {
+            Ok(Some(st)) => return st.success(),
+            Ok(None) => {
+                if start.elapsed() >= timeout {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return false;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(15));
+            }
+            Err(_) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return false;
+            }
+        }
+    }
+}
+
+#[cfg(not(any(target_os = "windows", target_os = "macos")))]
+fn move_to_trash(paths: &[std::path::PathBuf]) -> Result<(), String> {
+    use std::ffi::OsStr;
+
+    let mut errors = Vec::new();
+    for p in paths {
+        let abs = if p.is_absolute() {
+            p.clone()
+        } else {
+            std::env::current_dir().map_or_else(|_| p.clone(), |cwd| cwd.join(p))
+        };
+        let abs_os = abs.as_os_str();
+        // 1. Prefer `gio trash` (GLib/GVFS, standard on GNOME/GTK/most desktops).
+        if run_command_status_bounded(
+            "gio",
+            &[OsStr::new("trash"), OsStr::new("--"), abs_os],
+            TRASH_CMD_TIMEOUT,
+        ) {
+            continue;
+        }
+        // 2. Try KDE `kioclient5` / `kioclient`.
+        let kde_ok = ["kioclient5", "kioclient"].iter().any(|bin| {
+            run_command_status_bounded(
+                bin,
+                &[OsStr::new("move"), abs_os, OsStr::new("trash:/")],
+                TRASH_CMD_TIMEOUT,
+            )
+        });
+        if kde_ok {
+            continue;
+        }
+        // 3. FreeDesktop Trash spec fallback (`$XDG_DATA_HOME/Trash` or `~/.local/share/Trash`).
+        if let Err(err) = freedesktop_trash_fallback(&abs) {
+            errors.push(format!("{}: {err}", p.display()));
+        }
+    }
+    if errors.is_empty() {
+        Ok(())
+    } else {
+        Err(errors.join("; "))
+    }
+}
+
+#[cfg(not(any(target_os = "windows", target_os = "macos")))]
+fn percent_encode_trash_path(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for b in raw.bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'/' | b'-' | b'_' | b'.' | b'~') {
+            out.push(b as char);
+        } else {
+            out.push_str(&format!("%{b:02X}"));
+        }
+    }
+    out
+}
+
+#[cfg(not(any(target_os = "windows", target_os = "macos")))]
+fn format_utc_trash_timestamp() -> String {
+    let secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0);
+    let days = secs.div_euclid(86_400);
+    let rem = secs.rem_euclid(86_400);
+    let hour = rem / 3600;
+    let minute = (rem % 3600) / 60;
+    let second = rem % 60;
+    // Howard Hinnant's civil-from-days algorithm (Gregorian calendar).
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146_096) / 365;
+    let y = (yoe as i64) + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let y = y + i64::from(m <= 2);
+    format!("{y:04}-{m:02}-{d:02}T{hour:02}:{minute:02}:{second:02}")
+}
+
+#[cfg(not(any(target_os = "windows", target_os = "macos")))]
+fn freedesktop_trash_fallback(abs: &Path) -> Result<(), String> {
+    use std::io::Write;
+
+    let data_home = std::env::var_os("XDG_DATA_HOME")
+        .map(std::path::PathBuf::from)
+        .filter(|p| p.is_absolute())
+        .or_else(|| std::env::var_os("HOME").map(|h| std::path::PathBuf::from(h).join(".local/share")))
+        .ok_or_else(|| "cannot locate XDG_DATA_HOME or HOME for Trash".to_string())?;
+    let trash_root = data_home.join("Trash");
+    let files_dir = trash_root.join("files");
+    let info_dir = trash_root.join("info");
+    std::fs::create_dir_all(&files_dir).map_err(|e| e.to_string())?;
+    std::fs::create_dir_all(&info_dir).map_err(|e| e.to_string())?;
+
+    let base_name = abs
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .ok_or_else(|| "path has no file name".to_string())?;
+    let (stem, ext) = match base_name.rsplit_once('.') {
+        Some((s, e)) if !s.is_empty() => (s, Some(e)),
+        _ => (base_name.as_str(), None),
+    };
+
+    let date_str = format_utc_trash_timestamp();
+    let encoded_path = percent_encode_trash_path(&abs.to_string_lossy());
+    let info_body = format!("[Trash Info]\nPath={encoded_path}\nDeletionDate={date_str}\n");
+
+    let mut chosen_name = None;
+    let mut chosen_info = None;
+    for n in 0..=10000usize {
+        let cand_name = if n == 0 {
+            base_name.clone()
+        } else if let Some(ext) = ext {
+            format!("{stem}.{n}.{ext}")
+        } else {
+            format!("{stem}.{n}")
+        };
+        let info_path = info_dir.join(format!("{cand_name}.trashinfo"));
+        let dst_path = files_dir.join(&cand_name);
+        if dst_path.symlink_metadata().is_ok() {
+            continue;
+        }
+        match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&info_path)
+        {
+            Ok(mut f) => {
+                if let Err(err) = f.write_all(info_body.as_bytes()) {
+                    let _ = std::fs::remove_file(&info_path);
+                    return Err(err.to_string());
+                }
+                chosen_name = Some(dst_path);
+                chosen_info = Some(info_path);
+                break;
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(err) => return Err(err.to_string()),
+        }
+    }
+
+    let (dst_path, info_path) = match (chosen_name, chosen_info) {
+        (Some(d), Some(i)) => (d, i),
+        _ => return Err("could not allocate unique Trash entry name".to_string()),
+    };
+
+    if let Err(rename_err) = std::fs::rename(abs, &dst_path) {
+        // Cross-filesystem move fallback: copy then delete original.
+        if let Err(copy_err) = std::fs::copy(abs, &dst_path) {
+            let _ = std::fs::remove_file(&dst_path);
+            let _ = std::fs::remove_file(&info_path);
+            return Err(format!("rename failed ({rename_err}), copy failed ({copy_err})"));
+        }
+        if let Err(rm_err) = std::fs::remove_file(abs) {
+            let _ = std::fs::remove_file(&dst_path);
+            let _ = std::fs::remove_file(&info_path);
+            return Err(rm_err.to_string());
+        }
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     #[test]
@@ -808,5 +1164,123 @@ mod tests {
             super::read_command_stdout_bounded("sh", &["-c", "printf 'secret'"], timeout, 64),
             super::ClipboardCmdResult::Text(ref s) if s.as_str() == "secret"
         ));
+    }
+
+    #[test]
+    fn post_extract_delete_guards_require_all_conditions() {
+        use crate::preferences::PostExtractDelete;
+        let clean = ziplark_core::ExtractReport {
+            files_written: 1,
+            dirs_created: 0,
+            bytes_written: 10,
+            dest: std::path::PathBuf::from("out"),
+            failed: Vec::new(),
+            partial: Vec::new(),
+            nested_extracted: 0,
+            nested_skipped: Vec::new(),
+        };
+        assert!(!super::can_delete_source_after_extract(
+            PostExtractDelete::None,
+            true,
+            false,
+            &clean,
+            false
+        ));
+        assert!(super::can_delete_source_after_extract(
+            PostExtractDelete::Trash,
+            true,
+            false,
+            &clean,
+            false
+        ));
+        assert!(super::can_delete_source_after_extract(
+            PostExtractDelete::Permanent,
+            true,
+            false,
+            &clean,
+            false
+        ));
+        // Partial extract (`include` non-empty)
+        assert!(!super::can_delete_source_after_extract(
+            PostExtractDelete::Permanent,
+            false,
+            false,
+            &clean,
+            false
+        ));
+        // Cancelled
+        assert!(!super::can_delete_source_after_extract(
+            PostExtractDelete::Permanent,
+            true,
+            true,
+            &clean,
+            false
+        ));
+        // Nested preview session
+        assert!(!super::can_delete_source_after_extract(
+            PostExtractDelete::Permanent,
+            true,
+            false,
+            &clean,
+            true
+        ));
+        // Failed entry
+        let mut failed = clean.clone();
+        failed.failed.push("bad.txt: crc".into());
+        assert!(!super::can_delete_source_after_extract(
+            PostExtractDelete::Permanent,
+            true,
+            false,
+            &failed,
+            false
+        ));
+        // Partial entry
+        let mut partial = clean.clone();
+        partial.partial.push("half.txt".into());
+        assert!(!super::can_delete_source_after_extract(
+            PostExtractDelete::Permanent,
+            true,
+            false,
+            &partial,
+            false
+        ));
+        // Nested archive skipped
+        let mut skipped = clean;
+        skipped.nested_skipped.push("inner.zip: skipped".into());
+        assert!(!super::can_delete_source_after_extract(
+            PostExtractDelete::Permanent,
+            true,
+            false,
+            &skipped,
+            false
+        ));
+    }
+
+    #[test]
+    fn delete_files_after_extract_none_and_permanent_volumes() {
+        use crate::preferences::PostExtractDelete;
+        let dir = tempfile::tempdir().unwrap();
+        let single = dir.path().join("a.zip");
+        std::fs::write(&single, b"1").unwrap();
+
+        super::delete_files_after_extract(std::slice::from_ref(&single), PostExtractDelete::None)
+            .unwrap();
+        assert!(single.exists());
+
+        super::delete_files_after_extract(
+            std::slice::from_ref(&single),
+            PostExtractDelete::Permanent,
+        )
+        .unwrap();
+        assert!(!single.exists());
+
+        let v1 = dir.path().join("multi.7z.001");
+        let v2 = dir.path().join("multi.7z.002");
+        std::fs::write(&v1, b"1").unwrap();
+        std::fs::write(&v2, b"2").unwrap();
+        let (_primary, vols) = ziplark_core::archive_volume_files(&v2);
+        assert_eq!(vols.len(), 2);
+        super::delete_files_after_extract(&vols, PostExtractDelete::Permanent).unwrap();
+        assert!(!v1.exists() && !v2.exists());
     }
 }

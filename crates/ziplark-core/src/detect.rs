@@ -2,6 +2,92 @@ use crate::model::Format;
 use std::io::Read;
 use std::path::Path;
 
+/// Detect an archive's format strictly by magic bytes (without falling back to
+/// the file extension alone). Compressed streams that share a magic header
+/// (`gz`/`bz2`/`xz`/`zst`/`lz4`) still use the extension to distinguish plain
+/// streams from `.tar.*` / `.cpio.*` wrappers.
+pub fn detect_magic(path: &Path) -> Option<Format> {
+    let mut magic = [0u8; 512];
+    let n = read_magic(path, &mut magic).unwrap_or(0);
+    let head = &magic[..n];
+
+    if head.starts_with(b"PK\x03\x04")
+        || head.starts_with(b"PK\x05\x06")
+        || head.starts_with(b"PK\x07\x08")
+        || head.starts_with(b"PK\x01\x02")
+    {
+        return Some(Format::Zip);
+    }
+    if head.starts_with(b"7z\xBC\xAF\x27\x1C") {
+        return Some(Format::SevenZ);
+    }
+    if head.starts_with(b"Rar!\x1A\x07\x00") || head.starts_with(b"Rar!\x1A\x07\x01\x00") {
+        return Some(Format::Rar);
+    }
+
+    let raw_lname = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .map(|s| s.to_ascii_lowercase())
+        .unwrap_or_default();
+    let lname = strip_split_suffix(&raw_lname);
+
+    if head.starts_with(b"\x1F\x8B") {
+        if lname.ends_with(".cpio.gz") || lname.ends_with(".cpgz") {
+            return Some(Format::Cpio);
+        }
+        return Some(if is_tar_name(lname, "gz") {
+            Format::TarGz
+        } else {
+            Format::Gz
+        });
+    }
+    if head.starts_with(b"BZh") {
+        if lname.ends_with(".cpio.bz2") {
+            return Some(Format::Cpio);
+        }
+        return Some(if is_tar_name(lname, "bz2") {
+            Format::TarBz2
+        } else {
+            Format::Bz2
+        });
+    }
+    if head.starts_with(b"\xFD7zXZ\x00") {
+        if lname.ends_with(".cpio.xz") {
+            return Some(Format::Cpio);
+        }
+        return Some(if is_tar_name(lname, "xz") {
+            Format::TarXz
+        } else {
+            Format::Xz
+        });
+    }
+    if head.starts_with(b"\x28\xB5\x2F\xFD") {
+        if lname.ends_with(".cpio.zst") {
+            return Some(Format::Cpio);
+        }
+        return Some(if is_tar_name(lname, "zst") {
+            Format::TarZst
+        } else {
+            Format::Zst
+        });
+    }
+    if head.starts_with(b"\x04\x22\x4D\x18") {
+        if lname.ends_with(".cpio.lz4") {
+            return Some(Format::Cpio);
+        }
+        return Some(if is_tar_name(lname, "lz4") {
+            Format::TarLz4
+        } else {
+            Format::Lz4
+        });
+    }
+    if head.len() > 262 && &head[257..262] == b"ustar" {
+        return Some(Format::Tar);
+    }
+    None
+}
+
 /// Detect an archive's format. Magic bytes are authoritative; we fall back to
 /// the file extension only when the header is ambiguous (e.g. distinguishing a
 /// plain `.gz` from a `.tar.gz`, which share the gzip magic).

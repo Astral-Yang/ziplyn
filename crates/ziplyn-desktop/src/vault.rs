@@ -1102,6 +1102,10 @@ impl PasswordVault {
         &self.saved
     }
 
+    pub fn last_matched_secret(&self) -> Option<&Zeroizing<String>> {
+        self.last_matched.as_ref()
+    }
+
     /// Add a password to the in-memory session layer (deduplicated and sorted by frequency).
     pub fn add_session(&mut self, pw: &str) {
         if pw.is_empty() || pw.chars().count() > MAX_PASSWORD_CHARS {

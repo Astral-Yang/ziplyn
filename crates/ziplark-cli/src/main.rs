@@ -6,13 +6,15 @@
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
+use std::sync::atomic::AtomicBool;
 use ziplark_core::{
-    add, convert, create, detect, detect_by_extension, diff, extract, grep, hash, list,
-    parse_byte_size, read_entry, remove, rename, resolve_presets, shell, test, ArchiveInfo,
-    ConvertOptions, CreateFilter, CreateOptions, DiffOptions, DiffStatus, ExtractOptions, Format,
-    GrepOptions, HashAlgorithm, HashOptions, Level, ListOptions, MatchMode, Progress, ReadOptions,
-    RemoveOptions, RenameOptions, DEFAULT_GREP_MAX_FILE_SIZE, DEFAULT_GREP_MAX_MATCHES,
-    DEFAULT_READ_MAX_BYTES,
+    add, convert, create, detect, detect_by_extension, diff, extract,
+    extract_recursive_with_cancel, grep, hash, list, parse_byte_size, read_entry, remove, rename,
+    resolve_presets, shell, test, ArchiveInfo, ConvertOptions, CreateFilter, CreateOptions,
+    DiffOptions, DiffStatus, ExtractOptions, Format, GrepOptions, HashAlgorithm, HashOptions,
+    Level, ListOptions, MatchMode, Progress, ReadOptions, RecursiveOptions, RemoveOptions,
+    RenameOptions, DEFAULT_GREP_MAX_FILE_SIZE, DEFAULT_GREP_MAX_MATCHES, DEFAULT_READ_MAX_BYTES,
+    MAX_RECURSIVE_DEPTH,
 };
 
 mod shell_integration;
@@ -52,6 +54,10 @@ COMMON OPTIONS:
         --overwrite       Overwrite existing files when extracting
         --smart           Smart anti-tarbomb folder (wrap loose files into <stem>/,
                           avoid double-wrapping a single root folder)
+        --recursive       Recursively extract nested pure archives (zip/7z/rar/tar.*)
+        --no-recursive    Disable recursive extraction (default for CLI)
+        --max-depth <N>   Max nesting depth for --recursive (default: 5)
+        --keep-nested     Keep inner nested archives after --recursive extraction
         --include <PAT>   Only entries matching PAT (repeatable). A pattern with
                           * or ? is a glob over the whole path; otherwise it is
                           matched as a substring
@@ -153,6 +159,9 @@ struct Parsed {
     output: Option<String>,
     overwrite: bool,
     smart: bool,
+    recursive: bool,
+    max_depth: Option<usize>,
+    keep_nested: bool,
     ignore_case: bool,
     include: Vec<String>,
     exclude: Vec<String>,
@@ -196,6 +205,16 @@ fn parse(args: &[String]) -> anyhow::Result<Parsed> {
             "-i" | "--ignore-case" => p.ignore_case = true,
             "--overwrite" | "-f" => p.overwrite = true,
             "--smart" | "-s" => p.smart = true,
+            "--recursive" | "-r" => p.recursive = true,
+            "--no-recursive" => p.recursive = false,
+            "--keep-nested" => p.keep_nested = true,
+            "--max-depth" => {
+                let v = next(args, &mut i, "--max-depth")?;
+                p.max_depth = Some(
+                    v.parse::<usize>()
+                        .map_err(|_| anyhow::anyhow!("invalid --max-depth '{v}'"))?,
+                );
+            }
             "--include" => p.include.push(next(args, &mut i, "--include")?),
             "--exclude" => p.exclude.push(next(args, &mut i, "--exclude")?),
             "--gitignore" => p.gitignore = true,
@@ -335,7 +354,22 @@ fn cmd_extract(args: &[String]) -> anyhow::Result<ExitCode> {
         limits: ziplark_core::ExtractLimits::default(),
     };
     let mut pr = progress_printer();
-    let report = extract(&path, &opts, Some(&mut pr))?;
+    let report = if p.recursive {
+        let rec = RecursiveOptions {
+            max_depth: p.max_depth.unwrap_or(MAX_RECURSIVE_DEPTH),
+            delete_nested: !p.keep_nested,
+        };
+        extract_recursive_with_cancel(
+            Path::new(&path),
+            &opts,
+            &rec,
+            Some(&mut pr),
+            &AtomicBool::new(false),
+            None,
+        )?
+    } else {
+        extract(&path, &opts, Some(&mut pr))?
+    };
     if json {
         println!("{}", serde_json::to_string_pretty(&report)?);
     } else {
@@ -346,6 +380,15 @@ fn cmd_extract(args: &[String]) -> anyhow::Result<ExitCode> {
             report.bytes_written,
             report.dest.display()
         );
+        if report.nested_extracted > 0 {
+            println!("{} nested archive(s) extracted", report.nested_extracted);
+        }
+        if !report.nested_skipped.is_empty() {
+            println!("{} nested archive(s) skipped:", report.nested_skipped.len());
+            for s in &report.nested_skipped {
+                println!("  {s}");
+            }
+        }
         if !report.failed.is_empty() {
             println!("{} entries could not be extracted:", report.failed.len());
             for f in &report.failed {
