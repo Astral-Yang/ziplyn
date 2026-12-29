@@ -1944,9 +1944,8 @@ pub(crate) fn make_nested_password_resolver(
             auto_tried_count = 0;
         }
 
-        let already_tried = |pw: &str, tried: &[Zeroizing<String>]| {
-            tried.iter().any(|t| t.as_str() == pw)
-        };
+        let already_tried =
+            |pw: &str, tried: &[Zeroizing<String>]| tried.iter().any(|t| t.as_str() == pw);
 
         let try_candidate = |secret: &Zeroizing<String>,
                              saved_id: Option<u64>,
@@ -2897,10 +2896,11 @@ mod tests {
             ],
         };
         let mut calls = 0;
-        let out3: CandidateRunOutcome<()> = run_with_candidates(9, plan3, &cancel, &skip, &tx, &None, |_| {
-            calls += 1;
-            Err(Error::ResourceLimit("zip bomb".into()))
-        });
+        let out3: CandidateRunOutcome<()> =
+            run_with_candidates(9, plan3, &cancel, &skip, &tx, &None, |_| {
+                calls += 1;
+                Err(Error::ResourceLimit("zip bomb".into()))
+            });
         assert_eq!(calls, 1);
         assert!(matches!(
             out3,
@@ -3146,7 +3146,10 @@ mod tests {
                 Some("saved-after".into()),
             ]
         );
-        assert!(matches!(out3, CandidateRunOutcome::Ok(99, Some((_, Some(3), false)))));
+        assert!(matches!(
+            out3,
+            CandidateRunOutcome::Ok(99, Some((_, Some(3), false)))
+        ));
 
         // 4. Leading match unlocks archive -> clipboard MUST NOT be read.
         let reads4 = AtomicUsize::new(0);
@@ -3181,7 +3184,10 @@ mod tests {
             },
         );
         assert_eq!(reads4.load(Ordering::Relaxed), 0);
-        assert!(matches!(out4, CandidateRunOutcome::Ok(123, Some((_, Some(1), false)))));
+        assert!(matches!(
+            out4,
+            CandidateRunOutcome::Ok(123, Some((_, Some(1), false)))
+        ));
     }
 
     #[test]
@@ -3494,7 +3500,11 @@ mod tests {
         let inner = dir.path().join("inner.zip");
         let outer = dir.path().join("outer.zip");
         make_enc_zip(&inner, &[("in.txt", b"inner-ok".to_vec())], "pw-inner");
-        make_enc_zip(&outer, &[("inner.zip", fs::read(&inner).unwrap())], "pw-outer");
+        make_enc_zip(
+            &outer,
+            &[("inner.zip", fs::read(&inner).unwrap())],
+            "pw-outer",
+        );
 
         let mut app = crate::app::ZiplynApp::new(None);
         app.preferences.recursive_extract = true;

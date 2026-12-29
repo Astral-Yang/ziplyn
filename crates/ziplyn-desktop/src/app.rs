@@ -1022,8 +1022,7 @@ impl ZiplynApp {
             try_none_first: explicit.is_none() && !force_saved,
             is_auto_try,
             try_clipboard,
-            clipboard_label: try_clipboard
-                .then(|| self.t("vault_clipboard_label").to_string()),
+            clipboard_label: try_clipboard.then(|| self.t("vault_clipboard_label").to_string()),
             leading_priority_count,
             candidates,
         }
@@ -1982,16 +1981,19 @@ impl ZiplynApp {
         req.recursive = self.preferences.recursive_extract;
         let is_full_extract = req.include.is_empty();
         let source = req.archive.clone();
-        let is_nested_session = self.archive.as_ref().is_some_and(|a| {
-            a.nested_session.is_some()
-                && a.info.path == source
-        });
+        let is_nested_session = self
+            .archive
+            .as_ref()
+            .is_some_and(|a| a.nested_session.is_some() && a.info.path == source);
         let delete_mode = self.preferences.delete_archive_after_extract;
         self.last_extract_req = Some(req.clone());
         self.last_retry_context = Some(PasswordRetry::Extract(req.clone()));
         self.prepare_password_plan(req.password.as_deref());
-        let nested_cfg =
-            crate::task::NestedPasswordConfig::from_vault(&self.vault, &self.preferences, self.lang);
+        let nested_cfg = crate::task::NestedPasswordConfig::from_vault(
+            &self.vault,
+            &self.preferences,
+            self.lang,
+        );
         self.runner.set_nested_password_config(nested_cfg);
         let task = self.runner.spawn_extract(req);
         self.pending_extract_ctx = Some((
@@ -2024,8 +2026,11 @@ impl ZiplynApp {
             keep_broken,
         });
         self.prepare_password_plan(password.as_deref());
-        let nested_cfg =
-            crate::task::NestedPasswordConfig::from_vault(&self.vault, &self.preferences, self.lang);
+        let nested_cfg = crate::task::NestedPasswordConfig::from_vault(
+            &self.vault,
+            &self.preferences,
+            self.lang,
+        );
         self.runner.set_nested_password_config(nested_cfg);
         let task = self
             .runner
@@ -2649,10 +2654,7 @@ impl ZiplynApp {
                             report.nested_skipped.len()
                         ));
                     } else {
-                        summary.push_str(&format!(
-                            ", {} nested kept",
-                            report.nested_skipped.len()
-                        ));
+                        summary.push_str(&format!(", {} nested kept", report.nested_skipped.len()));
                     }
                 }
                 self.push_toast(
@@ -3016,8 +3018,7 @@ impl ZiplynApp {
                 let zh = self.lang == Lang::ZhCn;
                 match result {
                     Ok(()) => {
-                        let (_primary, vols) =
-                            ziplark_core::volumes::archive_volume_files(&source);
+                        let (_primary, vols) = ziplark_core::volumes::archive_volume_files(&source);
                         let is_open_archive = self.archive.as_ref().is_some_and(|a| {
                             a.nested_session.is_none()
                                 && (a.info.path == source || vols.contains(&a.info.path))
@@ -3044,9 +3045,7 @@ impl ZiplynApp {
                             self.push_toast(
                                 ToastKind::Success,
                                 msg,
-                                source
-                                    .file_name()
-                                    .map(|n| n.to_string_lossy().into_owned()),
+                                source.file_name().map(|n| n.to_string_lossy().into_owned()),
                             );
                         }
                     }
@@ -3546,10 +3545,11 @@ impl ZiplynApp {
                     inputs: inputs.clone(),
                     filter: filter.clone(),
                 });
-                self.active_task = Some(
-                    self.runner
-                        .spawn_add(archive, format, inputs, Some(pw), filter),
-                );
+                self.active_task =
+                    Some(
+                        self.runner
+                            .spawn_add(archive, format, inputs, Some(pw), filter),
+                    );
             }
             PasswordRetry::Remove { archive, entries } => {
                 self.last_retry_context = Some(PasswordRetry::Remove {
@@ -4180,7 +4180,10 @@ mod tests {
             from_clipboard: true,
         });
         assert_eq!(a_sess.vault.session_len(), 1);
-        assert_eq!(a_sess.vault.session_entries()[0].secret.as_str(), "clip-sess");
+        assert_eq!(
+            a_sess.vault.session_entries()[0].secret.as_str(),
+            "clip-sess"
+        );
         assert_eq!(a_sess.vault.session_entries()[0].use_count, 1);
 
         // Permanent mode when vault cannot persist falls back to session cleanly.

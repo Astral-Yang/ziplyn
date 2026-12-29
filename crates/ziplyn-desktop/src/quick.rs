@@ -1081,8 +1081,7 @@ impl Quick {
                 }
                 self.output = Some(output);
                 if self.index + 1 >= self.paths.len() {
-                    self.options.success = self.failures.is_empty()
-                        && !was_cancelling;
+                    self.options.success = self.failures.is_empty() && !was_cancelling;
                     self.finished = Some(
                         if zh {
                             "已完成 · 100%"
@@ -3166,11 +3165,7 @@ mod tests {
         });
         assert!(q_once.vault.is_empty());
         assert_eq!(
-            q_once
-                .pw_state
-                .batch_once_pw
-                .as_ref()
-                .map(|z| z.as_str()),
+            q_once.pw_state.batch_once_pw.as_ref().map(|z| z.as_str()),
             Some("clip-once-q")
         );
 
@@ -3252,8 +3247,14 @@ mod tests {
         .unwrap();
         assert_eq!(rep.nested_extracted, 1);
         assert!(existing_zip.exists(), "existing.zip must NOT be deleted");
-        assert!(!dir.path().join("keep.txt").exists(), "existing.zip must NOT be extracted");
+        assert!(
+            !dir.path().join("keep.txt").exists(),
+            "existing.zip must NOT be extracted"
+        );
         assert!(!dir.path().join("inner_tmp.zip").exists());
-        assert_eq!(std::fs::read_to_string(dir.path().join("ok.txt")).unwrap(), "new content");
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("ok.txt")).unwrap(),
+            "new content"
+        );
     }
 }

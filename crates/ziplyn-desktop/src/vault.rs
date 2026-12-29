@@ -1213,7 +1213,11 @@ impl PasswordVault {
             self.last_matched = Some(Zeroizing::new(secret.to_string()));
         }
         let now = unix_now();
-        if let Some(sess) = self.session.iter_mut().find(|e| e.secret.as_str() == secret) {
+        if let Some(sess) = self
+            .session
+            .iter_mut()
+            .find(|e| e.secret.as_str() == secret)
+        {
             sess.use_count = sess.use_count.saturating_add(1);
             sess.last_used_at = Some(now);
             sort_session_entries(&mut self.session);
@@ -2459,12 +2463,21 @@ mod tests {
         // Hitting `low` (use_count 1 -> 2) must NOT blindly force it to index 0 ahead of `high` (5).
         let hit = vault.record_match("low", Some(1));
         assert_eq!(hit, Some(1));
-        assert_eq!(vault.saved[0].id, 2, "high (5x) must remain before low (2x)");
-        assert_eq!(vault.saved[1].id, 1, "low (2x, fresh last_used_at) beats older 2x");
+        assert_eq!(
+            vault.saved[0].id, 2,
+            "high (5x) must remain before low (2x)"
+        );
+        assert_eq!(
+            vault.saved[1].id, 1,
+            "low (2x, fresh last_used_at) beats older 2x"
+        );
         assert_eq!(vault.saved[2].id, 4);
         assert_eq!(vault.saved[3].id, 3);
         // `last_matched` still caches `low` for batch short-circuit.
-        assert_eq!(vault.last_matched.as_deref().map(String::as_str), Some("low"));
+        assert_eq!(
+            vault.last_matched.as_deref().map(String::as_str),
+            Some("low")
+        );
 
         // Pinning `mid-old` (id 3) places it ahead of `high` (5x) despite lower use_count.
         vault.apply_local_set_pinned(3, true);
@@ -2661,7 +2674,13 @@ mod tests {
         assert_eq!(v2.saved_entries()[0].id, id1);
         assert!(v2.saved_entries()[0].pinned);
         v2.set_saved_pinned(id1, false).unwrap();
-        assert!(!v2.saved_entries().iter().find(|e| e.id == id1).unwrap().pinned);
+        assert!(
+            !v2.saved_entries()
+                .iter()
+                .find(|e| e.id == id1)
+                .unwrap()
+                .pinned
+        );
 
         // Corrupt file must fail closed and back up on reset under exclusive lock.
         fs::write(&path, b"corrupt-bytes-1").unwrap();

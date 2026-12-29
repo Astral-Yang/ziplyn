@@ -528,15 +528,18 @@ mod tests {
 
         let out_dir = dir.path().join("out");
         let mut req = request(vec![proj], out_dir.clone());
-        let mut filter = ziplark_core::CreateFilter::new()
-            .with_preset(ziplark_core::ExcludePreset::Frontend);
+        let mut filter =
+            ziplark_core::CreateFilter::new().with_preset(ziplark_core::ExcludePreset::Frontend);
         filter.extend_excludes(vec!["*.log".into()]);
         req.filter = filter;
 
         let report = execute(req, 9, &AtomicBool::new(false), |_| {}).unwrap();
         assert!(report.success(), "{report:?}");
-        let info = ziplark_core::list(&report.completed[0].output, &ziplark_core::ListOptions::default())
-            .unwrap();
+        let info = ziplark_core::list(
+            &report.completed[0].output,
+            &ziplark_core::ListOptions::default(),
+        )
+        .unwrap();
         let names: Vec<String> = info.entries.into_iter().map(|e| e.path).collect();
         assert_eq!(names, vec!["project/src/main.rs"]);
     }

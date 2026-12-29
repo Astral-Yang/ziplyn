@@ -3432,7 +3432,9 @@ mod association_tests {
             SettingsHost { app, opened: false },
         );
         h.frame();
-        assert!(h.find(Role::Switch, "遇到加密压缩包时自动尝试剪贴板内容").is_some());
+        assert!(h
+            .find(Role::Switch, "遇到加密压缩包时自动尝试剪贴板内容")
+            .is_some());
         assert!(h.find(Role::Label, "密码保存行为").is_some());
 
         // Toggle clipboard auto-try off.
@@ -3460,8 +3462,10 @@ mod association_tests {
 
         let mut app = ZiplynApp::default();
         app.lang = Lang::En;
-        app.vault.apply_local_add_saved("low-use", Some("Low".into()), true);
-        app.vault.apply_local_add_saved("high-use", Some("High".into()), true);
+        app.vault
+            .apply_local_add_saved("low-use", Some("Low".into()), true);
+        app.vault
+            .apply_local_add_saved("high-use", Some("High".into()), true);
         app.vault.record_match("high-use", None);
         app.vault.record_match("high-use", None);
         let low_id = app
@@ -3478,12 +3482,16 @@ mod association_tests {
             VaultHost { app, opened: false },
         );
         h.frame();
-        assert!(h.find(Role::Button, &format!("Pin saved password {low_id}")).is_some());
+        assert!(h
+            .find(Role::Button, &format!("Pin saved password {low_id}"))
+            .is_some());
         // Simulate pin/unpin locally (no disk vault path in memory-only mode).
         h.app.app.vault.apply_local_set_pinned(low_id, true);
         h.frame();
         assert_eq!(h.app.app.vault.saved_entries()[0].id, low_id);
-        assert!(h.find(Role::Button, &format!("Unpin saved password {low_id}")).is_some());
+        assert!(h
+            .find(Role::Button, &format!("Unpin saved password {low_id}"))
+            .is_some());
     }
 
     #[cfg(windows)]

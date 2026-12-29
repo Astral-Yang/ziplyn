@@ -948,7 +948,9 @@ fn freedesktop_trash_fallback(abs: &Path) -> Result<(), String> {
     let data_home = std::env::var_os("XDG_DATA_HOME")
         .map(std::path::PathBuf::from)
         .filter(|p| p.is_absolute())
-        .or_else(|| std::env::var_os("HOME").map(|h| std::path::PathBuf::from(h).join(".local/share")))
+        .or_else(|| {
+            std::env::var_os("HOME").map(|h| std::path::PathBuf::from(h).join(".local/share"))
+        })
         .ok_or_else(|| "cannot locate XDG_DATA_HOME or HOME for Trash".to_string())?;
     let trash_root = data_home.join("Trash");
     let files_dir = trash_root.join("files");
@@ -1013,7 +1015,9 @@ fn freedesktop_trash_fallback(abs: &Path) -> Result<(), String> {
         if let Err(copy_err) = std::fs::copy(abs, &dst_path) {
             let _ = std::fs::remove_file(&dst_path);
             let _ = std::fs::remove_file(&info_path);
-            return Err(format!("rename failed ({rename_err}), copy failed ({copy_err})"));
+            return Err(format!(
+                "rename failed ({rename_err}), copy failed ({copy_err})"
+            ));
         }
         if let Err(rm_err) = std::fs::remove_file(abs) {
             let _ = std::fs::remove_file(&dst_path);
@@ -1118,10 +1122,7 @@ mod tests {
         assert_eq!(to_strs("\r\nS3cr3t!\r\n"), vec!["S3cr3t!"]);
 
         // Leading/trailing spaces produce stripped raw text first, then trimmed deduplicated second.
-        assert_eq!(
-            to_strs("  S3cr3t! \r\n"),
-            vec!["  S3cr3t! ", "S3cr3t!"]
-        );
+        assert_eq!(to_strs("  S3cr3t! \r\n"), vec!["  S3cr3t! ", "S3cr3t!"]);
         assert_eq!(to_strs("\tpass\t\n"), vec!["\tpass\t", "pass"]);
 
         // Multi-byte UTF-8 within byte & char limits works cleanly.

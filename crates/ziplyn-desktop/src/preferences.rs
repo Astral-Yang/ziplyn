@@ -673,7 +673,7 @@ mod tests {
                 "exclude_ide":false,
                 "custom_excludes":" *.log , *.tmp，build/ ; cache；\n  dist/  \r\n"
             }}}"#
-            .as_bytes(),
+                .as_bytes(),
         );
         let cf = &prefs.settings.compression_filter;
         assert!(cf.respect_gitignore);
