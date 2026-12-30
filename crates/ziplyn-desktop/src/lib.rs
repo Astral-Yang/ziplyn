@@ -4,6 +4,7 @@
 #[cfg_attr(not(test), deny(clippy::disallowed_methods))]
 pub mod app;
 pub mod compression;
+mod config_dir;
 #[cfg_attr(not(test), deny(clippy::disallowed_methods))]
 pub mod desktop;
 mod external;

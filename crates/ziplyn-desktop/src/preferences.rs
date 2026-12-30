@@ -192,21 +192,7 @@ pub struct Preferences {
 }
 
 fn path() -> io::Result<PathBuf> {
-    let env = |key| {
-        std::env::var_os(key)
-            .map(PathBuf::from)
-            .filter(|p| p.is_absolute())
-    };
-    #[cfg(windows)]
-    let base = env("APPDATA");
-    #[cfg(target_os = "macos")]
-    let base = env("HOME").map(|p| p.join("Library/Application Support"));
-    #[cfg(not(any(windows, target_os = "macos")))]
-    let base = env("XDG_CONFIG_HOME").or_else(|| env("HOME").map(|p| p.join(".config")));
-    Ok(base
-        .ok_or_else(|| io::Error::other("Missing user configuration directory"))?
-        .join("ziplyn")
-        .join("preferences.json"))
+    Ok(crate::config_dir::config_dir()?.join("preferences.json"))
 }
 impl Preferences {
     pub fn load() -> Self {
@@ -219,22 +205,7 @@ impl Preferences {
     }
 
     fn load_from(file: &Path) -> io::Result<Self> {
-        let lock_path = file.with_extension("lock");
-        let lock = if file.parent().is_some_and(Path::exists) {
-            Some(
-                fs::File::options()
-                    .create(true)
-                    .truncate(false)
-                    .read(true)
-                    .write(true)
-                    .open(&lock_path)?,
-            )
-        } else {
-            None
-        };
-        if let Some(ref f) = lock {
-            f.lock_shared()?;
-        }
+        let _lock = crate::config_dir::acquire_shared_lock_for_read(file)?;
         match fs::read(file) {
             Ok(bytes) => Ok(Self::parse(&bytes)),
             Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(Self::parse(b"")),
@@ -791,5 +762,105 @@ mod tests {
         let merged = Preferences::parse(&fs::read(&file).unwrap());
         assert_eq!(merged.settings.custom_split_size, "250M");
         assert!(merged.settings.auto_close_progress);
+    }
+
+    #[test]
+    fn portable_preferences_round_trip_and_lock_file() {
+        let exe = tempfile::tempdir().unwrap();
+        let user = tempfile::tempdir().unwrap();
+        let user_root = user.path().to_path_buf();
+        fs::write(exe.path().join("portable"), b"").unwrap();
+
+        let dir = crate::config_dir::resolve_config_dir(Some(exe.path()), true, move |key| {
+            matches!(key, "APPDATA" | "XDG_CONFIG_HOME" | "HOME")
+                .then(|| user_root.as_os_str().to_os_string())
+        })
+        .unwrap();
+        let file = dir.join("preferences.json");
+        assert_eq!(file, exe.path().join("data").join("preferences.json"));
+
+        // Reading before any write returns defaults without creating data/.
+        let initial = Preferences::load_from(&file).unwrap();
+        assert!(!dir.exists());
+
+        let mut updated = initial.clone();
+        updated.appearance = Appearance::Dark;
+        updated.settings.auto_close_progress = true;
+        save_changes(&file, initial, updated.clone()).unwrap();
+
+        assert!(file.is_file());
+        assert!(dir.join("preferences.lock").is_file());
+        assert!(!user.path().join("ziplyn").exists());
+        assert_eq!(Preferences::load_from(&file).unwrap(), updated);
+    }
+
+    #[test]
+    fn readonly_lock_file_allows_read_and_blocks_write() {
+        #[cfg(unix)]
+        if crate::config_dir::is_unix_root() {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("preferences.json");
+        let lock_path = file.with_extension("lock");
+
+        let initial = Preferences::parse(b"{}");
+        let mut saved = initial.clone();
+        saved.appearance = Appearance::Dark;
+        saved.settings.auto_close_progress = true;
+        saved.save(&file).unwrap();
+        fs::write(&lock_path, b"").unwrap();
+        let mut perms = fs::metadata(&lock_path).unwrap().permissions();
+        perms.set_readonly(true);
+        fs::set_permissions(&lock_path, perms).unwrap();
+        let _guard = crate::config_dir::RestoreWritable(lock_path);
+
+        let loaded = Preferences::load_from(&file).unwrap();
+        assert_eq!(loaded, saved);
+
+        let mut modified = loaded.clone();
+        modified.appearance = Appearance::Light;
+        assert!(
+            save_changes(&file, loaded, modified).is_err(),
+            "write path must still fail when lock file is read-only"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn readonly_dir_allows_read_without_creating_lock_and_blocks_write() {
+        use std::os::unix::fs::PermissionsExt;
+        if crate::config_dir::is_unix_root() {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("preferences.json");
+        let lock_path = file.with_extension("lock");
+
+        let mut saved = Preferences::parse(b"{}");
+        saved.appearance = Appearance::Dark;
+        saved.settings.open_after_extract = false;
+        saved.save(&file).unwrap();
+        assert!(!lock_path.exists());
+
+        struct RestoreDir(PathBuf);
+        impl Drop for RestoreDir {
+            fn drop(&mut self) {
+                let _ = fs::set_permissions(&self.0, fs::Permissions::from_mode(0o755));
+            }
+        }
+        fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o555)).unwrap();
+        let _guard = RestoreDir(dir.path().to_path_buf());
+
+        let loaded = Preferences::load_from(&file).unwrap();
+        assert_eq!(loaded, saved);
+        assert!(!lock_path.exists());
+
+        let mut modified = loaded.clone();
+        modified.appearance = Appearance::Light;
+        assert!(
+            save_changes(&file, loaded, modified).is_err(),
+            "write path must fail in read-only directory"
+        );
     }
 }

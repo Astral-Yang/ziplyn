@@ -297,13 +297,14 @@ jobs:
                     target\x86_64-pc-windows-msvc\release\ziplark.exe,
                     target\x86_64-pc-windows-msvc\release\ziplark-mcp.exe,
                     LICENSE, NOTICE, THIRD_PARTY_LICENSES.md, README.md $stage
+          New-Item -ItemType File -Path (Join-Path $stage 'portable') -Force | Out-Null
           $portableZip = "dist\Ziplyn-$ver-windows-x64-portable.zip"
           Compress-Archive -Path $stage -DestinationPath $portableZip -Force
           Remove-Item -Recurse -Force $stage
           Add-Type -AssemblyName System.IO.Compression.FileSystem
           $z = [IO.Compression.ZipFile]::OpenRead((Resolve-Path $portableZip).Path)
           try {
-            foreach ($required in 'ziplyn_shell_ext.dll', 'LICENSE', 'NOTICE', 'THIRD_PARTY_LICENSES.md') {
+            foreach ($required in 'ziplyn_shell_ext.dll', 'portable', 'LICENSE', 'NOTICE', 'THIRD_PARTY_LICENSES.md') {
               if ($required -notin $z.Entries.Name) {
                 throw "Portable ZIP is missing $required"
               }

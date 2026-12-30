@@ -567,7 +567,13 @@ impl VaultWorker {
                         let backend = known_backend
                             .filter(|b| !matches!(b, VaultBackendStatus::Initializing))
                             .unwrap_or_else(probe_backend);
-                        let path = known_path.or_else(|| default_vault_path().ok());
+                        let (path, path_err) = match known_path {
+                            Some(p) => (Some(p), None),
+                            None => match default_vault_path() {
+                                Ok(p) => (Some(p), None),
+                                Err(e) => (None, Some(e.to_string())),
+                            },
+                        };
                         match (&backend, &path) {
                             (VaultBackendStatus::Available(_), Some(p)) => {
                                 match load_locked_payload(p) {
@@ -592,7 +598,9 @@ impl VaultWorker {
                             (VaultBackendStatus::Available(_), None) => {
                                 send(VaultEvent::Initialized {
                                     backend: VaultBackendStatus::Unavailable(
-                                        "Missing user configuration directory".to_string(),
+                                        path_err.unwrap_or_else(|| {
+                                            "Missing user configuration directory".to_string()
+                                        }),
                                     ),
                                     path: None,
                                     saved: None,
@@ -1500,21 +1508,7 @@ fn unique_backup_path(path: &Path) -> PathBuf {
 }
 
 pub fn default_vault_path() -> io::Result<PathBuf> {
-    let env = |key| {
-        std::env::var_os(key)
-            .map(PathBuf::from)
-            .filter(|p| p.is_absolute())
-    };
-    #[cfg(windows)]
-    let base = env("APPDATA");
-    #[cfg(target_os = "macos")]
-    let base = env("HOME").map(|p| p.join("Library/Application Support"));
-    #[cfg(not(any(windows, target_os = "macos")))]
-    let base = env("XDG_CONFIG_HOME").or_else(|| env("HOME").map(|p| p.join(".config")));
-    Ok(base
-        .ok_or_else(|| io::Error::other("Missing user configuration directory"))?
-        .join("ziplyn")
-        .join("passwords.vault"))
+    Ok(crate::config_dir::config_dir()?.join("passwords.vault"))
 }
 
 // ────────── Locked atomic file persistence ──────────
@@ -1532,15 +1526,8 @@ fn open_lock(path: &Path) -> io::Result<fs::File> {
 }
 
 fn load_locked_payload(path: &Path) -> Result<(PayloadV1, Option<FileStamp>), String> {
-    let lock = if path.parent().is_some_and(Path::exists) {
-        Some(open_lock(path).map_err(|e| format!("Vault lock error: {e}"))?)
-    } else {
-        None
-    };
-    if let Some(ref f) = lock {
-        f.lock_shared()
-            .map_err(|e| format!("Vault lock error: {e}"))?;
-    }
+    let _lock = crate::config_dir::acquire_shared_lock_for_read(path)
+        .map_err(|e| format!("Vault lock error: {e}"))?;
     let payload = load_payload_unlocked(path)?;
     Ok((payload, read_file_stamp(path)))
 }
@@ -2700,5 +2687,107 @@ mod tests {
         assert_ne!(bak1, bak2);
         assert_eq!(fs::read(&bak1).unwrap(), b"corrupt-bytes-1");
         assert_eq!(fs::read(&bak2).unwrap(), b"corrupt-bytes-2");
+    }
+
+    #[test]
+    fn readonly_lock_file_allows_vault_read_and_blocks_write() {
+        #[cfg(unix)]
+        if crate::config_dir::is_unix_root() {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("passwords.vault");
+        let lock_path = path.with_extension("lock");
+
+        #[cfg(target_os = "windows")]
+        {
+            let mut v1 = PasswordVault::load_from_path(path.clone(), probe_backend());
+            v1.add_saved("ReadonlyVaultSecret!", Some("USB".to_string()))
+                .unwrap();
+        }
+        #[cfg(not(target_os = "windows"))]
+        fs::write(&lock_path, b"").unwrap();
+
+        let mut perms = fs::metadata(&lock_path).unwrap().permissions();
+        perms.set_readonly(true);
+        fs::set_permissions(&lock_path, perms).unwrap();
+        let _guard = crate::config_dir::RestoreWritable(lock_path);
+
+        #[cfg(target_os = "windows")]
+        {
+            let mut v2 = PasswordVault::load_from_path(path.clone(), probe_backend());
+            assert!(
+                v2.load_error().is_none(),
+                "expected read-only lock to still allow reading vault: {:?}",
+                v2.load_error()
+            );
+            assert_eq!(v2.saved_len(), 1);
+            assert_eq!(
+                v2.saved_entries()[0].secret.as_str(),
+                "ReadonlyVaultSecret!"
+            );
+            assert!(
+                v2.add_saved("ShouldFail", None).is_err(),
+                "write path must fail when vault lock is read-only"
+            );
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            let (payload, _) = load_locked_payload(&path).unwrap();
+            assert!(payload.entries.is_empty());
+            let err = mutate_locked(&path, |_| Ok(()))
+                .err()
+                .expect("expected write lock error");
+            assert!(
+                err.starts_with("Vault lock error:"),
+                "expected write lock error, got {err}"
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn readonly_dir_allows_vault_read_without_creating_lock_and_blocks_write() {
+        use std::os::unix::fs::PermissionsExt;
+        if crate::config_dir::is_unix_root() {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("passwords.vault");
+        let lock_path = path.with_extension("lock");
+
+        struct RestoreDir(PathBuf);
+        impl Drop for RestoreDir {
+            fn drop(&mut self) {
+                let _ = fs::set_permissions(&self.0, fs::Permissions::from_mode(0o755));
+            }
+        }
+        fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o555)).unwrap();
+        let _guard = RestoreDir(dir.path().to_path_buf());
+
+        let (payload, _) = load_locked_payload(&path).unwrap();
+        assert!(payload.entries.is_empty());
+        assert!(!lock_path.exists());
+
+        let err = mutate_locked(&path, |_| Ok(()))
+            .err()
+            .expect("expected write lock error");
+        assert!(
+            err.starts_with("Vault lock error:"),
+            "expected write lock error, got {err}"
+        );
+
+        // Also confirm an existing vault file gets past lock acquisition without creating `.lock`.
+        fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o755)).unwrap();
+        fs::write(&path, b"existing-vault-bytes").unwrap();
+        fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o555)).unwrap();
+        let read_err = load_locked_payload(&path)
+            .err()
+            .expect("expected decrypt failure after bypassing lock");
+        assert!(
+            !read_err.starts_with("Vault lock error:"),
+            "expected read to bypass lock failure in 0o555 dir, got {read_err}"
+        );
+        assert!(!lock_path.exists());
     }
 }

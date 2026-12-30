@@ -72,6 +72,13 @@
 - 个人版请直接启动安装或卸载程序，避免选择“以管理员身份运行”。如果电脑上已有两个范围的 EXE 安装，可选择要升级的那一份，默认升级当前用户版。若提示计算机级注册冲突，请联系管理员检查原安装，安装器会保留指向其他版本的注册。
 - “已注册”表示检测到了配置。若菜单未出现，请查看设置页的策略提示。关闭 UAC 后，以管理员权限运行的资源管理器可能忽略用户级 COM 注册。建议恢复 UAC 并重启，或改用所有用户版。请勿将用户目录中的 DLL 注册到 HKLM。个人版卸载不会移除手动添加的计算机级注册。
 
+### Windows 便携版
+
+- 便携版 ZIP（`Ziplyn-<版本>-windows-x64-portable.zip`）在可执行文件同级内置空的 `portable` 标记文件。检测到普通 `portable` 文件时，Ziplyn 会将配置（`preferences.json`）与密码本（`passwords.vault`）统一保存在同级 `data/` 目录中，不写入宿主用户目录（`%APPDATA%\ziplyn\`）。
+- 升级时解压覆盖程序文件不会覆盖已有 `data/` 目录；删除 `portable` 文件可切换回标准用户配置目录。
+- 便携模式仅在非 MSIX、非计算机级（`AllUsers`）安装下生效。若 `portable` 或 `data` 为符号链接 / Windows Reparse Point，或 `data` 已存在但并非目录，Ziplyn 会直接报错拒绝，不会静默回退到用户目录。外部打开 / 拖出暂存目录仍使用本机缓存（`%LOCALAPPDATA%\Ziplyn\External`）。
+- **跨机提示**：Windows 密码本底层使用系统 **DPAPI** 加密，绑定当前计算机与当前 Windows 账户，随 U 盘带到其他电脑时无法跨机解密。换机后需重新解锁/重建密码本（程序在重置时会自动备份原文件，不会静默损毁）。
+
 ## 命令行工具与 MCP 服务端
 
 Ziplyn 同时包含基于 `ziplark-core` 构建的完整 CLI（`ziplark`）与 MCP 服务端（`ziplark-mcp`）：

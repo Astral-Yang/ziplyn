@@ -72,6 +72,13 @@ A fast, minimal, cross-platform native desktop archive manager built in pure Rus
 - Start personal setup or removal normally, without **Run as administrator**. If both EXE installation scopes already exist, choose which copy to upgrade. The default is your personal copy. If setup reports a conflicting machine registration, ask an administrator to review the existing installation. Setup preserves registrations pointing to another copy.
 - “Registered” confirms configuration only. Check the settings page for policy warnings if the menu is missing. With UAC disabled, Explorer running as administrator can ignore per-user COM registrations. Restore UAC and restart Windows or use the all-users installer option. Avoid registering DLLs from a user profile in HKLM. Per-user removal leaves manual machine registrations untouched.
 
+### Windows portable edition
+
+- The portable ZIP (`Ziplyn-<version>-windows-x64-portable.zip`) includes an empty `portable` marker file next to the executable. When a regular `portable` file is present, Ziplyn stores preferences (`preferences.json`) and the password vault (`passwords.vault`) in the sibling `data/` directory instead of the host user profile (`%APPDATA%\ziplyn\`).
+- Extracting a newer release over the folder does not overwrite an existing `data/` directory. Delete the `portable` file to switch back to the standard per-user configuration directory.
+- Portable mode is disabled for MSIX and machine-wide (`AllUsers`) installs. If `portable` or `data` is a symlink / Windows reparse point, or if `data` already exists as a non-directory, Ziplyn fails closed with an error rather than silently falling back to the user profile. External open / drag-out staging continues to use the local cache directory (`%LOCALAPPDATA%\Ziplyn\External`).
+- **Cross-machine note**: On Windows, the password vault is encrypted with **DPAPI** bound to the current machine and Windows user account, so it cannot be decrypted when moved to another PC on a USB drive. After moving machines, you will need to re-unlock or reset the vault (resetting automatically backs up the original file instead of silently discarding it).
+
 ## CLI & MCP Server
 
 Ziplyn ships the full CLI (`ziplark`) and MCP server (`ziplark-mcp`) built atop `ziplark-core`:
