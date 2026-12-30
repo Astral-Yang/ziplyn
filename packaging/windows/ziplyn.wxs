@@ -1,5 +1,6 @@
-<!-- Ziplyn WiX v4 MSI manifest (zero WebView2 / zero VC++ redistributable).
-     Build with: wix build -arch x64 packaging\windows\ziplyn.wxs -d Version=1.0.0 -d BinPath=target\x86_64-pc-windows-msvc\release\ziplyn.exe -o dist\Ziplyn-1.0.0-x64.msi -->
+<!-- Ziplyn WiX v4/v5 MSI manifest (zero WebView2 / zero VC++ redistributable).
+     Requires WixToolset.UI.wixext.
+     Build with: wix build -arch x64 -ext WixToolset.UI.wixext/5.0.2 packaging\windows\ziplyn.wxs -d Version=1.0.0 -d BinPath=target\x86_64-pc-windows-msvc\release\ziplyn.exe -o dist\Ziplyn-1.0.0-x64.msi -->
 <Wix xmlns="http://wixtoolset.org/schemas/v4/wxs">
   <Package Name="Ziplyn"
            Manufacturer="Ziplyn"
@@ -19,9 +20,84 @@
       <Directory Id="ZiplynMenuDir" Name="Ziplyn" />
     </StandardDirectory>
 
+    <!-- RememberProperty: read previously installed directory from HKCU. -->
+    <Property Id="INSTALLFOLDER" Secure="yes" />
+    <Property Id="CMDLINE_INSTALLFOLDER" Secure="yes" />
+    <Property Id="SAVED_INSTALLFOLDER" Secure="yes">
+      <RegistrySearch Id="FindSavedInstallFolder"
+                      Root="HKCU"
+                      Key="Software\Ziplyn"
+                      Name="InstallLocation"
+                      Type="raw" />
+    </Property>
+
+    <Property Id="WIXUI_INSTALLDIR" Value="INSTALLFOLDER" />
+    <Property Id="ARPNOMODIFY" Value="1" />
+
+    <!-- Minimal WixUI_InstallDir-style flow skipping LicenseAgreementDlg:
+         WelcomeDlg -> InstallDirDlg -> VerifyReadyDlg -> ProgressDlg -> ExitDialog -->
+    <UI Id="ZiplynUI">
+      <TextStyle Id="WixUI_Font_Normal" FaceName="Tahoma" Size="8" />
+      <TextStyle Id="WixUI_Font_Bigger" FaceName="Tahoma" Size="12" />
+      <TextStyle Id="WixUI_Font_Title" FaceName="Tahoma" Size="9" Bold="yes" />
+
+      <Property Id="DefaultUIFont" Value="WixUI_Font_Normal" />
+      <Property Id="WixUI_Mode" Value="InstallDir" />
+
+      <DialogRef Id="BrowseDlg" />
+      <DialogRef Id="DiskCostDlg" />
+      <DialogRef Id="ErrorDlg" />
+      <DialogRef Id="ExitDialog" />
+      <DialogRef Id="FatalError" />
+      <DialogRef Id="FilesInUse" />
+      <DialogRef Id="InvalidDirDlg" />
+      <DialogRef Id="MsiRMFilesInUse" />
+      <DialogRef Id="PrepareDlg" />
+      <DialogRef Id="ProgressDlg" />
+      <DialogRef Id="ResumeDlg" />
+      <DialogRef Id="UserExit" />
+      <DialogRef Id="WelcomeDlg" />
+      <DialogRef Id="InstallDirDlg" />
+      <DialogRef Id="VerifyReadyDlg" />
+      <DialogRef Id="MaintenanceWelcomeDlg" />
+      <DialogRef Id="MaintenanceTypeDlg" />
+
+      <Publish Dialog="BrowseDlg" Control="OK" Event="DoAction" Value="WixUIValidatePath_X64" Order="3" Condition="NOT WIXUI_DONTVALIDATEPATH" />
+      <Publish Dialog="BrowseDlg" Control="OK" Event="SpawnDialog" Value="InvalidDirDlg" Order="4" Condition="NOT WIXUI_DONTVALIDATEPATH AND WIXUI_INSTALLDIR_VALID&lt;&gt;&quot;1&quot;" />
+
+      <Publish Dialog="ExitDialog" Control="Finish" Event="EndDialog" Value="Return" Order="999" Condition="1" />
+
+      <Publish Dialog="WelcomeDlg" Control="Next" Event="NewDialog" Value="InstallDirDlg" Condition="NOT Installed" />
+      <Publish Dialog="WelcomeDlg" Control="Next" Event="NewDialog" Value="VerifyReadyDlg" Condition="Installed AND PATCH" />
+
+      <Publish Dialog="InstallDirDlg" Control="Back" Event="NewDialog" Value="WelcomeDlg" />
+      <Publish Dialog="InstallDirDlg" Control="Next" Event="SetTargetPath" Value="[WIXUI_INSTALLDIR]" Order="1" />
+      <Publish Dialog="InstallDirDlg" Control="Next" Event="DoAction" Value="WixUIValidatePath_X64" Order="2" Condition="NOT WIXUI_DONTVALIDATEPATH" />
+      <Publish Dialog="InstallDirDlg" Control="Next" Event="SpawnDialog" Value="InvalidDirDlg" Order="3" Condition="NOT WIXUI_DONTVALIDATEPATH AND WIXUI_INSTALLDIR_VALID&lt;&gt;&quot;1&quot;" />
+      <Publish Dialog="InstallDirDlg" Control="Next" Event="NewDialog" Value="VerifyReadyDlg" Order="4" Condition="WIXUI_DONTVALIDATEPATH OR WIXUI_INSTALLDIR_VALID=&quot;1&quot;" />
+      <Publish Dialog="InstallDirDlg" Control="ChangeFolder" Property="_BrowseProperty" Value="[WIXUI_INSTALLDIR]" Order="1" />
+      <Publish Dialog="InstallDirDlg" Control="ChangeFolder" Event="SpawnDialog" Value="BrowseDlg" Order="2" />
+
+      <Publish Dialog="VerifyReadyDlg" Control="Back" Event="NewDialog" Value="InstallDirDlg" Order="1" Condition="NOT Installed" />
+      <Publish Dialog="VerifyReadyDlg" Control="Back" Event="NewDialog" Value="MaintenanceTypeDlg" Order="2" Condition="Installed AND NOT PATCH" />
+      <Publish Dialog="VerifyReadyDlg" Control="Back" Event="NewDialog" Value="WelcomeDlg" Order="2" Condition="Installed AND PATCH" />
+
+      <Publish Dialog="MaintenanceWelcomeDlg" Control="Next" Event="NewDialog" Value="MaintenanceTypeDlg" />
+      <Publish Dialog="MaintenanceTypeDlg" Control="RepairButton" Event="NewDialog" Value="VerifyReadyDlg" />
+      <Publish Dialog="MaintenanceTypeDlg" Control="RemoveButton" Event="NewDialog" Value="VerifyReadyDlg" />
+      <Publish Dialog="MaintenanceTypeDlg" Control="Back" Event="NewDialog" Value="MaintenanceWelcomeDlg" />
+    </UI>
+    <UIRef Id="WixUI_Common" />
+    <UIRef Id="WixUI_ErrorProgressText" />
+    <CustomActionRef Id="WixUIValidatePath_X64" />
+
     <ComponentGroup Id="ZiplynComponents" Directory="INSTALLFOLDER">
       <Component Id="MainExecutable" Guid="53F5756D-E654-4BC6-B33F-E5B0B88491B8">
         <File Id="ZiplynExe" Source="$(var.BinPath)" KeyPath="yes" />
+      </Component>
+
+      <Component Id="InstallLocationRegistry" Guid="D81A4E3B-6C21-4F75-A93D-0C15F7B4E290">
+        <RegistryValue Root="HKCU" Key="Software\Ziplyn" Name="InstallLocation" Type="string" Value="[INSTALLFOLDER]" KeyPath="yes" />
       </Component>
 
       <?ifdef DllPath ?>
@@ -53,6 +129,14 @@
       <RegistryValue Root="HKCU" Key="Software\Ziplyn" Name="StartMenuShortcut" Type="integer" Value="1" KeyPath="yes" />
     </Component>
 
+    <!-- RememberProperty actions: CLI (or interactive UI choice) always overrides saved registry value. -->
+    <CustomAction Id="SaveCmdLineInstallFolder" Property="CMDLINE_INSTALLFOLDER"
+                  Value="[INSTALLFOLDER]" Execute="immediate" />
+    <CustomAction Id="SetFromSavedInstallFolder" Property="INSTALLFOLDER"
+                  Value="[SAVED_INSTALLFOLDER]" Execute="immediate" />
+    <CustomAction Id="RestoreCmdLineInstallFolder" Property="INSTALLFOLDER"
+                  Value="[CMDLINE_INSTALLFOLDER]" Execute="immediate" />
+
     <!-- Run as the installing user. FileKey must still exist on removal. -->
     <CustomAction Id="RegisterZiplyn" FileRef="ZiplynExe" ExeCommand="--register"
                   Execute="deferred" Impersonate="yes" Return="check" />
@@ -60,7 +144,17 @@
                   Execute="deferred" Impersonate="yes" Return="check" />
     <CustomAction Id="UnregisterZiplynInteractive" FileRef="ZiplynExe" ExeCommand="--unregister-interactive"
                   Execute="deferred" Impersonate="yes" Return="check" />
+
+    <InstallUISequence>
+      <Custom Action="SaveCmdLineInstallFolder" Before="AppSearch" Condition="INSTALLFOLDER" />
+      <Custom Action="SetFromSavedInstallFolder" After="AppSearch" Condition="SAVED_INSTALLFOLDER" />
+      <Custom Action="RestoreCmdLineInstallFolder" After="SetFromSavedInstallFolder" Condition="CMDLINE_INSTALLFOLDER" />
+    </InstallUISequence>
+
     <InstallExecuteSequence>
+      <Custom Action="SaveCmdLineInstallFolder" Before="AppSearch" Condition="INSTALLFOLDER" />
+      <Custom Action="SetFromSavedInstallFolder" After="AppSearch" Condition="SAVED_INSTALLFOLDER" />
+      <Custom Action="RestoreCmdLineInstallFolder" After="SetFromSavedInstallFolder" Condition="CMDLINE_INSTALLFOLDER" />
       <Custom Action="RegisterZiplyn" After="InstallFiles" Condition="NOT Installed AND $MainExecutable=3" />
       <Custom Action="UnregisterZiplyn" Before="RemoveFiles"
               Condition="REMOVE~=&quot;ALL&quot; AND NOT UPGRADINGPRODUCTCODE AND UILevel &lt; 3" />

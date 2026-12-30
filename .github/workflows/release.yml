@@ -312,9 +312,13 @@ jobs:
             $z.Dispose()
           }
 
-          dotnet tool install --global wix --version 5.*
+          dotnet tool install --global wix --version 5.0.2
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          wix extension add -g WixToolset.UI.wixext/5.0.2
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
           $wixArgs = @(
-            'build', '-arch', 'x64', 'packaging\windows\ziplyn.wxs',
+            'build', '-arch', 'x64', '-ext', 'WixToolset.UI.wixext/5.0.2',
+            'packaging\windows\ziplyn.wxs',
             '-d', "Version=$ver",
             '-d', 'BinPath=target\x86_64-pc-windows-msvc\release\ziplyn.exe',
             '-d', 'DllPath=target\x86_64-pc-windows-msvc\release\ziplyn_shell_ext.dll',

@@ -26,9 +26,11 @@ SetCompressor /SOLID lzma
   !define DLL_PATH "..\..\target\x86_64-pc-windows-msvc\release\ziplyn_shell_ext.dll"
 !endif
 
+!define MUI_PAGE_CUSTOMFUNCTION_PRE WelcomePre
 !insertmacro MUI_PAGE_WELCOME
 Page custom ChooseScope SaveScope
 !define MUI_PAGE_CUSTOMFUNCTION_PRE DirectoryPre
+!define MUI_PAGE_CUSTOMFUNCTION_LEAVE DirectoryLeave
 !insertmacro MUI_PAGE_DIRECTORY
 !insertmacro MUI_PAGE_INSTFILES
 !insertmacro MUI_PAGE_FINISH
@@ -52,35 +54,72 @@ Page custom ChooseScope SaveScope
 !macroend
 
 Section "Ziplyn"
+  StrCpy $CreatedMachineDir 0
+  StrCpy $CheckNewMachineDir 0
   ${If} $Scope == "AllUsers"
-    StrCpy $INSTDIR "${MACHINE_DIR}"
-    ; Give the interactive parent a chance to explain conflicts. The elevated
-    ; child always repeats this check against its own 64-bit registry view.
-    Call CheckMachineOwnership
-    IfErrors conflict
     System::Call 'shell32::IsUserAnAdmin() i .r0'
     ${If} $0 != 1
       StrCmp $MachineChild 1 failed
+      StrCmp $HasCustomDir 1 failed
       Call RunMachineSetup
       IfErrors failed
       Goto done
     ${EndIf}
     SetShellVarContext all
-    ; Ignore /D and all user-controlled locations on the privileged path.
-    ReadRegStr $0 HKLM "${ARP}" "InstallLocation"
-    ${If} $0 != ""
-      StrCmp $0 $INSTDIR 0 failed
+    ; Match .onInit: only enter the upgrade branch when a valid existing AllUsers
+    ; directory was found; orphan HKLM\InstallLocation should reinstall cleanly.
+    ${If} $MachineInstalledDir == ""
+      StrCpy $CheckNewMachineDir 1
+    ${EndIf}
+    ; Re-validate on install to cover silent mode and close TOCTOU gaps.
+    Call ValidateInstallPath
+    IfErrors invalid_path
+    Call CheckMachineOwnership
+    IfErrors conflict
+    ${If} $MachineInstalledDir != ""
+      StrCpy $R0 $MachineInstalledDir
+      Call NormalizePath
+      IfErrors invalid_path
+      StrCmp $R0 $INSTDIR 0 failed
       ReadRegStr $0 HKLM "${ARP}" "InstallScope"
       StrCmp $0 "AllUsers" 0 failed
+      StrCpy $R0 $INSTDIR
+      Call CheckNoReparseChain
+      IfErrors invalid_path
       CreateDirectory "$INSTDIR"
+      StrCpy $R0 $INSTDIR
+      Call CheckNoReparseChain
+      IfErrors invalid_path
     ${Else}
-      ; Do not take over a pre-existing, potentially writable folder.
-      System::Call 'kernel32::CreateDirectoryW(w "$INSTDIR", p 0) i.r0'
-      StrCmp $0 0 failed
+      ; Create any missing parent dirs without reparse points, then atomically
+      ; create target dir so we never take over an existing, potentially writable folder.
+      StrCpy $R0 $INSTDIR
+      Call EnsureMachineParents
+      IfErrors failed
+      StrCpy $R0 $INSTDIR
+      System::Call 'kernel32::CreateDirectoryW(w r10, p 0) i.r0'
+      ${If} $0 == 0
+        StrCpy $ErrMsg "$(ErrExistingDir)"
+        System::Call 'kernel32::GetFileAttributesW(w r10) i.r0'
+        StrCmp $0 -1 failed invalid_path
+      ${EndIf}
+      StrCpy $CreatedMachineDir 1
+      System::Call 'kernel32::GetFileAttributesW(w r10) i.r0'
+      ${If} $0 == -1
+        Goto acl_cleanup_failed
+      ${EndIf}
+      IntOp $1 $0 & ${FILE_ATTRIBUTE_REPARSE_POINT}
+      StrCmp $1 0 0 acl_cleanup_failed
+      IntOp $1 $0 & ${FILE_ATTRIBUTE_DIRECTORY}
+      StrCmp $1 0 acl_cleanup_failed
+      StrCpy $R0 $INSTDIR
+      Call CheckNoReparseChain
+      IfErrors acl_cleanup_failed
     ${EndIf}
-    System::Call 'kernel32::GetFileAttributesW(w "$INSTDIR") i.r0'
-    IntOp $0 $0 & 0x400
-    StrCmp $0 0 0 failed
+    ; Lock folder ACL before writing any binary or HKLM registration.
+    StrCpy $R0 $INSTDIR
+    Call SetMachineDirAcl
+    IfErrors acl_cleanup_failed
     ; Persist scope before extraction so a failed first install is repairable.
     ClearErrors
     WriteRegStr HKLM "${ARP}" "InstallLocation" "$INSTDIR"
@@ -88,15 +127,8 @@ Section "Ziplyn"
     IfErrors failed
   ${Else}
     !insertmacro CheckPersonalToken
-    System::Call 'kernel32::GetFullPathNameW(w "$INSTDIR", i ${NSIS_MAX_STRLEN}, w .r0, p 0) i.r1'
-    IntCmp $1 ${NSIS_MAX_STRLEN} failed +1 failed
-    StrCmp $1 0 failed
-    StrCpy $INSTDIR $0
-    StrCmp $INSTDIR "" failed
-    ${GetRoot} "$INSTDIR" $0
-    StrCmp $INSTDIR "$0\" failed
-    StrCmp $INSTDIR "$0" failed
-    StrCmp $INSTDIR "${MACHINE_DIR}" failed
+    Call ValidateInstallPath
+    IfErrors invalid_path
   ${EndIf}
 
   ; Stage both binaries before changing either live file. Explorer can hold
@@ -185,6 +217,20 @@ Section "Ziplyn"
     Goto failed
   conflict:
     MessageBox MB_ICONSTOP "$(Conflict)" /SD IDOK
+    SetErrorLevel 1
+    Abort
+  invalid_path:
+    MessageBox MB_ICONSTOP "$ErrMsg" /SD IDOK
+    SetErrorLevel 1
+    Abort
+  acl_cleanup_failed:
+    ${If} $CreatedMachineDir == 1
+      StrCpy $R0 $INSTDIR
+      System::Call 'kernel32::RemoveDirectoryW(w r10)'
+      StrCpy $CreatedMachineDir 0
+    ${EndIf}
+    StrCmp $ErrMsg "" failed
+    MessageBox MB_ICONSTOP "$ErrMsg" /SD IDOK
     SetErrorLevel 1
     Abort
   failed:
