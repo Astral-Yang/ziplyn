@@ -3,7 +3,7 @@
 //! All `ziplark_core` operations execute on worker threads. Progress updates are
 //! throttled to avoid flooding the UI loop and delivered via `mpsc` + `cpui::Waker`.
 
-use crate::preview::{NestedTempDir, StagedDragDir};
+use crate::preview::{NestedTempDir, StagedClipboardDir, StagedDragDir};
 use crate::tree::ArchiveTree;
 use crate::vault::VaultCandidate;
 use cpui::Waker;
@@ -374,6 +374,7 @@ pub enum TaskKind {
     Hash,
     OpenFile,
     StageDragOut,
+    CopyToClipboard,
 }
 
 impl TaskKind {
@@ -399,6 +400,7 @@ impl TaskKind {
             (TaskKind::OpenFile, crate::i18n::Lang::En) => "Opening file…",
             (TaskKind::OpenFile, crate::i18n::Lang::ZhCn) => "正在打开文件…",
             (TaskKind::StageDragOut, crate::i18n::Lang::En) => "Preparing files for drag-out…",
+            (TaskKind::CopyToClipboard, crate::i18n::Lang::En) => "Copying to clipboard…",
             (TaskKind::Open, crate::i18n::Lang::ZhCn) => "正在打开压缩包…",
             (TaskKind::OpenNested, crate::i18n::Lang::ZhCn) => "正在打开嵌套压缩包…",
             (TaskKind::Extract, crate::i18n::Lang::ZhCn) => "正在解压…",
@@ -413,6 +415,7 @@ impl TaskKind {
             (TaskKind::Diff, crate::i18n::Lang::ZhCn) => "正在对比压缩包…",
             (TaskKind::Hash, crate::i18n::Lang::ZhCn) => "正在计算校验和…",
             (TaskKind::StageDragOut, crate::i18n::Lang::ZhCn) => "正在准备拖出文件…",
+            (TaskKind::CopyToClipboard, crate::i18n::Lang::ZhCn) => "正在复制到剪贴板…",
         }
     }
 }
@@ -675,6 +678,10 @@ pub enum TaskEvent {
         staged: StagedDragDir,
         signature: Vec<String>,
         archive_folder: bool,
+    },
+    ClipboardStaged {
+        id: u64,
+        staged: Arc<StagedClipboardDir>,
     },
     NestedPasswordPrompt {
         id: u64,
@@ -1823,6 +1830,62 @@ impl TaskRunner {
                     tried_count,
                 },
                 CandidateRunOutcome::Err(err) => map_task_error(id, TaskKind::StageDragOut, err),
+            };
+            send_and_wake(&tx, &waker, event);
+        });
+
+        task
+    }
+
+    /// Extract selected entries in the background into an independent RAII staging
+    /// directory (`ziplyn-copy-*`) for publishing to the system file clipboard.
+    pub fn spawn_copy_to_clipboard(
+        &mut self,
+        archive: PathBuf,
+        entries: Vec<String>,
+        password: Option<String>,
+        encoding: Option<String>,
+    ) -> ActiveTask {
+        let (task, cancel, tx, waker) = self.alloc_task(
+            TaskKind::CopyToClipboard,
+            TaskKind::CopyToClipboard.default_label(),
+        );
+        let id = task.id;
+        let skip_auto = Arc::clone(&task.skip_auto_password);
+        let plan = self.take_password_plan(password);
+        let clean_enc = clean_encoding(encoding);
+
+        thread::spawn(move || {
+            let outcome = run_with_candidates(id, plan, &cancel, &skip_auto, &tx, &waker, |pw| {
+                let mut on_progress = make_progress_cb(id, &cancel, &tx, &waker);
+                StagedClipboardDir::extract_entries(
+                    &archive,
+                    &entries,
+                    pw,
+                    clean_enc.clone(),
+                    Some(&mut on_progress),
+                )
+            });
+            let event = match outcome {
+                CandidateRunOutcome::Ok(staged, matched) => {
+                    send_matched(&tx, &waker, id, matched);
+                    TaskEvent::ClipboardStaged {
+                        id,
+                        staged: Arc::new(staged),
+                    }
+                }
+                CandidateRunOutcome::PasswordExhausted {
+                    bad_password,
+                    tried_count,
+                } => TaskEvent::PasswordExhausted {
+                    id,
+                    kind: TaskKind::CopyToClipboard,
+                    bad_password,
+                    tried_count,
+                },
+                CandidateRunOutcome::Err(err) => {
+                    map_task_error(id, TaskKind::CopyToClipboard, err)
+                }
             };
             send_and_wake(&tx, &waker, event);
         });

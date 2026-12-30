@@ -49,6 +49,40 @@ pub fn read_clipboard_password_candidates() -> Vec<Zeroizing<String>> {
         .unwrap_or_default()
 }
 
+/// Whether this platform supports copying staged archive entries to the system
+/// file clipboard for pasting into a file manager.
+pub fn supports_file_clipboard() -> bool {
+    cfg!(all(unix, not(any(target_vendor = "apple", target_os = "android"))))
+}
+
+/// Publish `staged` extracted files/directories to the system file clipboard.
+///
+/// On Linux/BSD desktops, the backend retains `staged` across repeated pastes
+/// until replaced by another copy, overwritten by another app, or released via
+/// [`clear_file_clipboard`] on process exit.
+pub fn copy_files_to_clipboard(
+    staged: std::sync::Arc<crate::preview::StagedClipboardDir>,
+) -> Result<(), String> {
+    #[cfg(all(unix, not(any(target_vendor = "apple", target_os = "android"))))]
+    {
+        crate::linux_clipboard::copy_files_to_clipboard(staged)
+    }
+    #[cfg(not(all(unix, not(any(target_vendor = "apple", target_os = "android")))))]
+    {
+        let _ = staged;
+        Err("File clipboard is not supported on this platform yet.".to_string())
+    }
+}
+
+/// Release any active file clipboard selection and delete its temporary staging
+/// directory. Safe to call unconditionally on process exit.
+pub fn clear_file_clipboard() {
+    #[cfg(all(unix, not(any(target_vendor = "apple", target_os = "android"))))]
+    {
+        crate::linux_clipboard::clear_file_clipboard();
+    }
+}
+
 #[cfg(target_os = "windows")]
 fn read_clipboard_text() -> Option<Zeroizing<String>> {
     use windows_sys::Win32::System::DataExchange::{

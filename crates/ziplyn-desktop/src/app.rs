@@ -507,6 +507,11 @@ pub enum PasswordRetry {
         archive_folder: bool,
         encoding: Option<String>,
     },
+    CopyToClipboard {
+        archive: PathBuf,
+        entries: Vec<String>,
+        encoding: Option<String>,
+    },
 }
 
 /// Loaded archive state in memory (holds optional RAII `NestedTempDir` so temporary
@@ -695,6 +700,7 @@ pub struct ZiplynApp {
     pub(crate) pending_notice: Option<DesktopNotice>,
     pub(crate) want_new_window: Option<Option<PathBuf>>,
     pub(crate) drag_stage: Option<StagedDragOut>,
+    file_clipboard_seq: u64,
     pub(crate) ignored_self_drop: bool,
     pub(crate) last_window_title: String,
     #[cfg(target_os = "windows")]
@@ -837,6 +843,7 @@ impl ZiplynApp {
             pending_notice: None,
             want_new_window: None,
             drag_stage: None,
+            file_clipboard_seq: 0,
             ignored_self_drop: false,
             last_window_title: String::new(),
             #[cfg(target_os = "windows")]
@@ -1619,6 +1626,48 @@ impl ZiplynApp {
         if !entries.is_empty() {
             self.start_background_drag_stage(DragStageKey::Entries(entries));
         }
+    }
+
+    pub fn file_clipboard_seq(&self) -> u64 {
+        self.file_clipboard_seq
+    }
+
+    pub fn start_copy_to_clipboard(&mut self) {
+        if !crate::platform::supports_file_clipboard() {
+            return;
+        }
+        if self.active_task.is_some() {
+            let zh = self.lang == Lang::ZhCn;
+            let msg = if zh {
+                "已有任务正在运行，请稍后再试。"
+            } else {
+                "Another task is in progress; please try again shortly."
+            };
+            self.push_toast(ToastKind::Info, msg, None);
+            return;
+        }
+        let Some(arc) = &self.archive else {
+            return;
+        };
+        let raw_entries = arc.tree.selected_paths();
+        let entries = crate::preview::prune_descendant_paths(&raw_entries);
+        if entries.is_empty() {
+            return;
+        }
+        self.file_clipboard_seq = self.file_clipboard_seq.wrapping_add(1);
+        let path = arc.info.path.clone();
+        let password = arc.password.clone();
+        let encoding = arc.encoding.as_core_param();
+        self.last_retry_context = Some(PasswordRetry::CopyToClipboard {
+            archive: path.clone(),
+            entries: entries.clone(),
+            encoding: encoding.clone(),
+        });
+        self.prepare_password_plan(password.as_deref());
+        self.active_task = Some(
+            self.runner
+                .spawn_copy_to_clipboard(path, entries, password, encoding),
+        );
     }
 
     pub fn nested_depth(&self) -> usize {
@@ -3191,6 +3240,26 @@ impl ZiplynApp {
                 };
                 self.push_toast(ToastKind::Info, msg, None);
             }
+            TaskEvent::ClipboardStaged { id, staged } => {
+                self.clear_active_task(id);
+                self.commit_pending_save_password();
+                let count = staged.files().len();
+                match crate::platform::copy_files_to_clipboard(staged) {
+                    Ok(()) => {
+                        let msg = if count == 1 {
+                            self.t("toast_files_copied_one").to_string()
+                        } else {
+                            self.t("toast_files_copied_many")
+                                .replace("{n}", &count.to_string())
+                        };
+                        self.push_toast(ToastKind::Success, msg, None);
+                    }
+                    Err(err) => {
+                        let title = self.t("toast_files_copy_failed").to_string();
+                        self.push_toast(ToastKind::Error, title, Some(err));
+                    }
+                }
+            }
             TaskEvent::NestedPasswordPrompt {
                 id,
                 display_path,
@@ -3343,12 +3412,14 @@ impl ZiplynApp {
                         (TaskKind::Extract | TaskKind::ExtractHere, true) => "解压已取消。",
                         (TaskKind::Create, true) => "创建压缩包已取消。",
                         (TaskKind::Verify, true) => "校验已取消。",
+                        (TaskKind::CopyToClipboard, true) => "复制已取消。",
                         (_, true) => "操作已取消。",
                         (TaskKind::Extract | TaskKind::ExtractHere, false) => {
                             "Extraction cancelled."
                         }
                         (TaskKind::Create, false) => "Archive creation cancelled.",
                         (TaskKind::Verify, false) => "Verification cancelled.",
+                        (TaskKind::CopyToClipboard, false) => "Copy cancelled.",
                         (_, false) => "Operation cancelled.",
                     };
                     self.push_toast(ToastKind::Info, msg, None);
@@ -3852,6 +3923,23 @@ impl ZiplynApp {
                     archive,
                     entries,
                     archive_folder,
+                    Some(pw),
+                    encoding,
+                ));
+            }
+            PasswordRetry::CopyToClipboard {
+                archive,
+                entries,
+                encoding,
+            } => {
+                self.last_retry_context = Some(PasswordRetry::CopyToClipboard {
+                    archive: archive.clone(),
+                    entries: entries.clone(),
+                    encoding: encoding.clone(),
+                });
+                self.active_task = Some(self.runner.spawn_copy_to_clipboard(
+                    archive,
+                    entries,
                     Some(pw),
                     encoding,
                 ));

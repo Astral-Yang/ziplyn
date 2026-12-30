@@ -1228,3 +1228,121 @@ fn custom_split_validates_in_ui_and_creates_reopenable_volumes() {
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn file_clipboard_copy_button_shortcut_and_search_input_guard() {
+    let dir = make_temp_dir("clip_ui");
+    let archive = dir.join("clip.zip");
+    make_zip(
+        &archive,
+        &[("first.txt", b"hello"), ("second.txt", b"world")],
+    );
+
+    let mut app = ZiplynApp::new(None);
+    app.set_lang(Lang::ZhCn);
+    let mut h = Harness::with(cpui_test::Setup::new().size(1200, 740), app);
+    h.app.open_archive_path(archive.clone());
+    pump_until(&mut h, |a| a.has_archive() && !a.is_busy());
+    h.frame();
+
+    // Select first row -> contextual bar shows Copy button on Linux/BSD.
+    let first_row = h.find(Role::Label, "first.txt").expect("first.txt row");
+    let b = first_row.node.bounds().unwrap();
+    h.click_at((((b.x0 + b.x1) * 0.5) as f32, ((b.y0 + b.y1) * 0.5) as f32));
+    h.frame();
+
+    if ziplyn_desktop::platform::supports_file_clipboard() {
+        let seq_before = h.app.file_clipboard_seq();
+
+        // Click contextual Copy button (note: when inline preview opens, button becomes icon_only
+        // with accessible label "复制").
+        let copy_btns: Vec<_> = h
+            .all(Role::Button)
+            .into_iter()
+            .filter(|e| e.name() == Some("复制"))
+            .collect();
+        assert!(
+            !copy_btns.is_empty(),
+            "expected Copy button in contextual selection bar"
+        );
+        let cb = copy_btns[0].node.bounds().unwrap();
+        h.click_at((
+            ((cb.x0 + cb.x1) * 0.5) as f32,
+            ((cb.y0 + cb.y1) * 0.5) as f32,
+        ));
+        pump_until(&mut h, |a| !a.is_busy());
+        assert_eq!(
+            h.app.file_clipboard_seq(),
+            seq_before + 1,
+            "clicking Copy button must trigger a file copy task"
+        );
+
+        // Trigger Ctrl+C shortcut outside text inputs -> starts copy task (assert on monotonic
+        // sequence + completion state rather than transient `is_busy()` window).
+        h.shortcut(cpui::Shortcut::command('c'));
+        pump_until(&mut h, |a| !a.is_busy());
+        assert_eq!(
+            h.app.file_clipboard_seq(),
+            seq_before + 2,
+            "Ctrl+C outside text inputs must trigger a background file copy task"
+        );
+        h.frame();
+        let saw_copy_toast = h.find(Role::Label, "复制文件到剪贴板失败").is_some()
+            || h.find(Role::Label, "已复制 1 项到剪贴板，可在文件管理器中粘贴")
+                .is_some();
+        assert!(saw_copy_toast, "expected copy result toast after Ctrl+C");
+
+        // Verify independent StagedClipboardDir is NOT tied to selection changes (`drag_stage`).
+        let staged_independent = ziplyn_desktop::preview::StagedClipboardDir::extract_entries(
+            &archive,
+            &["first.txt".into()],
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+        let independent_path = staged_independent.temp_dir().to_path_buf();
+        let second_row = h.find(Role::Label, "second.txt").expect("second.txt row");
+        let sb = second_row.node.bounds().unwrap();
+        h.click_at((
+            ((sb.x0 + sb.x1) * 0.5) as f32,
+            ((sb.y0 + sb.y1) * 0.5) as f32,
+        ));
+        h.frame();
+        assert!(
+            independent_path.exists(),
+            "switching selection must not destroy copied clipboard staging dir"
+        );
+        drop(staged_independent);
+
+        // Focus search filter TextInput and press Ctrl+C -> must NOT start file copy task.
+        let search = h
+            .all(Role::TextInput)
+            .into_iter()
+            .next()
+            .expect("search text input");
+        let tb = search.node.bounds().unwrap();
+        h.click_at((
+            ((tb.x0 + tb.x1) * 0.5) as f32,
+            ((tb.y0 + tb.y1) * 0.5) as f32,
+        ));
+        h.frame();
+        h.type_text("sec");
+        h.frame();
+        let seq_in_search = h.app.file_clipboard_seq();
+        h.shortcut(cpui::Shortcut::command('c'));
+        pump_until(&mut h, |a| !a.is_busy());
+        assert_eq!(
+            h.app.file_clipboard_seq(),
+            seq_in_search,
+            "Ctrl+C inside focused search input must not trigger file copy task"
+        );
+        assert!(
+            h.find(Role::Label, "正在复制到剪贴板…").is_none(),
+            "copy task status must not appear when search input owns Ctrl+C"
+        );
+    }
+
+    ziplyn_desktop::platform::clear_file_clipboard();
+    let _ = fs::remove_dir_all(&dir);
+}

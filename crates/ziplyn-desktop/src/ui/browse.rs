@@ -70,6 +70,20 @@ pub fn render_browse_workspace(app: &mut ZiplynApp, ui: &mut Ui<'_>) {
         render_center_and_right(app, ui, &mut preview_w);
     }
     app.preview_width = preview_w;
+
+    // Handle Ctrl/Cmd+C after both file pane and inline preview have rendered so
+    // any focused text input (e.g. search filter) claims the editing shortcut first.
+    if crate::platform::supports_file_clipboard()
+        && app.active_task.is_none()
+        && !crate::ui::any_modal_open(ui)
+        && app
+            .archive
+            .as_ref()
+            .is_some_and(|a| a.tree.selected_count() > 0)
+        && ui.shortcut_pressed(cpui::Shortcut::command('c'))
+    {
+        app.start_copy_to_clipboard();
+    }
 }
 
 const IMAGE_WHEEL_ZOOM: f32 = 200.0;
@@ -646,6 +660,8 @@ fn render_file_pane(app: &mut ZiplynApp, ui: &mut Ui<'_>) {
     let col_modified = app.t("col_modified");
     let col_size = app.t("col_size");
     let lbl_extract_sel = app.t("btn_extract_sel");
+    let lbl_copy = app.t("btn_copy");
+    let tip_copy_files = app.t("tip_copy_files");
     let lbl_rename = app.t("btn_rename");
     let lbl_remove = app.t("btn_remove");
     let lbl_clear = app.t("btn_clear");
@@ -666,6 +682,7 @@ fn render_file_pane(app: &mut ZiplynApp, ui: &mut Ui<'_>) {
     let mut want_grep_now = false;
     let mut want_salvage = false;
     let mut want_extract_sel = false;
+    let mut want_copy_sel = false;
     let mut drag_dropped_notice = false;
     let mut direct_drag_result: Option<(
         crate::app::DragStageKey,
@@ -888,6 +905,23 @@ fn render_file_pane(app: &mut ZiplynApp, ui: &mut Ui<'_>) {
                         .tooltip(lbl_extract_sel);
                     if extract_btn.clicked() {
                         want_extract_sel = true;
+                    }
+                    if crate::platform::supports_file_clipboard() {
+                        let copy_btn = ui
+                            .button(lbl_copy)
+                            .icon(IconName::Copy)
+                            .outline()
+                            .small()
+                            .disabled(busy)
+                            .tooltip(tip_copy_files);
+                        let copy_btn = if has_inline_preview {
+                            copy_btn.icon_only()
+                        } else {
+                            copy_btn
+                        };
+                        if copy_btn.clicked() {
+                            want_copy_sel = true;
+                        }
                     }
                     if !has_inline_preview {
                         ui.text(if zh {
@@ -1275,6 +1309,8 @@ fn render_file_pane(app: &mut ZiplynApp, ui: &mut Ui<'_>) {
             FILE_DLG_EXTRACT_SEL,
             FileDialog::open_folder().title(app.t("fdlg_extract_sel")),
         );
+    } else if want_copy_sel {
+        app.start_copy_to_clipboard();
     } else if want_rename {
         if let Some(arc) = &app.archive {
             if let Some(first) = arc.tree.selected_paths().into_iter().next() {

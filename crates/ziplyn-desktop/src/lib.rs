@@ -11,6 +11,8 @@ pub mod format;
 pub mod i18n;
 pub mod integration;
 pub mod linux_assoc;
+#[cfg(all(unix, not(any(target_vendor = "apple", target_os = "android"))))]
+pub mod linux_clipboard;
 pub mod macos_assoc;
 pub mod macos_open;
 #[path = "../../ziplyn-shell-ext/src/menu.rs"]

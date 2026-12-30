@@ -487,6 +487,241 @@ impl StagedDragDir {
     }
 }
 
+/// Normalize an archive entry path for ancestor-descendant comparison.
+fn normalize_entry_key(entry: &str) -> String {
+    let s = entry.replace('\\', "/");
+    let mut s = s.as_str();
+    loop {
+        if let Some(rest) = s.strip_prefix("./") {
+            s = rest;
+        } else if let Some(rest) = s.strip_prefix('/') {
+            s = rest;
+        } else {
+            break;
+        }
+    }
+    s.trim_end_matches('/').to_string()
+}
+
+/// Total ordering on normalized relative paths where `/` sorts before all other
+/// bytes so every descendant immediately follows its ancestor in sorted order.
+fn cmp_slash_first(a: &str, b: &str) -> std::cmp::Ordering {
+    for (&ba, &bb) in a.as_bytes().iter().zip(b.as_bytes().iter()) {
+        if ba != bb {
+            let ka = if ba == b'/' { 0u16 } else { u16::from(ba) + 1 };
+            let kb = if bb == b'/' { 0u16 } else { u16::from(bb) + 1 };
+            return ka.cmp(&kb);
+        }
+    }
+    a.len().cmp(&b.len())
+}
+
+/// Prune descendant entries that are already covered by a selected ancestor
+/// directory, preventing duplicate extraction and duplicate paste entries.
+///
+/// Runs in `O(N log N)` time and `O(N)` space (single pass after sorting with
+/// `/` ordered before all other bytes).
+///
+/// Example: `["dir/", "dir/a.txt", "dir/sub/b.txt", "dir2/c.txt", "dir_other/d.txt"]`
+/// becomes `["dir/", "dir2/c.txt", "dir_other/d.txt"]`.
+pub fn prune_descendant_paths(entries: &[String]) -> Vec<String> {
+    let mut items: Vec<(String, bool, &str)> = entries
+        .iter()
+        .filter_map(|raw| {
+            let key = normalize_entry_key(raw);
+            if key.is_empty() {
+                return None;
+            }
+            let is_dir = raw.ends_with('/') || raw.ends_with('\\');
+            Some((key, is_dir, raw.as_str()))
+        })
+        .collect();
+
+    // Sort with `/` before other bytes so every descendant directly follows its ancestor;
+    // prefer trailing-slash directory form on exact normalized ties.
+    items.sort_by(|a, b| cmp_slash_first(&a.0, &b.0).then_with(|| b.1.cmp(&a.1)));
+
+    let mut last_kept: Option<String> = None;
+    let mut out: Vec<String> = Vec::with_capacity(items.len());
+    for (key, _is_dir, raw) in items {
+        if let Some(anc) = last_kept.as_deref() {
+            if key == anc
+                || (key.len() > anc.len()
+                    && key.starts_with(anc)
+                    && key.as_bytes()[anc.len()] == b'/')
+            {
+                continue;
+            }
+        }
+        last_kept = Some(key);
+        out.push(raw.to_string());
+    }
+    out
+}
+
+/// RAII-managed staging directory holding entries extracted in the background for
+/// system file clipboard export. Held by the platform clipboard backend until
+/// replaced by a newer copy, overwritten by another app, or cleared on process exit.
+#[derive(Debug)]
+pub struct StagedClipboardDir {
+    dir: tempfile::TempDir,
+    files: Vec<PathBuf>,
+}
+
+fn make_clipboard_tempdir() -> Result<tempfile::TempDir> {
+    let mut builder = tempfile::Builder::new();
+    builder.prefix("ziplyn-copy-");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        builder.permissions(std::fs::Permissions::from_mode(0o700));
+    }
+    Ok(builder.tempdir()?)
+}
+
+fn is_safe_staged_path(path: &Path, canon_root: &Path) -> bool {
+    let Ok(meta) = path.symlink_metadata() else {
+        return false;
+    };
+    if meta.is_symlink() {
+        return false;
+    }
+    let Ok(canon) = path.canonicalize() else {
+        return false;
+    };
+    canon.starts_with(canon_root)
+}
+
+fn collect_unmatched_staged_paths(
+    cur: &Path,
+    canon_root: &Path,
+    exact_rel: &std::collections::HashSet<String>,
+    exact_ancestors: &std::collections::HashSet<String>,
+    out: &mut Vec<PathBuf>,
+) -> Result<()> {
+    let mut children: Vec<_> = std::fs::read_dir(cur)?.collect::<std::io::Result<_>>()?;
+    children.sort_by_key(|e| e.file_name());
+    for entry in children {
+        let path = entry.path();
+        let Ok(meta) = path.symlink_metadata() else {
+            continue;
+        };
+        if meta.is_symlink() {
+            continue;
+        }
+        let Ok(canon) = path.canonicalize() else {
+            continue;
+        };
+        if !canon.starts_with(canon_root) {
+            continue;
+        }
+        let Ok(rel) = canon.strip_prefix(canon_root) else {
+            continue;
+        };
+        let rel_key = rel.to_string_lossy().replace('\\', "/");
+        if exact_rel.contains(&rel_key) {
+            continue;
+        }
+        if meta.is_dir() && exact_ancestors.contains(&rel_key) {
+            collect_unmatched_staged_paths(&path, canon_root, exact_rel, exact_ancestors, out)?;
+        } else if !out.contains(&path) {
+            out.push(path);
+        }
+    }
+    Ok(())
+}
+
+impl StagedClipboardDir {
+    pub fn extract_entries(
+        archive: &Path,
+        entries: &[String],
+        password: Option<String>,
+        encoding: Option<String>,
+        progress: Option<ProgressFn<'_>>,
+    ) -> Result<Self> {
+        let pruned = prune_descendant_paths(entries);
+        if pruned.is_empty() {
+            return Err(Error::other("no entries selected for clipboard copy"));
+        }
+
+        let dir = make_clipboard_tempdir()?;
+        let canon_root = dir.path().canonicalize()?;
+
+        let opts = ExtractOptions {
+            password: password.filter(|p| !p.is_empty()),
+            dest: dir.path().to_path_buf(),
+            overwrite: true,
+            include: pruned.clone(),
+            match_mode: MatchMode::Exact,
+            keep_broken: false,
+            smart: false,
+            encoding: encoding.filter(|e| !e.is_empty() && !e.eq_ignore_ascii_case("auto")),
+            limits: ExtractLimits::default(),
+        };
+        core_extract(archive, &opts, progress)?;
+
+        let mut files = Vec::new();
+        let mut exact_rel = std::collections::HashSet::new();
+        let mut exact_ancestors = std::collections::HashSet::new();
+        let mut missing_any = false;
+
+        for entry in &pruned {
+            let rel = normalize_entry_key(entry);
+            if rel.is_empty() || rel.split('/').any(|part| part == "..") {
+                missing_any = true;
+                continue;
+            }
+            let p = dir.path().join(&rel);
+            if is_safe_staged_path(&p, &canon_root) {
+                if let Ok(canon) = p.canonicalize() {
+                    if let Ok(rel_canon) = canon.strip_prefix(&canon_root) {
+                        let key = rel_canon.to_string_lossy().replace('\\', "/");
+                        exact_rel.insert(key.clone());
+                        let mut cur = key.as_str();
+                        while let Some((parent, _)) = cur.rsplit_once('/') {
+                            if !exact_ancestors.insert(parent.to_string()) {
+                                break;
+                            }
+                            cur = parent;
+                        }
+                    }
+                }
+                if !files.contains(&p) {
+                    files.push(p);
+                }
+            } else {
+                missing_any = true;
+            }
+        }
+
+        // If ziplark-core sanitized special characters in any entry path, locate the
+        // remaining non-symlink extracted nodes without duplicating exact matches.
+        if missing_any {
+            collect_unmatched_staged_paths(
+                dir.path(),
+                &canon_root,
+                &exact_rel,
+                &exact_ancestors,
+                &mut files,
+            )?;
+        }
+
+        if files.is_empty() {
+            return Err(Error::other("no files were extracted for clipboard copy"));
+        }
+
+        Ok(Self { dir, files })
+    }
+
+    pub fn files(&self) -> &[PathBuf] {
+        &self.files
+    }
+
+    pub fn temp_dir(&self) -> &Path {
+        self.dir.path()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -690,5 +925,194 @@ mod tests {
                 "leftover hoist directory: {name}"
             );
         }
+    }
+
+    #[test]
+    fn prune_descendant_paths_drops_covered_entries_without_false_prefix_match() {
+        let input = vec![
+            "dir/".to_string(),
+            "dir/a.txt".to_string(),
+            "dir/sub/b.txt".to_string(),
+            "dir-extra/a.txt".to_string(),
+            "dir2/c.txt".to_string(),
+            "dir_other/d.txt".to_string(),
+        ];
+        assert_eq!(
+            prune_descendant_paths(&input),
+            vec![
+                "dir/".to_string(),
+                "dir-extra/a.txt".to_string(),
+                "dir2/c.txt".to_string(),
+                "dir_other/d.txt".to_string(),
+            ]
+        );
+
+        // Handles backslashes, leading `./`, duplicates, and prefers trailing slash on ties.
+        let messy = vec![
+            "./alpha/child.txt".to_string(),
+            "alpha".to_string(),
+            "alpha/".to_string(),
+            "alpha\\deep\\x.txt".to_string(),
+            "beta.txt".to_string(),
+            "./beta.txt".to_string(),
+        ];
+        assert_eq!(
+            prune_descendant_paths(&messy),
+            vec!["alpha/".to_string(), "beta.txt".to_string()]
+        );
+        assert!(prune_descendant_paths(&[]).is_empty());
+
+        // 50k+ sibling paths should prune swiftly in O(N log N).
+        let mut many: Vec<String> = (0..50_000).map(|i| format!("item_{i:05}.txt")).collect();
+        many.push("dir/".to_string());
+        many.push("dir/a.txt".to_string());
+        many.push("dir-extra/a.txt".to_string());
+        let pruned = prune_descendant_paths(&many);
+        assert_eq!(pruned.len(), 50_002);
+        assert!(pruned.contains(&"dir/".to_string()));
+        assert!(pruned.contains(&"dir-extra/a.txt".to_string()));
+        assert!(!pruned.contains(&"dir/a.txt".to_string()));
+    }
+
+    #[test]
+    fn staged_clipboard_dir_extracts_single_multi_empty_nested_and_special_chars() {
+        let dir = tempfile::tempdir().unwrap();
+        let archive = dir.path().join("clip_cases.zip");
+        {
+            let mut w = zip::ZipWriter::new(std::fs::File::create(&archive).unwrap());
+            let opts = zip::write::SimpleFileOptions::default();
+            w.add_directory("empty_dir/", opts).unwrap();
+            for (name, body) in [
+                ("single.txt", b"one" as &[u8]),
+                ("folder/a.txt", b"alpha"),
+                ("folder/sub/b.txt", b"beta"),
+                ("中文 空格#1%&?(x).txt", b"special"),
+                ("folder/c?.txt", b"sanitized-maybe"),
+            ] {
+                w.start_file(name, opts).unwrap();
+                w.write_all(body).unwrap();
+            }
+            w.finish().unwrap();
+        }
+
+        // Single file
+        let s1 = StagedClipboardDir::extract_entries(
+            &archive,
+            &["single.txt".into()],
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+        assert_eq!(s1.files().len(), 1);
+        assert_eq!(std::fs::read_to_string(&s1.files()[0]).unwrap(), "one");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(s1.temp_dir()).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o700);
+        }
+        assert!(s1
+            .temp_dir()
+            .file_name()
+            .unwrap()
+            .to_string_lossy()
+            .starts_with("ziplyn-copy-"));
+        let p1 = s1.temp_dir().to_path_buf();
+        drop(s1);
+        assert!(!p1.exists(), "StagedClipboardDir must remove temp dir on Drop");
+
+        // Multi-file + empty dir + ancestor/descendant pruning + special chars
+        let s2 = StagedClipboardDir::extract_entries(
+            &archive,
+            &[
+                "empty_dir/".into(),
+                "folder/".into(),
+                "folder/a.txt".into(),
+                "folder/sub/b.txt".into(),
+                "中文 空格#1%&?(x).txt".into(),
+            ],
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+        assert_eq!(s2.files().len(), 3);
+        assert!(s2.temp_dir().join("empty_dir").is_dir());
+        assert!(s2.temp_dir().join("folder/a.txt").is_file());
+        assert!(s2.temp_dir().join("folder/sub/b.txt").is_file());
+        assert_eq!(
+            std::fs::read_to_string(s2.temp_dir().join("中文 空格#1%&?(x).txt")).unwrap(),
+            "special"
+        );
+
+        // Selecting both normal and sanitized-char siblings must not duplicate or lose either.
+        let s3 = StagedClipboardDir::extract_entries(
+            &archive,
+            &["folder/a.txt".into(), "folder/c?.txt".into()],
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+        assert_eq!(s3.files().len(), 2);
+        let mut contents: Vec<String> = s3
+            .files()
+            .iter()
+            .map(|p| std::fs::read_to_string(p).unwrap())
+            .collect();
+        contents.sort();
+        assert_eq!(contents, vec!["alpha", "sanitized-maybe"]);
+
+        // Empty selection rejected
+        assert!(StagedClipboardDir::extract_entries(&archive, &[], None, None, None).is_err());
+    }
+
+    #[test]
+    fn staged_clipboard_dir_respects_archive_password() {
+        let dir = tempfile::tempdir().unwrap();
+        let plain = dir.path().join("secret.txt");
+        std::fs::write(&plain, b"classified").unwrap();
+        let archive = dir.path().join("enc_clip.zip");
+        ziplark_core::create(
+            &archive,
+            &[plain],
+            &ziplark_core::CreateOptions {
+                format: ziplark_core::Format::Zip,
+                level: ziplark_core::Level::Store,
+                password: Some("pw-ok-42".into()),
+                split_size: None,
+                filter: ziplark_core::CreateFilter::default(),
+            },
+            None,
+        )
+        .unwrap();
+
+        assert!(matches!(
+            StagedClipboardDir::extract_entries(&archive, &["secret.txt".into()], None, None, None),
+            Err(Error::PasswordRequired | Error::BadPassword)
+        ));
+        assert!(matches!(
+            StagedClipboardDir::extract_entries(
+                &archive,
+                &["secret.txt".into()],
+                Some("wrong".into()),
+                None,
+                None,
+            ),
+            Err(Error::PasswordRequired | Error::BadPassword)
+        ));
+        let ok = StagedClipboardDir::extract_entries(
+            &archive,
+            &["secret.txt".into()],
+            Some("pw-ok-42".into()),
+            None,
+            None,
+        )
+        .unwrap();
+        assert_eq!(
+            std::fs::read_to_string(&ok.files()[0]).unwrap(),
+            "classified"
+        );
     }
 }

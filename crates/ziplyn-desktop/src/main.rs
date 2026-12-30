@@ -136,10 +136,12 @@ fn main() -> Result<(), cpui::Error> {
     let desktop = ZiplynDesktop::from_launch(command, single_instance);
     let appearance = desktop.window_app(cpui::Window::MAIN).unwrap().appearance();
     ziplyn_desktop::macos_open::install_before_run();
-    cpui::run(
+    let res = cpui::run(
         main_window_options(initial_title).appearance(appearance),
         desktop,
-    )
+    );
+    ziplyn_desktop::platform::clear_file_clipboard();
+    res
 }
 
 #[cfg(windows)]

@@ -733,6 +733,7 @@ impl App for ZiplynDesktop {
         }
 
         if app.windows().is_empty() && !app.reopened() && self.pending_open_windows.is_empty() {
+            crate::platform::clear_file_clipboard();
             if let Some(n) = &self.notifications {
                 n.clear();
             }
