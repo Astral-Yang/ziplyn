@@ -1091,3 +1091,140 @@ fn password_dialog_pick_saved_selects_fills_and_unlocks() {
     assert!(h.find(Role::Button, "解锁").is_none());
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn custom_split_validates_in_ui_and_creates_reopenable_volumes() {
+    use ziplyn_desktop::app::{CreateLevel, SplitPreset, SplitUnit};
+
+    let dir = make_temp_dir("custom_split");
+    let src_file = dir.join("blob.bin");
+    let mut data = Vec::with_capacity(180_000);
+    let mut rng = 0x517c_c1b7u32;
+    for _ in 0..180_000 {
+        rng = rng.wrapping_mul(1664525).wrapping_add(1013904223);
+        data.push((rng >> 24) as u8);
+    }
+    fs::write(&src_file, &data).unwrap();
+    let out_zip = dir.join("split.zip");
+
+    let mut app = ZiplynApp::new(None);
+    app.set_lang(Lang::En);
+    let mut h = Harness::with(cpui_test::Setup::new().size(1200, 740), app);
+    h.app.stage_create_paths([src_file]);
+    h.app.set_create_level(CreateLevel::Store);
+    h.frame();
+
+    // Switch split preset dropdown to "Custom…" via UI.
+    let split_combo = h
+        .all(Role::ComboBox)
+        .into_iter()
+        .find(|e| e.node.value().is_some_and(|v| v == "Single file"))
+        .expect("split preset combobox");
+    let sb = split_combo.node.bounds().unwrap();
+    h.click_at((
+        ((sb.x0 + sb.x1) * 0.5) as f32,
+        ((sb.y0 + sb.y1) * 0.5) as f32,
+    ));
+    for _ in 0..6 {
+        h.frame();
+        thread::sleep(Duration::from_millis(10));
+    }
+    let custom_opt = h
+        .all(Role::ListBoxOption)
+        .into_iter()
+        .find(|e| e.name() == Some("Custom…"))
+        .expect("Custom… split option");
+    let ob = custom_opt.node.bounds().unwrap();
+    h.click_at((
+        ((ob.x0 + ob.x1) * 0.5) as f32,
+        ((ob.y0 + ob.y1) * 0.5) as f32,
+    ));
+    h.frame();
+
+    assert_eq!(h.app.create_state().split, SplitPreset::Custom);
+    // Default saved preference ("100M") should auto-populate cleanly.
+    assert_eq!(h.app.create_state().custom_split_input, "100");
+    assert_eq!(h.app.create_state().custom_split_unit, SplitUnit::Mb);
+    assert!(h.find(Role::Label, "100 MB per volume (.001…)").is_some());
+
+    // Invalid custom split (< 64 KiB) displays error feedback and disables Create button.
+    h.app.set_custom_split("32", SplitUnit::Kb);
+    h.frame();
+    assert!(h
+        .find(Role::Label, "Volume size must be at least 64 KB.")
+        .is_some());
+    let create_btn = h
+        .find(Role::Button, "Create Archive…")
+        .expect("Create Archive… button");
+    assert!(
+        create_btn.node.is_disabled(),
+        "Create button must be disabled when custom split size is invalid"
+    );
+
+    // Decimal values >= 10 must preserve precision in the echo label.
+    h.app.set_custom_split("10.5", SplitUnit::Mb);
+    h.frame();
+    assert!(h.find(Role::Label, "10.5 MB per volume (.001…)").is_some());
+
+    // Inline unit ("80K") overrides unit dropdown cleanly and re-enables Create.
+    h.app.set_custom_split("80K", SplitUnit::Kb);
+    h.frame();
+    assert!(h.find(Role::Label, "80 KB per volume (.001…)").is_some());
+    let create_btn = h
+        .find(Role::Button, "Create Archive…")
+        .expect("Create Archive… button");
+    assert!(
+        !create_btn.node.is_disabled(),
+        "Create button must be enabled when custom split size is valid"
+    );
+
+    // Switching the unit dropdown via UI strips the old inline unit and takes effect immediately.
+    let unit_combo = h
+        .all(Role::ComboBox)
+        .into_iter()
+        .find(|e| e.node.value().is_some_and(|v| v == "KB"))
+        .expect("custom split unit combobox");
+    let ub = unit_combo.node.bounds().unwrap();
+    h.click_at((
+        ((ub.x0 + ub.x1) * 0.5) as f32,
+        ((ub.y0 + ub.y1) * 0.5) as f32,
+    ));
+    for _ in 0..6 {
+        h.frame();
+        thread::sleep(Duration::from_millis(10));
+    }
+    let mb_opt = h
+        .all(Role::ListBoxOption)
+        .into_iter()
+        .find(|e| e.name() == Some("MB"))
+        .expect("MB unit option");
+    let mb = mb_opt.node.bounds().unwrap();
+    h.click_at((
+        ((mb.x0 + mb.x1) * 0.5) as f32,
+        ((mb.y0 + mb.y1) * 0.5) as f32,
+    ));
+    h.frame();
+    assert_eq!(h.app.create_state().custom_split_input, "80");
+    assert_eq!(h.app.create_state().custom_split_unit, SplitUnit::Mb);
+    assert!(h.find(Role::Label, "80 MB per volume (.001…)").is_some());
+
+    // Switch back to 80K for end-to-end multi-volume archive creation.
+    h.app.set_custom_split("80K", SplitUnit::Mb);
+    h.frame();
+    assert!(h.find(Role::Label, "80 KB per volume (.001…)").is_some());
+
+    // Create multi-volume archive and verify `.001` reopens cleanly.
+    h.app.start_create(out_zip);
+    pump_until(&mut h, |a| !a.is_busy());
+    let v1 = dir.join("split.zip.001");
+    let v2 = dir.join("split.zip.002");
+    assert!(v1.exists(), "expected split.zip.001");
+    assert!(v2.exists(), "expected split.zip.002");
+    assert_eq!(fs::metadata(&v1).unwrap().len(), 80 * 1024);
+
+    h.app.open_archive_path(v1);
+    pump_until(&mut h, |a| a.has_archive() && !a.is_busy());
+    assert_eq!(h.app.visible_row_count(), 1);
+
+    let _ = fs::remove_dir_all(&dir);
+}

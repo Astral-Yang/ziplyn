@@ -501,7 +501,7 @@ impl ZiplynDesktop {
                 Ok(Ok(prefs)) => {
                     self.shared_settings = prefs.settings.clone();
                     for state in self.windows.values_mut() {
-                        state.preferences = prefs.settings.clone();
+                        state.apply_preferences_settings(prefs.settings.clone());
                     }
                     self.refresh = None;
                 }
@@ -602,7 +602,7 @@ impl ZiplynDesktop {
                     state.set_lang(self.shared_lang);
                 }
                 if settings_changed {
-                    state.preferences = self.shared_settings.clone();
+                    state.apply_preferences_settings(self.shared_settings.clone());
                 }
                 if vault_changed {
                     state.sync_vault_snapshot(&self.shared_vault_snapshot);

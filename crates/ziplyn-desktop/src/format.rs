@@ -24,6 +24,38 @@ pub fn fmt_bytes(bytes: u64) -> String {
     }
 }
 
+/// Format a split volume byte count precisely without dropping decimals at `>= 10`.
+/// Keeps up to two decimal places (trimming trailing zeroes and decimal point),
+/// and carries over to the next unit if rounding reaches `1024`.
+pub fn fmt_split_bytes(bytes: u64) -> String {
+    const UNITS: [&str; 5] = ["B", "KB", "MB", "GB", "TB"];
+    let mut val = bytes as f64;
+    let mut idx = 0usize;
+    while val >= 1024.0 && idx < UNITS.len() - 1 {
+        val /= 1024.0;
+        idx += 1;
+    }
+    if idx == 0 {
+        return format!("{bytes} B");
+    }
+    let mut rounded = (val * 100.0).round() / 100.0;
+    while rounded >= 1024.0 && idx < UNITS.len() - 1 {
+        val /= 1024.0;
+        idx += 1;
+        rounded = (val * 100.0).round() / 100.0;
+    }
+    let mut s = format!("{rounded:.2}");
+    if s.contains('.') {
+        while s.ends_with('0') {
+            s.pop();
+        }
+        if s.ends_with('.') {
+            s.pop();
+        }
+    }
+    format!("{s} {}", UNITS[idx])
+}
+
 /// Format an entry size cell (directories show a dash).
 pub fn fmt_entry_size(size: u64, is_dir: bool) -> String {
     if is_dir {
@@ -156,6 +188,29 @@ mod tests {
         assert_eq!(fmt_bytes(512), "512 B");
         assert_eq!(fmt_bytes(1536), "1.5 KB");
         assert_eq!(fmt_bytes(10 * 1024 * 1024), "10 MB");
+    }
+
+    #[test]
+    fn formats_split_byte_sizes_precisely_with_carry() {
+        assert_eq!(fmt_split_bytes(0), "0 B");
+        assert_eq!(fmt_split_bytes(512), "512 B");
+        assert_eq!(fmt_split_bytes(65_536), "64 KB");
+        assert_eq!(fmt_split_bytes(80 * 1024), "80 KB");
+        assert_eq!(fmt_split_bytes(100 * 1024 * 1024), "100 MB");
+        assert_eq!(fmt_split_bytes((10.5 * 1024.0 * 1024.0) as u64), "10.5 MB");
+        assert_eq!(fmt_split_bytes((25.5 * 1024.0 * 1024.0) as u64), "25.5 MB");
+        assert_eq!(
+            fmt_split_bytes((1.25 * 1024.0 * 1024.0 * 1024.0) as u64),
+            "1.25 GB"
+        );
+        assert_eq!(
+            fmt_split_bytes((1.5 * 1024.0 * 1024.0 * 1024.0) as u64),
+            "1.5 GB"
+        );
+        // Rounding carry-over prevents displaying "1024 KB" / "1024 MB".
+        assert_eq!(fmt_split_bytes(1024 * 1024 - 1), "1 MB");
+        assert_eq!(fmt_split_bytes(1024 * 1024 * 1024 - 1), "1 GB");
+        assert_eq!(fmt_split_bytes(1024u64.pow(4) - 1), "1 TB");
     }
 
     #[test]

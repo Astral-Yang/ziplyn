@@ -220,8 +220,11 @@ impl CreateOptions {
     }
 }
 
-/// Parse a human-friendly byte size string such as `"100M"`, `"1.5G"`, `"64K"`,
-/// `"500MB"`, or raw bytes `"1048576"`.
+/// Maximum number of numbered split volumes supported by [`VolumeSet::inspect`].
+pub const MAX_SPLIT_VOLUMES: u64 = 9999;
+
+/// Parse a human-friendly byte size string such as `"100M"`, `"1.5G"`, `"2T"`,
+/// `"64K"`, `"500MB"`, or raw bytes `"1048576"`.
 pub fn parse_byte_size(s: &str) -> Result<u64> {
     let s = s.trim();
     if s.is_empty() {
@@ -229,6 +232,12 @@ pub fn parse_byte_size(s: &str) -> Result<u64> {
     }
     let upper = s.to_ascii_uppercase();
     let (num_str, mult): (&str, f64) = if let Some(n) = upper
+        .strip_suffix("TIB")
+        .or_else(|| upper.strip_suffix("TB"))
+        .or_else(|| upper.strip_suffix('T'))
+    {
+        (n.trim(), 1024.0 * 1024.0 * 1024.0 * 1024.0)
+    } else if let Some(n) = upper
         .strip_suffix("GIB")
         .or_else(|| upper.strip_suffix("GB"))
         .or_else(|| upper.strip_suffix('G'))
@@ -254,10 +263,17 @@ pub fn parse_byte_size(s: &str) -> Result<u64> {
     let val: f64 = num_str
         .parse()
         .map_err(|_| Error::other(format!("invalid byte size: {s}")))?;
-    if !val.is_finite() || val <= 0.0 {
+    if !val.is_finite() {
+        return Err(Error::other(format!("invalid byte size: {s}")));
+    }
+    if val <= 0.0 {
         return Err(Error::other(format!("split size must be positive: {s}")));
     }
-    let bytes = (val * mult).round() as u64;
+    let scaled = (val * mult).round();
+    if !scaled.is_finite() || scaled >= (u64::MAX as f64) {
+        return Err(Error::other(format!("split size is too large: {s}")));
+    }
+    let bytes = scaled as u64;
     if bytes < 64 * 1024 {
         return Err(Error::other("split size must be at least 64 KiB"));
     }
@@ -1124,6 +1140,12 @@ fn slice_into_volumes(
     use std::io::{Read, Write};
     let mut src = std::fs::File::open(archive_path)?;
     let total_len = src.metadata()?.len();
+    let expected_volumes = total_len.div_ceil(split_bytes).max(1);
+    if expected_volumes > MAX_SPLIT_VOLUMES {
+        return Err(Error::other(format!(
+            "split size is too small for this archive (would exceed {MAX_SPLIT_VOLUMES} volumes)"
+        )));
+    }
     let base_name = archive_path
         .file_name()
         .and_then(|n| n.to_str())
@@ -1157,7 +1179,7 @@ fn slice_into_volumes(
             if !progress(Progress {
                 current_path: vol_name.clone(),
                 entries_done: part_num as u64,
-                entries_total: total_len.div_ceil(split_bytes).max(1),
+                entries_total: expected_volumes,
                 bytes_done: total_len.saturating_sub(remaining_total),
                 bytes_total: total_len,
             }) {
@@ -3109,4 +3131,73 @@ fn unified_text_diff(path: &str, old_bytes: &[u8], new_bytes: &[u8]) -> Option<S
         out.push('\n');
     }
     Some(out)
+}
+
+#[cfg(test)]
+mod split_tests {
+    use super::*;
+
+    #[test]
+    fn parse_byte_size_supports_units_decimals_and_whitespace() {
+        assert_eq!(parse_byte_size("65536").unwrap(), 65_536);
+        assert_eq!(parse_byte_size(" 65536 B ").unwrap(), 65_536);
+        assert_eq!(parse_byte_size("64K").unwrap(), 64 * 1024);
+        assert_eq!(parse_byte_size("64kb").unwrap(), 64 * 1024);
+        assert_eq!(parse_byte_size("64 KiB").unwrap(), 64 * 1024);
+        assert_eq!(parse_byte_size("100M").unwrap(), 100 * 1024 * 1024);
+        assert_eq!(parse_byte_size("1.5mb").unwrap(), 1_572_864);
+        assert_eq!(parse_byte_size("2 MiB").unwrap(), 2 * 1024 * 1024);
+        assert_eq!(parse_byte_size("1G").unwrap(), 1024 * 1024 * 1024);
+        assert_eq!(parse_byte_size("1.5gb").unwrap(), 1_610_612_736);
+        assert_eq!(parse_byte_size("2GiB").unwrap(), 2 * 1024 * 1024 * 1024);
+        assert_eq!(parse_byte_size("1T").unwrap(), 1024u64.pow(4));
+        assert_eq!(parse_byte_size("1.5tb").unwrap(), 1_649_267_441_664);
+        assert_eq!(parse_byte_size("2 TiB").unwrap(), 2 * 1024u64.pow(4));
+    }
+
+    #[test]
+    fn parse_byte_size_rejects_invalid_and_overflow_values() {
+        assert!(parse_byte_size("").is_err());
+        assert!(parse_byte_size("   ").is_err());
+        assert!(parse_byte_size("MB").is_err());
+        assert!(parse_byte_size("abc").is_err());
+        assert!(parse_byte_size("NaN").is_err());
+        assert!(parse_byte_size("inf").is_err());
+        assert!(parse_byte_size("0").is_err());
+        assert!(parse_byte_size("0M").is_err());
+        assert!(parse_byte_size("-10M").is_err());
+        assert!(parse_byte_size("65535B").is_err());
+        assert!(parse_byte_size("63K").is_err());
+        let err = parse_byte_size("16777216T").unwrap_err().to_string();
+        assert!(err.contains("too large"), "unexpected error: {err}");
+        let err = parse_byte_size("1e308M").unwrap_err().to_string();
+        assert!(err.contains("too large"), "unexpected error: {err}");
+        let err = parse_byte_size("18446744073709551615B")
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("too large"), "unexpected error: {err}");
+    }
+
+    #[test]
+    fn slice_into_volumes_rejects_more_than_max_volumes_before_creating_parts() {
+        let dir = tempfile::tempdir().unwrap();
+        let archive = dir.path().join("huge.zip");
+        // Sparse-friendly or small test: create a file of 10000 * 64 KiB + 1 bytes
+        // using set_len so the test is instant and uses negligible disk I/O.
+        let file = std::fs::File::create(&archive).unwrap();
+        file.set_len(MAX_SPLIT_VOLUMES * (64 * 1024) + 1).unwrap();
+        drop(file);
+
+        let mut progress = noop_progress;
+        let err = slice_into_volumes(&archive, 64 * 1024, &mut progress)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("9999"), "unexpected error: {err}");
+        assert!(!dir.path().join("huge.zip.001").exists());
+        let entries: Vec<_> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        assert_eq!(entries, vec![std::ffi::OsString::from("huge.zip")]);
+    }
 }

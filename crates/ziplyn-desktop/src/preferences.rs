@@ -145,6 +145,8 @@ impl CompressionFilterSettings {
     }
 }
 
+pub const DEFAULT_CUSTOM_SPLIT_SIZE: &str = "100M";
+
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
 pub struct Settings {
     pub double_click_smart_extract: bool,
@@ -159,6 +161,7 @@ pub struct Settings {
     pub recursive_extract: bool,
     pub delete_archive_after_extract: PostExtractDelete,
     pub compression_filter: CompressionFilterSettings,
+    pub custom_split_size: String,
 }
 
 impl Default for Settings {
@@ -176,6 +179,7 @@ impl Default for Settings {
             recursive_extract: true,
             delete_archive_after_extract: PostExtractDelete::None,
             compression_filter: CompressionFilterSettings::default(),
+            custom_split_size: DEFAULT_CUSTOM_SPLIT_SIZE.to_string(),
         }
     }
 }
@@ -289,6 +293,12 @@ impl Preferences {
                 compression_filter: CompressionFilterSettings::parse_json(
                     &settings["compression_filter"],
                 ),
+                custom_split_size: settings["custom_split_size"]
+                    .as_str()
+                    .map(str::trim)
+                    .filter(|s| ziplark_core::parse_byte_size(s).is_ok())
+                    .map(String::from)
+                    .unwrap_or_else(|| defaults.custom_split_size.clone()),
             },
         }
     }
@@ -383,6 +393,9 @@ fn save_changes(file: &Path, before: Preferences, after: Preferences) -> io::Res
         &old.compression_filter,
         &new.compression_filter,
     );
+    if old.custom_split_size != new.custom_split_size {
+        latest.settings.custom_split_size = new.custom_split_size;
+    }
     latest.save(file)
 }
 
@@ -550,6 +563,7 @@ mod tests {
                     exclude_ide: true,
                     custom_excludes: "*.log\n*.tmp，build/；cache".into(),
                 },
+                custom_split_size: "1.5G".into(),
             },
         };
         prefs.save(&file).unwrap();
@@ -728,5 +742,54 @@ mod tests {
         let on_disk = Preferences::parse(&fs::read(&file).unwrap());
         assert!(!on_disk.settings.open_after_extract);
         assert_eq!(on_disk.settings.compression_filter.custom_excludes, "*.log");
+    }
+
+    #[test]
+    fn custom_split_size_defaults_recovers_and_merges() {
+        let missing = Preferences::parse(br#"{"version":2,"settings":{}}"#);
+        assert_eq!(missing.settings.custom_split_size, "100M");
+
+        for bad in [
+            "\"\"",
+            "\"abc\"",
+            "\"10K\"",
+            "\"-5M\"",
+            "\"0\"",
+            "\"99999999T\"",
+            "12345",
+            "null",
+        ] {
+            let raw = format!(
+                r#"{{"settings":{{"open_after_extract":false,"custom_split_size":{bad}}}}}"#
+            );
+            let parsed = Preferences::parse(raw.as_bytes());
+            assert_eq!(
+                parsed.settings.custom_split_size, DEFAULT_CUSTOM_SPLIT_SIZE,
+                "expected fallback for {bad}"
+            );
+            assert!(!parsed.settings.open_after_extract);
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("preferences.json");
+        let initial = Preferences::parse(b"{}");
+        initial.save(&file).unwrap();
+
+        let mut a = initial.clone();
+        a.settings.custom_split_size = "250M".into();
+        let mut b = initial.clone();
+        b.settings.auto_close_progress = true;
+
+        std::thread::scope(|scope| {
+            for edited in [a, b] {
+                let path = &file;
+                let init = initial.clone();
+                scope.spawn(move || save_changes(path, init, edited).unwrap());
+            }
+        });
+
+        let merged = Preferences::parse(&fs::read(&file).unwrap());
+        assert_eq!(merged.settings.custom_split_size, "250M");
+        assert!(merged.settings.auto_close_progress);
     }
 }

@@ -291,6 +291,49 @@ fn create_with_split_size_produces_volumes_and_roundtrips() {
     let _ = fs::remove_dir_all(&dir);
 }
 
+#[test]
+fn create_with_custom_split_size_70kib_roundtrips() {
+    let dir = tmpdir("split-create-70k");
+    let src = dir.join("payload.bin");
+    let mut data = Vec::with_capacity(180_000);
+    let mut state = 0x9E37_79B9u32;
+    for _ in 0..180_000 {
+        state = state.wrapping_mul(1664525).wrapping_add(1013904223);
+        data.push((state >> 24) as u8);
+    }
+    fs::write(&src, &data).unwrap();
+
+    let split_bytes = ziplark_core::parse_byte_size("70K").unwrap();
+    assert_eq!(split_bytes, 70 * 1024);
+
+    let out = dir.join("custom.zip");
+    let rep = create(
+        &out,
+        std::slice::from_ref(&src),
+        &CreateOptions {
+            format: Format::Zip,
+            level: Level::Store,
+            password: None,
+            split_size: Some(split_bytes),
+            filter: ziplark_core::CreateFilter::default(),
+        },
+        None,
+    )
+    .unwrap();
+    assert_eq!(rep.volumes.len(), 3);
+    assert!(!out.exists());
+    assert_eq!(fs::metadata(&rep.volumes[0]).unwrap().len(), split_bytes);
+    assert_eq!(fs::metadata(&rep.volumes[1]).unwrap().len(), split_bytes);
+
+    let info = list(&rep.volumes[0], &ListOptions::default()).unwrap();
+    assert_eq!(info.volumes.len(), 3);
+    let ex_dir = dir.join("extracted");
+    extract(&rep.volumes[0], &ExtractOptions::new(&ex_dir), None).unwrap();
+    assert_eq!(fs::read(ex_dir.join("payload.bin")).unwrap(), data);
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
 // ---------------------------------------------------------------------------
 // 5. Pure-Rust `.xar` & macOS `.pkg` parser with nested CPIO `Payload`
 // ---------------------------------------------------------------------------

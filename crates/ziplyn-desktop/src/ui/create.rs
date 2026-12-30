@@ -2,7 +2,7 @@
 //! Left pane: staged files & folders list + drag-drop staging.
 //! Right pane: archive format, compression, split volume, and encryption inspector.
 
-use crate::app::{CreateFormat, CreateLevel, SplitPreset, ZiplynApp};
+use crate::app::{CreateFormat, CreateLevel, SplitPreset, SplitResolution, SplitUnit, ZiplynApp};
 use crate::compression::Conflict;
 use crate::i18n::Lang;
 use crate::ui::{FILE_DLG_CREATE_FILES, FILE_DLG_CREATE_FOLDER, FILE_DLG_CREATE_SAVE};
@@ -181,6 +181,7 @@ pub fn render_create_workspace(app: &mut ZiplynApp, ui: &mut Ui<'_>) {
     let lbl_format = app.t("lbl_format");
     let lbl_level = app.t("lbl_level");
     let lbl_split = app.t("lbl_split");
+    let ph_split = app.t("split_ph");
     let lbl_password = app.t("lbl_password");
     let lbl_repeat_pw = app.t("lbl_repeat_pw");
     let lbl_pw_mismatch = app.t("pw_mismatch");
@@ -380,7 +381,55 @@ pub fn render_create_workspace(app: &mut ZiplynApp, ui: &mut Ui<'_>) {
 
                     ui.column().w_fill().gap(4).children(|ui| {
                         ui.text(lbl_split).muted().text_sm();
-                        ui.select(&mut app.create.split, &split_opts);
+                        let split_changed = ui.select(&mut app.create.split, &split_opts).changed();
+                        if app.create.split == SplitPreset::Custom {
+                            if !app.create.custom_split_synced
+                                && !app.create.custom_split_dirty
+                                && (split_changed || app.create.custom_split_input.is_empty())
+                            {
+                                app.create
+                                    .sync_custom_split_from(&app.preferences.custom_split_size);
+                            }
+                            ui.key("create-custom-split-row", |ui| {
+                                ui.row().w_fill().gap(6).items_center().children(|ui| {
+                                    let input_resp = ui
+                                        .text_input(&mut app.create.custom_split_input)
+                                        .w_fill()
+                                        .placeholder(ph_split)
+                                        .disabled(busy);
+                                    if input_resp.changed() {
+                                        app.create.custom_split_dirty = true;
+                                    }
+                                    let unit_resp = ui
+                                        .select(
+                                            &mut app.create.custom_split_unit,
+                                            &SplitUnit::OPTIONS,
+                                        )
+                                        .disabled(busy);
+                                    if unit_resp.changed() {
+                                        app.create
+                                            .set_custom_split_unit(app.create.custom_split_unit);
+                                    }
+                                });
+                            });
+                            match app.create.resolve_split() {
+                                SplitResolution::Valid { bytes, .. } => {
+                                    let size_text = crate::format::fmt_split_bytes(bytes);
+                                    let echo = if zh {
+                                        format!("每卷 {size_text}（.001…）")
+                                    } else {
+                                        format!("{size_text} per volume (.001…)")
+                                    };
+                                    ui.text(echo).muted().text_sm();
+                                }
+                                SplitResolution::Invalid(err) => {
+                                    ui.text(err.message(app.lang))
+                                        .text_color(t.danger)
+                                        .text_sm();
+                                }
+                                SplitResolution::None => {}
+                            }
+                        }
                     });
 
                     ui.separator();
@@ -453,8 +502,10 @@ pub fn render_create_workspace(app: &mut ZiplynApp, ui: &mut Ui<'_>) {
                     }
                 });
 
-                let can_create =
-                    !busy && !app.create.inputs.is_empty() && app.create.passwords_match();
+                let can_create = !busy
+                    && !app.create.inputs.is_empty()
+                    && app.create.passwords_match()
+                    && app.create.split_is_valid();
                 if ui
                     .button(lbl_create_cta)
                     .icon(IconName::Archive)

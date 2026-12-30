@@ -184,10 +184,11 @@ pub enum SplitPreset {
     G1,
     G2,
     G4,
+    Custom,
 }
 
 impl SplitPreset {
-    pub const OPTIONS: [(SplitPreset, &'static str); 7] = [
+    pub const OPTIONS: [(SplitPreset, &'static str); 8] = [
         (SplitPreset::None, "Single file"),
         (SplitPreset::M10, "10 MB (.001…)"),
         (SplitPreset::M100, "100 MB (.001…)"),
@@ -195,19 +196,25 @@ impl SplitPreset {
         (SplitPreset::G1, "1 GB (.001…)"),
         (SplitPreset::G2, "2 GB (.001…)"),
         (SplitPreset::G4, "4 GB (.001…)"),
+        (SplitPreset::Custom, "Custom…"),
     ];
 
-    pub fn options(lang: Lang) -> [(SplitPreset, &'static str); 7] {
+    pub fn options(lang: Lang) -> [(SplitPreset, &'static str); 8] {
         let mut opts = Self::OPTIONS;
         if lang == Lang::ZhCn {
             opts[0].1 = "单个文件（不分卷）";
         }
+        opts[7].1 = lang.s("split_custom");
         opts
     }
 
-    pub fn as_str(self) -> Option<String> {
+    /// Return the fixed preset size spec (e.g. `"100M"`).
+    ///
+    /// Returns `None` for both [`SplitPreset::None`] and [`SplitPreset::Custom`];
+    /// callers handling custom split sizes must use [`CreateState::resolve_split`].
+    pub(crate) fn as_str(self) -> Option<String> {
         match self {
-            SplitPreset::None => None,
+            SplitPreset::None | SplitPreset::Custom => None,
             SplitPreset::M10 => Some("10M".to_string()),
             SplitPreset::M100 => Some("100M".to_string()),
             SplitPreset::M500 => Some("500M".to_string()),
@@ -215,6 +222,143 @@ impl SplitPreset {
             SplitPreset::G2 => Some("2G".to_string()),
             SplitPreset::G4 => Some("4G".to_string()),
         }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum SplitUnit {
+    Kb,
+    #[default]
+    Mb,
+    Gb,
+    B,
+}
+
+impl SplitUnit {
+    pub const OPTIONS: [(SplitUnit, &'static str); 4] = [
+        (SplitUnit::Kb, "KB"),
+        (SplitUnit::Mb, "MB"),
+        (SplitUnit::Gb, "GB"),
+        (SplitUnit::B, "B"),
+    ];
+
+    pub fn suffix(self) -> &'static str {
+        match self {
+            SplitUnit::Kb => "K",
+            SplitUnit::Mb => "M",
+            SplitUnit::Gb => "G",
+            SplitUnit::B => "B",
+        }
+    }
+}
+
+const SPLIT_UNIT_SUFFIXES: [&str; 13] = [
+    "TIB", "TB", "T", "GIB", "GB", "G", "MIB", "MB", "M", "KIB", "KB", "K", "B",
+];
+
+fn split_numeric_and_suffix(raw: &str) -> Option<(&str, &str)> {
+    let trimmed = raw.trim();
+    let upper = trimmed.to_ascii_uppercase();
+    for suffix in SPLIT_UNIT_SUFFIXES {
+        if upper.ends_with(suffix) {
+            let cut = trimmed.len() - suffix.len();
+            let num = trimmed[..cut].trim();
+            if !num.is_empty() {
+                return Some((num, &trimmed[cut..]));
+            }
+        }
+    }
+    None
+}
+
+fn strip_inline_unit_if_numeric(raw: &str) -> Option<&str> {
+    let (num, _) = split_numeric_and_suffix(raw)?;
+    num.parse::<f64>()
+        .ok()
+        .filter(|v| v.is_finite())
+        .map(|_| num)
+}
+
+fn normalize_split_spec(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if let Some((num, suffix)) = split_numeric_and_suffix(trimmed) {
+        format!("{num}{}", suffix.to_ascii_uppercase())
+    } else {
+        trimmed.to_string()
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SplitValidationError {
+    Empty,
+    InvalidFormat,
+    NonPositive,
+    TooSmall,
+    TooLarge,
+}
+
+impl SplitValidationError {
+    pub fn message(self, lang: Lang) -> &'static str {
+        match self {
+            Self::Empty => lang.s("split_err_empty"),
+            Self::InvalidFormat => lang.s("split_err_invalid"),
+            Self::NonPositive => lang.s("split_err_positive"),
+            Self::TooSmall => lang.s("split_err_too_small"),
+            Self::TooLarge => lang.s("split_err_too_large"),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SplitResolution {
+    None,
+    Valid { bytes: u64, spec: String },
+    Invalid(SplitValidationError),
+}
+
+pub fn parse_split_spec_parts(spec: &str) -> (String, SplitUnit) {
+    let trimmed = spec.trim();
+    if trimmed.is_empty() {
+        return (String::new(), SplitUnit::Mb);
+    }
+    let upper = trimmed.to_ascii_uppercase();
+    // Preserve TB specs inline since the unit dropdown exposes KB/MB/GB/B.
+    if upper.ends_with("TIB") || upper.ends_with("TB") || upper.ends_with('T') {
+        return (trimmed.to_string(), SplitUnit::Gb);
+    }
+    for (suffix, unit) in [
+        ("GIB", SplitUnit::Gb),
+        ("GB", SplitUnit::Gb),
+        ("G", SplitUnit::Gb),
+        ("MIB", SplitUnit::Mb),
+        ("MB", SplitUnit::Mb),
+        ("M", SplitUnit::Mb),
+        ("KIB", SplitUnit::Kb),
+        ("KB", SplitUnit::Kb),
+        ("K", SplitUnit::Kb),
+        ("B", SplitUnit::B),
+    ] {
+        if upper.ends_with(suffix) {
+            let num = trimmed[..trimmed.len() - suffix.len()].trim();
+            if !num.is_empty() {
+                return (num.to_string(), unit);
+            }
+        }
+    }
+    (trimmed.to_string(), SplitUnit::B)
+}
+
+fn classify_split_error(msg: &str) -> SplitValidationError {
+    if msg.contains("empty") {
+        SplitValidationError::Empty
+    } else if msg.contains("too large") {
+        SplitValidationError::TooLarge
+    } else if msg.contains("64 KiB") {
+        SplitValidationError::TooSmall
+    } else if msg.contains("positive") {
+        SplitValidationError::NonPositive
+    } else {
+        SplitValidationError::InvalidFormat
     }
 }
 
@@ -395,6 +539,10 @@ pub struct CreateState {
     pub format: CreateFormat,
     pub level: CreateLevel,
     pub split: SplitPreset,
+    pub custom_split_input: String,
+    pub custom_split_unit: SplitUnit,
+    pub custom_split_synced: bool,
+    pub custom_split_dirty: bool,
     pub password: String,
     pub password_repeat: String,
 }
@@ -415,6 +563,10 @@ impl Default for CreateState {
             format: CreateFormat::Zip,
             level: CreateLevel::Default,
             split: SplitPreset::None,
+            custom_split_input: String::new(),
+            custom_split_unit: SplitUnit::default(),
+            custom_split_synced: false,
+            custom_split_dirty: false,
             password: String::new(),
             password_repeat: String::new(),
         }
@@ -424,6 +576,56 @@ impl Default for CreateState {
 impl CreateState {
     pub fn passwords_match(&self) -> bool {
         !self.format.supports_password() || self.password == self.password_repeat
+    }
+
+    pub fn sync_custom_split_from(&mut self, saved: &str) {
+        let (input, unit) = parse_split_spec_parts(saved);
+        self.custom_split_input = input;
+        self.custom_split_unit = unit;
+        self.custom_split_synced = true;
+    }
+
+    pub fn set_custom_split_unit(&mut self, unit: SplitUnit) {
+        self.custom_split_unit = unit;
+        self.custom_split_dirty = true;
+        if let Some(num) = strip_inline_unit_if_numeric(&self.custom_split_input) {
+            self.custom_split_input = num.to_string();
+        }
+    }
+
+    pub fn resolve_split(&self) -> SplitResolution {
+        match self.split {
+            SplitPreset::None => SplitResolution::None,
+            SplitPreset::Custom => {
+                let raw = self.custom_split_input.trim();
+                if raw.is_empty() {
+                    return SplitResolution::Invalid(SplitValidationError::Empty);
+                }
+                let has_inline_unit = raw.chars().last().is_some_and(|c| c.is_ascii_alphabetic());
+                let spec = if has_inline_unit {
+                    normalize_split_spec(raw)
+                } else {
+                    format!("{raw}{}", self.custom_split_unit.suffix())
+                };
+                match ziplark_core::parse_byte_size(&spec) {
+                    Ok(bytes) => SplitResolution::Valid { bytes, spec },
+                    Err(e) => SplitResolution::Invalid(classify_split_error(&e.to_string())),
+                }
+            }
+            preset => {
+                let Some(spec) = preset.as_str() else {
+                    return SplitResolution::None;
+                };
+                match ziplark_core::parse_byte_size(&spec) {
+                    Ok(bytes) => SplitResolution::Valid { bytes, spec },
+                    Err(e) => SplitResolution::Invalid(classify_split_error(&e.to_string())),
+                }
+            }
+        }
+    }
+
+    pub fn split_is_valid(&self) -> bool {
+        !matches!(self.resolve_split(), SplitResolution::Invalid(_))
     }
 
     pub fn add_paths(&mut self, paths: impl IntoIterator<Item = PathBuf>) {
@@ -790,6 +992,18 @@ impl ZiplynApp {
 
     pub fn set_appearance(&mut self, appearance: Appearance) {
         self.appearance = appearance;
+    }
+
+    pub(crate) fn apply_preferences_settings(&mut self, settings: crate::preferences::Settings) {
+        let custom_changed = self.preferences.custom_split_size != settings.custom_split_size;
+        self.preferences = settings;
+        if custom_changed && !self.create.custom_split_dirty {
+            self.create.custom_split_synced = false;
+            if self.create.split == SplitPreset::Custom {
+                self.create
+                    .sync_custom_split_from(&self.preferences.custom_split_size);
+            }
+        }
     }
 
     pub fn set_waker(&mut self, waker: cpui::Waker) {
@@ -1846,6 +2060,20 @@ impl ZiplynApp {
         self.create.password_repeat = pw.to_string();
     }
 
+    pub fn set_create_level(&mut self, level: CreateLevel) {
+        self.create.level = level;
+    }
+
+    pub fn set_custom_split(&mut self, input: &str, unit: SplitUnit) {
+        self.create.custom_split_input = input.to_string();
+        self.create.custom_split_unit = unit;
+        self.create.custom_split_dirty = true;
+    }
+
+    pub fn create_state(&self) -> &CreateState {
+        &self.create
+    }
+
     pub fn open_archive_path(&mut self, path: PathBuf) {
         self.archive_stack.clear();
         self.vault_tried_current.clear();
@@ -2228,6 +2456,20 @@ impl ZiplynApp {
             self.push_toast(ToastKind::Error, self.t("pw_mismatch"), None);
             return;
         }
+        let split_size = match self.create.resolve_split() {
+            SplitResolution::None => None,
+            SplitResolution::Invalid(err) => {
+                self.push_toast(ToastKind::Error, err.message(self.lang), None);
+                return;
+            }
+            SplitResolution::Valid { spec, .. } => {
+                if self.create.split == SplitPreset::Custom {
+                    self.preferences.custom_split_size = spec.clone();
+                    self.create.custom_split_synced = true;
+                }
+                Some(spec)
+            }
+        };
         let password = if self.create.format.supports_password() && !self.create.password.is_empty()
         {
             Some(self.create.password.clone())
@@ -2242,7 +2484,7 @@ impl ZiplynApp {
             format: self.create.format.to_core(),
             level: self.create.level.to_core(),
             password,
-            split_size: self.create.split.as_str(),
+            split_size,
             filter: self.preferences.compression_filter.to_filter(),
         };
         self.create.current_job = None;
@@ -5167,5 +5409,238 @@ mod tests {
             !temp_dir.exists(),
             "dropping drag_stage must remove temporary staging directory"
         );
+    }
+
+    #[test]
+    fn create_state_custom_split_resolution_and_validation() {
+        let mut st = CreateState::default();
+        assert_eq!(st.split, SplitPreset::None);
+        assert_eq!(st.resolve_split(), SplitResolution::None);
+        assert!(st.split_is_valid());
+
+        st.split = SplitPreset::Custom;
+        // Empty input
+        assert_eq!(
+            st.resolve_split(),
+            SplitResolution::Invalid(SplitValidationError::Empty)
+        );
+        assert!(!st.split_is_valid());
+
+        // Plain numbers with each unit
+        st.custom_split_input = "64".into();
+        st.custom_split_unit = SplitUnit::Kb;
+        assert_eq!(
+            st.resolve_split(),
+            SplitResolution::Valid {
+                bytes: 64 * 1024,
+                spec: "64K".into(),
+            }
+        );
+
+        st.custom_split_input = "1.5".into();
+        st.custom_split_unit = SplitUnit::Mb;
+        assert_eq!(
+            st.resolve_split(),
+            SplitResolution::Valid {
+                bytes: 1_572_864,
+                spec: "1.5M".into(),
+            }
+        );
+
+        st.custom_split_input = "2".into();
+        st.custom_split_unit = SplitUnit::Gb;
+        assert_eq!(
+            st.resolve_split(),
+            SplitResolution::Valid {
+                bytes: 2 * 1024 * 1024 * 1024,
+                spec: "2G".into(),
+            }
+        );
+
+        st.custom_split_input = "131072".into();
+        st.custom_split_unit = SplitUnit::B;
+        assert_eq!(
+            st.resolve_split(),
+            SplitResolution::Valid {
+                bytes: 131_072,
+                spec: "131072B".into(),
+            }
+        );
+
+        // Inline unit overrides unit dropdown cleanly and normalizes whitespace/case.
+        st.custom_split_unit = SplitUnit::Mb;
+        for (raw, expected_bytes, expected_spec) in [
+            ("2.5M", 2_621_440, "2.5M"),
+            ("1G", 1024 * 1024 * 1024, "1G"),
+            ("650MB", 650 * 1024 * 1024, "650MB"),
+            ("2048KB", 2 * 1024 * 1024, "2048KB"),
+            ("1048576B", 1_048_576, "1048576B"),
+            (" 80 k ", 80 * 1024, "80K"),
+            (" 500 mb ", 500 * 1024 * 1024, "500MB"),
+            (" 1.5 g ", 1_610_612_736, "1.5G"),
+        ] {
+            st.custom_split_input = raw.into();
+            assert_eq!(
+                st.resolve_split(),
+                SplitResolution::Valid {
+                    bytes: expected_bytes,
+                    spec: expected_spec.into(),
+                },
+                "failed for {raw}"
+            );
+        }
+
+        // Invalid cases
+        for (raw, unit, expected_err) in [
+            ("   ", SplitUnit::Mb, SplitValidationError::Empty),
+            ("abc", SplitUnit::Mb, SplitValidationError::InvalidFormat),
+            ("NaN", SplitUnit::Mb, SplitValidationError::InvalidFormat),
+            ("0", SplitUnit::Mb, SplitValidationError::NonPositive),
+            ("-5", SplitUnit::Mb, SplitValidationError::NonPositive),
+            ("63", SplitUnit::Kb, SplitValidationError::TooSmall),
+            ("65535", SplitUnit::B, SplitValidationError::TooSmall),
+            ("1e308", SplitUnit::Gb, SplitValidationError::TooLarge),
+            ("16777216T", SplitUnit::Mb, SplitValidationError::TooLarge),
+        ] {
+            st.custom_split_input = raw.into();
+            st.custom_split_unit = unit;
+            assert_eq!(
+                st.resolve_split(),
+                SplitResolution::Invalid(expected_err),
+                "unexpected result for {raw} {unit:?}"
+            );
+            assert!(!st.split_is_valid());
+        }
+
+        // Syncing from saved preference preserves TB inline and splits normal units
+        st.sync_custom_split_from("1.5G");
+        assert_eq!(st.custom_split_input, "1.5");
+        assert_eq!(st.custom_split_unit, SplitUnit::Gb);
+        assert!(st.custom_split_synced);
+
+        st.sync_custom_split_from("2TB");
+        assert_eq!(st.custom_split_input, "2TB");
+        assert_eq!(
+            st.resolve_split(),
+            SplitResolution::Valid {
+                bytes: 2 * 1024u64.pow(4),
+                spec: "2TB".into(),
+            }
+        );
+    }
+
+    #[test]
+    fn start_create_blocks_invalid_custom_split_and_persists_valid_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("payload.bin");
+        let mut data = Vec::with_capacity(180_000);
+        let mut rng = 0xCAFE_BABEu32;
+        for _ in 0..180_000 {
+            rng = rng.wrapping_mul(1664525).wrapping_add(1013904223);
+            data.push((rng >> 24) as u8);
+        }
+        std::fs::write(&src, &data).unwrap();
+        let out = dir.path().join("custom.zip");
+
+        let mut app = ZiplynApp::new(None);
+        app.set_lang(Lang::En);
+        app.stage_create_paths([src]);
+        app.create.level = CreateLevel::Store;
+        app.create.split = SplitPreset::Custom;
+        app.create.custom_split_input = "32".into();
+        app.create.custom_split_unit = SplitUnit::Kb;
+
+        app.start_create(out.clone());
+        assert!(!app.is_busy(), "invalid split must block task start");
+        assert!(!app.create.show_progress);
+        assert_eq!(app.preferences.custom_split_size, "100M");
+        let toast = app.toasts.pop_front().expect("expected error toast");
+        assert_eq!(toast.kind, ToastKind::Error);
+        assert_eq!(toast.title, "Volume size must be at least 64 KB.");
+
+        app.create.custom_split_input = "70".into();
+        app.create.custom_split_unit = SplitUnit::Kb;
+        app.start_create(out);
+        assert!(app.is_busy());
+        assert_eq!(app.preferences.custom_split_size, "70K");
+
+        let start = std::time::Instant::now();
+        while app.is_busy() && start.elapsed() < std::time::Duration::from_secs(10) {
+            app.step_background();
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert!(!app.is_busy());
+        let batch = app.create.result.as_ref().expect("expected batch result");
+        assert!(batch.success(), "{batch:?}");
+        assert!(batch.completed[0].volumes.len() >= 2);
+        assert!(dir.path().join("custom.zip.001").exists());
+        assert!(dir.path().join("custom.zip.002").exists());
+    }
+
+    #[test]
+    fn switching_unit_strips_numeric_inline_unit_and_preserves_non_numeric_text() {
+        let mut st = CreateState {
+            split: SplitPreset::Custom,
+            custom_split_input: "500M".into(),
+            ..Default::default()
+        };
+        st.set_custom_split_unit(SplitUnit::Gb);
+        assert_eq!(st.custom_split_input, "500");
+        assert_eq!(st.custom_split_unit, SplitUnit::Gb);
+        assert!(st.custom_split_dirty);
+        assert_eq!(
+            st.resolve_split(),
+            SplitResolution::Valid {
+                bytes: 500 * 1024 * 1024 * 1024,
+                spec: "500G".into(),
+            }
+        );
+
+        st.custom_split_input = "2TB".into();
+        st.set_custom_split_unit(SplitUnit::Mb);
+        assert_eq!(st.custom_split_input, "2");
+        assert_eq!(
+            st.resolve_split(),
+            SplitResolution::Valid {
+                bytes: 2 * 1024 * 1024,
+                spec: "2M".into(),
+            }
+        );
+
+        st.custom_split_input = "1.5 gb".into();
+        st.set_custom_split_unit(SplitUnit::Kb);
+        assert_eq!(st.custom_split_input, "1.5");
+        assert_eq!(st.custom_split_unit, SplitUnit::Kb);
+
+        // Non-numeric text must not be truncated when switching unit.
+        st.custom_split_input = "ab".into();
+        st.set_custom_split_unit(SplitUnit::Mb);
+        assert_eq!(st.custom_split_input, "ab");
+        assert_eq!(
+            st.resolve_split(),
+            SplitResolution::Invalid(SplitValidationError::InvalidFormat)
+        );
+    }
+
+    #[test]
+    fn start_create_normalizes_inline_custom_split_before_saving_preference() {
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("note.txt");
+        std::fs::write(&src, b"hello").unwrap();
+        let out = dir.path().join("norm.zip");
+
+        let mut app = ZiplynApp::new(None);
+        app.stage_create_paths([src]);
+        app.create.split = SplitPreset::Custom;
+        app.create.custom_split_input = " 500 mb ".into();
+        app.start_create(out);
+        assert_eq!(app.preferences.custom_split_size, "500MB");
+
+        let start = std::time::Instant::now();
+        while app.is_busy() && start.elapsed() < std::time::Duration::from_secs(5) {
+            app.step_background();
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert!(!app.is_busy());
     }
 }
