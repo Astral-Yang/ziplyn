@@ -996,20 +996,19 @@ mod tests {
         }
 
         // Single file
-        let s1 = StagedClipboardDir::extract_entries(
-            &archive,
-            &["single.txt".into()],
-            None,
-            None,
-            None,
-        )
-        .unwrap();
+        let s1 =
+            StagedClipboardDir::extract_entries(&archive, &["single.txt".into()], None, None, None)
+                .unwrap();
         assert_eq!(s1.files().len(), 1);
         assert_eq!(std::fs::read_to_string(&s1.files()[0]).unwrap(), "one");
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            let mode = std::fs::metadata(s1.temp_dir()).unwrap().permissions().mode() & 0o777;
+            let mode = std::fs::metadata(s1.temp_dir())
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777;
             assert_eq!(mode, 0o700);
         }
         assert!(s1
@@ -1020,7 +1019,10 @@ mod tests {
             .starts_with("ziplyn-copy-"));
         let p1 = s1.temp_dir().to_path_buf();
         drop(s1);
-        assert!(!p1.exists(), "StagedClipboardDir must remove temp dir on Drop");
+        assert!(
+            !p1.exists(),
+            "StagedClipboardDir must remove temp dir on Drop"
+        );
 
         // Multi-file + empty dir + ancestor/descendant pruning + special chars
         let s2 = StagedClipboardDir::extract_entries(
@@ -1041,10 +1043,20 @@ mod tests {
         assert!(s2.temp_dir().join("empty_dir").is_dir());
         assert!(s2.temp_dir().join("folder/a.txt").is_file());
         assert!(s2.temp_dir().join("folder/sub/b.txt").is_file());
-        assert_eq!(
-            std::fs::read_to_string(s2.temp_dir().join("中文 空格#1%&?(x).txt")).unwrap(),
-            "special"
-        );
+        let special = s2
+            .files()
+            .iter()
+            .find(|p| p.is_file())
+            .expect("staged special-char file must be present");
+        let special_name = special.file_name().unwrap().to_string_lossy();
+        #[cfg(windows)]
+        {
+            assert!(!special_name.contains('?'));
+            assert_eq!(special_name, "中文 空格#1%&_(x).txt");
+        }
+        #[cfg(not(windows))]
+        assert_eq!(special_name, "中文 空格#1%&?(x).txt");
+        assert_eq!(std::fs::read_to_string(special).unwrap(), "special");
 
         // Selecting both normal and sanitized-char siblings must not duplicate or lose either.
         let s3 = StagedClipboardDir::extract_entries(

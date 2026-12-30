@@ -211,12 +211,10 @@ fn poll_with_wake(
             Ok(_) => {
                 let target_rev = fds[0].revents();
                 let wake_rev = fds[1].revents();
-                let target_ready = target_rev.intersects(
-                    PollFlags::IN | PollFlags::ERR | PollFlags::HUP | PollFlags::NVAL,
-                );
-                let wake_ready = wake_rev.intersects(
-                    PollFlags::IN | PollFlags::ERR | PollFlags::HUP | PollFlags::NVAL,
-                );
+                let target_ready = target_rev
+                    .intersects(PollFlags::IN | PollFlags::ERR | PollFlags::HUP | PollFlags::NVAL);
+                let wake_ready = wake_rev
+                    .intersects(PollFlags::IN | PollFlags::ERR | PollFlags::HUP | PollFlags::NVAL);
                 return Ok((target_ready, wake_ready));
             }
             Err(rustix::io::Errno::INTR) => continue,
@@ -301,9 +299,7 @@ fn spawn_pipe_writer(fd: OwnedFd, data: Arc<Vec<u8>>) {
 /// another application, or cleared via [`clear_file_clipboard`].
 /// On failure, no active selection is replaced and `staged` is dropped by caller.
 pub fn copy_files_to_clipboard(staged: Arc<StagedClipboardDir>) -> Result<(), String> {
-    let _op_guard = CLIPBOARD_OP_LOCK
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
+    let _op_guard = CLIPBOARD_OP_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let payload = ClipboardPayload::from_paths(staged.files())?;
 
     let has_wayland = non_empty_env("WAYLAND_DISPLAY");
@@ -344,7 +340,10 @@ pub fn copy_files_to_clipboard(staged: Arc<StagedClipboardDir>) -> Result<(), St
     }
 
     if errors.is_empty() {
-        Err("No Wayland or X11 display session detected (WAYLAND_DISPLAY and DISPLAY are unset).".to_string())
+        Err(
+            "No Wayland or X11 display session detected (WAYLAND_DISPLAY and DISPLAY are unset)."
+                .to_string(),
+        )
     } else {
         Err(errors.join("; "))
     }
@@ -363,9 +362,7 @@ fn replace_active(new_active: ActiveClipboard) {
 /// Immediately release any active file clipboard selection and delete its
 /// temporary staging directory synchronously.
 pub fn clear_file_clipboard() {
-    let _op_guard = CLIPBOARD_OP_LOCK
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
+    let _op_guard = CLIPBOARD_OP_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let old = ACTIVE_CLIPBOARD
         .lock()
         .unwrap_or_else(|e| e.into_inner())
@@ -676,7 +673,9 @@ fn start_layer1_data_control(
                 return;
             }
             if state.cancelled {
-                let _ = ready_tx.send(Err("data-control selection was immediately cancelled".to_string()));
+                let _ = ready_tx.send(Err(
+                    "data-control selection was immediately cancelled".to_string()
+                ));
                 return;
             }
 
@@ -756,11 +755,7 @@ fn x11_intern(conn: &RustConnection, name: &str) -> Result<u32, String> {
         .map_err(|e| e.to_string())
 }
 
-fn x11_acquire_timestamp(
-    conn: &RustConnection,
-    window: u32,
-    timestamp_atom: u32,
-) -> u32 {
+fn x11_acquire_timestamp(conn: &RustConnection, window: u32, timestamp_atom: u32) -> u32 {
     if conn
         .change_property8(
             x11rb::protocol::xproto::PropMode::APPEND,
@@ -831,7 +826,8 @@ fn start_layer2_x11(
                 ) {
                     (Ok(a), Ok(b), Ok(c), Ok(d), Ok(e), Ok(f)) => (a, b, c, d, e, f),
                     _ => {
-                        let _ = ready_tx.send(Err("failed to intern X11 clipboard atoms".to_string()));
+                        let _ =
+                            ready_tx.send(Err("failed to intern X11 clipboard atoms".to_string()));
                         return;
                     }
                 };
@@ -844,8 +840,8 @@ fn start_layer2_x11(
                 }
             };
 
-            let win_aux =
-                x11rb::protocol::xproto::CreateWindowAux::new().event_mask(EventMask::PROPERTY_CHANGE);
+            let win_aux = x11rb::protocol::xproto::CreateWindowAux::new()
+                .event_mask(EventMask::PROPERTY_CHANGE);
             if let Err(e) = conn
                 .create_window(
                     x11rb::COPY_DEPTH_FROM_PARENT,
@@ -997,7 +993,8 @@ fn start_layer2_x11(
                                 target: req.target,
                                 property: notify_prop,
                             };
-                            let _ = conn.send_event(false, req.requestor, EventMask::NO_EVENT, notify);
+                            let _ =
+                                conn.send_event(false, req.requestor, EventMask::NO_EVENT, notify);
                             let _ = conn.flush();
                         }
                         X11Event::PropertyNotify(pn) => {
@@ -1318,7 +1315,9 @@ impl Dispatch<wl_data_device::WlDataDevice, ()> for WlCoreState {
                 state.pending_offers.push(id);
             }
             wl_data_device::Event::Selection { id: Some(offer) }
-            | wl_data_device::Event::Enter { id: Some(offer), .. } => {
+            | wl_data_device::Event::Enter {
+                id: Some(offer), ..
+            } => {
                 state.pending_offers.retain(|p| p != &offer);
                 offer.destroy();
             }
@@ -1455,7 +1454,8 @@ fn start_layer3_wl_data_device(
             let deadline = Instant::now() + LAYER3_FOCUS_TIMEOUT;
             while state.keyboard_enter_serial.is_none() {
                 if eq.dispatch_pending(&mut state).is_err() || conn.flush().is_err() {
-                    let _ = ready_tx.send(Err("Wayland connection closed before focus".to_string()));
+                    let _ =
+                        ready_tx.send(Err("Wayland connection closed before focus".to_string()));
                     return;
                 }
                 if state.keyboard_enter_serial.is_some() {
@@ -1484,7 +1484,8 @@ fn start_layer3_wl_data_device(
                         Ok((target_ready, wake_ready)) => {
                             if wake_ready && wake_signaled(wake_rx.as_fd()) {
                                 drop(guard);
-                                let _ = ready_tx.send(Err("clipboard operation cancelled".to_string()));
+                                let _ =
+                                    ready_tx.send(Err("clipboard operation cancelled".to_string()));
                                 return;
                             }
                             if target_ready {
@@ -1521,7 +1522,9 @@ fn start_layer3_wl_data_device(
                 return;
             }
             if state.cancelled {
-                let _ = ready_tx.send(Err("wl_data_device selection was immediately cancelled".to_string()));
+                let _ = ready_tx.send(Err(
+                    "wl_data_device selection was immediately cancelled".to_string()
+                ));
                 return;
             }
 

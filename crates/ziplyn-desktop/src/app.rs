@@ -3937,12 +3937,11 @@ impl ZiplynApp {
                     entries: entries.clone(),
                     encoding: encoding.clone(),
                 });
-                self.active_task = Some(self.runner.spawn_copy_to_clipboard(
-                    archive,
-                    entries,
-                    Some(pw),
-                    encoding,
-                ));
+                self.active_task =
+                    Some(
+                        self.runner
+                            .spawn_copy_to_clipboard(archive, entries, Some(pw), encoding),
+                    );
             }
         }
     }

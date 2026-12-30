@@ -1883,9 +1883,7 @@ impl TaskRunner {
                     bad_password,
                     tried_count,
                 },
-                CandidateRunOutcome::Err(err) => {
-                    map_task_error(id, TaskKind::CopyToClipboard, err)
-                }
+                CandidateRunOutcome::Err(err) => map_task_error(id, TaskKind::CopyToClipboard, err),
             };
             send_and_wake(&tx, &waker, event);
         });

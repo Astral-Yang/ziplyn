@@ -52,7 +52,10 @@ pub fn read_clipboard_password_candidates() -> Vec<Zeroizing<String>> {
 /// Whether this platform supports copying staged archive entries to the system
 /// file clipboard for pasting into a file manager.
 pub fn supports_file_clipboard() -> bool {
-    cfg!(all(unix, not(any(target_vendor = "apple", target_os = "android"))))
+    cfg!(all(
+        unix,
+        not(any(target_vendor = "apple", target_os = "android"))
+    ))
 }
 
 /// Publish `staged` extracted files/directories to the system file clipboard.
