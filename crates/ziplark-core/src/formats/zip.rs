@@ -2,19 +2,19 @@ use crate::encoding::NameDecoder;
 use crate::error::{Error, Result};
 use crate::formats::{
     before_prealloc_hook, collect_inputs_filtered, copy_watched_limited_with_buf, create_file,
-    create_symlink, file_set_len, file_write_all, path_conflict_key, prepare_dir, read_bounded,
-    report, restore_file_metadata_handle, worker_threads, AtomicExtractBudget, DestGuard,
-    ExtractBudget, ExtractErrorCollector, InputKind, COPY_CHUNK, IO_BUF_BYTES,
+    create_symlink_for_extract, file_set_len, file_write_all, path_conflict_key, prepare_dir,
+    read_bounded, report, restore_file_metadata_handle, worker_threads, AtomicExtractBudget,
+    DestGuard, ExtractBudget, ExtractErrorCollector, InputKind, COPY_CHUNK, IO_BUF_BYTES,
 };
 use crate::model::*;
 use crate::volumes::{PositionalFileReader, TwoSlotReader, VolumeReader, VolumeSet};
 use crate::{CreateOptions, ExtractOptions, Level, ListOptions, ProgressFn, ReadOptions};
 use std::collections::{BTreeSet, HashSet, VecDeque};
 use std::fs::File;
-use std::io::{self, BufWriter, Read, Seek, SeekFrom, Write};
+use std::io::{self, BufRead, BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Condvar, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 use zip::result::ZipError;
 use zip::write::{ExtendedFileOptions, FileOptions};
@@ -98,46 +98,210 @@ impl Seek for ZipSource {
     }
 }
 
-/// Guard against `zip 9.10` falling back past a corrupt trailing EOCD onto an
-/// embedded Store ZIP (e.g. `.docx`) inside the last 64 KiB of the file: if the
-/// first CDFH signature is damaged, `find_central_directory_end` can latch onto a
-/// later CDFH (giving a bogus non-zero `archive_offset` so
-/// `central_directory_abuts_end()` returns false) and silently open the inner ZIP.
-fn has_outer_abutting_eocd<R: Read + Seek>(reader: &mut R) -> io::Result<bool> {
+/// Minimum byte size of a single ZIP central directory file header (CDFH).
+const MIN_CDFH_SIZE: u64 = 46;
+/// Upper bound on symlink target payload read into memory during extraction (64 KiB).
+const MAX_SYMLINK_TARGET_BYTES: u64 = 64 * 1024;
+
+#[derive(Clone)]
+struct TailPatch {
+    offset: u64,
+    bytes: Arc<[u8]>,
+}
+
+/// Zero-copy seekable reader that forwards `[0, patch.offset)` to `inner` and
+/// serves `[patch.offset, virtual_len)` from an in-memory `Arc<[u8]>`.
+///
+/// When no patch is attached, `read` and `seek` delegate directly to `inner`.
+/// Cloning is O(1) whenever `R: Clone`, preserving parallel ZIP extraction/testing.
+#[derive(Clone)]
+pub(crate) struct PatchedTailReader<R> {
+    inner: R,
+    patch: Option<TailPatch>,
+    pos: u64,
+    inner_pos: Option<u64>,
+}
+
+impl<R> PatchedTailReader<R> {
+    fn new(inner: R) -> Self {
+        Self {
+            inner,
+            patch: None,
+            pos: 0,
+            inner_pos: None,
+        }
+    }
+
+    fn with_patch(inner: R, offset: u64, bytes: Vec<u8>) -> Self {
+        Self {
+            inner,
+            patch: Some(TailPatch {
+                offset,
+                bytes: Arc::from(bytes),
+            }),
+            pos: 0,
+            inner_pos: None,
+        }
+    }
+}
+
+impl<R: Read + Seek> Read for PatchedTailReader<R> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let Some(patch) = &self.patch else {
+            return self.inner.read(buf);
+        };
+        if buf.is_empty() {
+            return Ok(0);
+        }
+        if self.pos < patch.offset {
+            if self.inner_pos != Some(self.pos) {
+                let actual = self.inner.seek(SeekFrom::Start(self.pos))?;
+                self.inner_pos = Some(actual);
+            }
+            let max_inner = (patch.offset - self.pos).min(buf.len() as u64) as usize;
+            self.inner_pos = None;
+            let n = self.inner.read(&mut buf[..max_inner])?;
+            self.pos = self.pos.saturating_add(n as u64);
+            self.inner_pos = Some(self.pos);
+            return Ok(n);
+        }
+        let rel = self.pos - patch.offset;
+        if rel >= patch.bytes.len() as u64 {
+            return Ok(0);
+        }
+        let start = rel as usize;
+        let n = (patch.bytes.len() - start).min(buf.len());
+        buf[..n].copy_from_slice(&patch.bytes[start..start + n]);
+        self.pos += n as u64;
+        Ok(n)
+    }
+}
+
+impl<R: Seek> Seek for PatchedTailReader<R> {
+    fn seek(&mut self, pos: SeekFrom) -> io::Result<u64> {
+        let Some(patch) = &self.patch else {
+            return self.inner.seek(pos);
+        };
+        let vlen = patch
+            .offset
+            .checked_add(patch.bytes.len() as u64)
+            .ok_or_else(|| {
+                io::Error::new(io::ErrorKind::InvalidInput, "virtual tail length overflow")
+            })?;
+        let target = match pos {
+            SeekFrom::Start(n) => n,
+            SeekFrom::Current(delta) => self.pos.checked_add_signed(delta).ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "invalid seek to a negative or overflowing position",
+                )
+            })?,
+            SeekFrom::End(delta) => vlen.checked_add_signed(delta).ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "invalid seek to a negative or overflowing position",
+                )
+            })?,
+        };
+        self.pos = target;
+        Ok(target)
+    }
+}
+
+enum OuterTail {
+    Zip64 {
+        eocd_off: u64,
+        eocd: Vec<u8>,
+        may_be_zip64: bool,
+        single_disk: bool,
+        abuts: bool,
+    },
+    Zip32 {
+        eocd_off: u64,
+        eocd: Vec<u8>,
+        single_disk: bool,
+        entries_total: u16,
+        cd_size: u64,
+        cd_off: u64,
+        abuts: bool,
+    },
+}
+
+/// Inspect the trailing EOCD (and any immediately preceding ZIP64 Locator + EOCD64)
+/// in O(1) time without scanning the central directory.
+///
+/// Serves both:
+/// 1. The Issue #16 guard against falling back past a corrupt outer EOCD onto an
+///    embedded Store ZIP (e.g. `.docx`) inside the last 64 KiB.
+/// 2. The Issue #17 detection of non-sentinel EOCD64 records and >65,535-entry
+///    classic ZIP32 archives whose 16-bit entry count wrapped or clamped to `0xFFFF`.
+fn inspect_outer_tail<R: Read + Seek>(reader: &mut R) -> io::Result<Option<OuterTail>> {
     let file_len = reader.seek(SeekFrom::End(0))?;
     if file_len < 22 {
-        return Ok(false);
+        return Ok(None);
     }
-    let window = file_len.min(65_557) as usize;
-    let tail_start = file_len - window as u64;
-    let mut tail = vec![0u8; window];
-    reader.seek(SeekFrom::Start(tail_start))?;
-    reader.read_exact(&mut tail)?;
 
-    let Some(eocd_rel) = (0..=tail.len().saturating_sub(22)).rev().find(|&i| {
-        if &tail[i..i + 4] != b"PK\x05\x06" {
-            return false;
-        }
-        let comment_len = u16::from_le_bytes([tail[i + 20], tail[i + 21]]) as u64;
-        let eocd_off = tail_start + i as u64;
-        eocd_off
-            .checked_add(22)
-            .and_then(|v| v.checked_add(comment_len))
-            == Some(file_len)
-    }) else {
-        return Ok(false);
+    // Fast path: read up to the last 42 bytes once so comment-free archives get
+    // both the 22-byte EOCD and the immediately preceding 20-byte ZIP64 Locator
+    // window without an extra backward seek.
+    let fast_len = file_len.min(42) as usize;
+    let fast_start = file_len - fast_len as u64;
+    let mut fast_buf = [0u8; 42];
+    reader.seek(SeekFrom::Start(fast_start))?;
+    reader.read_exact(&mut fast_buf[..fast_len])?;
+    let eocd_fast = &fast_buf[fast_len - 22..fast_len];
+    let (eocd_off, eocd, cached_loc) = if &eocd_fast[0..4] == b"PK\x05\x06"
+        && u16::from_le_bytes([eocd_fast[20], eocd_fast[21]]) == 0
+    {
+        let loc = if fast_len == 42 {
+            let arr: [u8; 20] = fast_buf[..20].try_into().unwrap();
+            Some(arr)
+        } else {
+            None
+        };
+        (file_len - 22, eocd_fast.to_vec(), loc)
+    } else {
+        let window = file_len.min(65_557 + 20) as usize;
+        let tail_start = file_len - window as u64;
+        let mut tail = vec![0u8; window];
+        reader.seek(SeekFrom::Start(tail_start))?;
+        reader.read_exact(&mut tail)?;
+
+        let Some(eocd_rel) = (0..=tail.len().saturating_sub(22)).rev().find(|&i| {
+            if &tail[i..i + 4] != b"PK\x05\x06" {
+                return false;
+            }
+            let comment_len = u16::from_le_bytes([tail[i + 20], tail[i + 21]]) as u64;
+            let off = tail_start + i as u64;
+            off.checked_add(22).and_then(|v| v.checked_add(comment_len)) == Some(file_len)
+        }) else {
+            return Ok(None);
+        };
+        let loc = if eocd_rel >= 20 {
+            let arr: [u8; 20] = tail[eocd_rel - 20..eocd_rel].try_into().unwrap();
+            Some(arr)
+        } else {
+            None
+        };
+        (tail_start + eocd_rel as u64, tail[eocd_rel..].to_vec(), loc)
     };
-    let eocd = &tail[eocd_rel..];
-    let eocd_off = tail_start + eocd_rel as u64;
+
+    let disk_number = u16::from_le_bytes([eocd[4], eocd[5]]);
+    let disk_with_cd = u16::from_le_bytes([eocd[6], eocd[7]]);
+    let entries_this_disk = u16::from_le_bytes([eocd[8], eocd[9]]);
+    let entries_total = u16::from_le_bytes([eocd[10], eocd[11]]);
+    let cd_size = u32::from_le_bytes([eocd[12], eocd[13], eocd[14], eocd[15]]) as u64;
+    let cd_off = u32::from_le_bytes([eocd[16], eocd[17], eocd[18], eocd[19]]) as u64;
+    let may_be_zip64 =
+        entries_total == u16::MAX || cd_size == u32::MAX as u64 || cd_off == u32::MAX as u64;
 
     // Prefer a valid ZIP64 Locator + EOCD64 directly preceding the EOCD regardless
     // of whether the classic EOCD fields contain 0xFFFF / 0xFFFFFFFF sentinels.
-    if eocd_off >= 20 {
-        let mut loc = [0u8; 20];
-        reader.seek(SeekFrom::Start(eocd_off - 20))?;
-        reader.read_exact(&mut loc)?;
+    if let Some(loc) = cached_loc {
         if &loc[0..4] == b"PK\x06\x07" {
+            let loc_disk_with_cd = u32::from_le_bytes(loc[4..8].try_into().unwrap());
             let eocd64_off = u64::from_le_bytes(loc[8..16].try_into().unwrap());
+            let loc_num_disks = u32::from_le_bytes(loc[16..20].try_into().unwrap());
             if eocd64_off
                 .checked_add(56)
                 .is_some_and(|end| end <= eocd_off - 20)
@@ -153,35 +317,260 @@ fn has_outer_abutting_eocd<R: Read + Seek>(reader: &mut R) -> io::Result<bool> {
                             .and_then(|v| v.checked_add(record_size))
                             == Some(eocd_off - 20)
                     {
+                        let disk64 = u32::from_le_bytes(eocd64[16..20].try_into().unwrap());
+                        let disk64_cd = u32::from_le_bytes(eocd64[20..24].try_into().unwrap());
+                        let entries64_this_disk =
+                            u64::from_le_bytes(eocd64[24..32].try_into().unwrap());
+                        let entries64_total =
+                            u64::from_le_bytes(eocd64[32..40].try_into().unwrap());
                         let cd64_size = u64::from_le_bytes(eocd64[40..48].try_into().unwrap());
                         let cd64_off = u64::from_le_bytes(eocd64[48..56].try_into().unwrap());
-                        return Ok(cd64_off.checked_add(cd64_size) == Some(eocd64_off));
+                        let abuts = cd64_off.checked_add(cd64_size) == Some(eocd64_off);
+                        let single_disk = disk_number == 0
+                            && disk_with_cd == 0
+                            && loc_num_disks <= 1
+                            && loc_disk_with_cd == 0
+                            && disk64 == 0
+                            && disk64_cd == 0
+                            && entries64_this_disk == entries64_total;
+                        return Ok(Some(OuterTail::Zip64 {
+                            eocd_off,
+                            eocd,
+                            may_be_zip64,
+                            single_disk,
+                            abuts,
+                        }));
                     }
                 }
             }
         }
     }
 
-    let cd_size = u32::from_le_bytes([eocd[12], eocd[13], eocd[14], eocd[15]]) as u64;
-    let cd_off = u32::from_le_bytes([eocd[16], eocd[17], eocd[18], eocd[19]]) as u64;
-    Ok(cd_off.checked_add(cd_size) == Some(eocd_off))
+    let single_disk = disk_number == 0 && disk_with_cd == 0 && entries_this_disk == entries_total;
+    let abuts = cd_off.checked_add(cd_size) == Some(eocd_off);
+    Ok(Some(OuterTail::Zip32 {
+        eocd_off,
+        eocd,
+        single_disk,
+        entries_total,
+        cd_size,
+        cd_off,
+        abuts,
+    }))
 }
 
-fn open_archive<R: Read + Seek>(source: R) -> Result<ZipArchive<R>> {
-    let archive = ZipArchive::new(source).map_err(map_zip_err)?;
-    if archive.offset() == 0 {
-        return Ok(archive);
+fn patch_eocd32_sentinels(mut eocd: Vec<u8>) -> Vec<u8> {
+    eocd[8..10].copy_from_slice(&u16::MAX.to_le_bytes());
+    eocd[10..12].copy_from_slice(&u16::MAX.to_le_bytes());
+    eocd[12..16].copy_from_slice(&u32::MAX.to_le_bytes());
+    eocd[16..20].copy_from_slice(&u32::MAX.to_le_bytes());
+    eocd
+}
+
+fn build_synthetic_zip64_tail(
+    eocd64_off: u64,
+    actual_count: u64,
+    cd_size: u64,
+    cd_off: u64,
+    comment: &[u8],
+) -> Vec<u8> {
+    let mut out = Vec::with_capacity(56 + 20 + 22 + comment.len());
+    // EOCD64 (56 bytes)
+    out.extend_from_slice(b"PK\x06\x06");
+    out.extend_from_slice(&44u64.to_le_bytes()); // record size (56 - 12)
+    out.extend_from_slice(&45u16.to_le_bytes()); // version made by (ZIP64 4.5)
+    out.extend_from_slice(&45u16.to_le_bytes()); // version needed (ZIP64 4.5)
+    out.extend_from_slice(&0u32.to_le_bytes()); // disk number
+    out.extend_from_slice(&0u32.to_le_bytes()); // disk with CD
+    out.extend_from_slice(&actual_count.to_le_bytes());
+    out.extend_from_slice(&actual_count.to_le_bytes());
+    out.extend_from_slice(&cd_size.to_le_bytes());
+    out.extend_from_slice(&cd_off.to_le_bytes());
+    // ZIP64 Locator (20 bytes)
+    out.extend_from_slice(b"PK\x06\x07");
+    out.extend_from_slice(&0u32.to_le_bytes()); // disk with EOCD64
+    out.extend_from_slice(&eocd64_off.to_le_bytes());
+    out.extend_from_slice(&1u32.to_le_bytes()); // total disks
+
+    // Classic EOCD32 with ZIP64 sentinels + original comment
+    out.extend_from_slice(b"PK\x05\x06");
+    out.extend_from_slice(&0u16.to_le_bytes());
+    out.extend_from_slice(&0u16.to_le_bytes());
+    out.extend_from_slice(&u16::MAX.to_le_bytes());
+    out.extend_from_slice(&u16::MAX.to_le_bytes());
+    out.extend_from_slice(&u32::MAX.to_le_bytes());
+    out.extend_from_slice(&u32::MAX.to_le_bytes());
+    out.extend_from_slice(&(comment.len() as u16).to_le_bytes());
+    out.extend_from_slice(comment);
+    out
+}
+
+/// Sequentially scan central directory file headers in `[cd_start, eocd_off)` using
+/// a buffered reader. Rejects bad signatures, truncated entries, or misalignment.
+fn scan_central_directory_count<R: Read + Seek>(
+    reader: &mut R,
+    cd_start: u64,
+    eocd_off: u64,
+) -> Result<u64> {
+    if cd_start > eocd_off {
+        return Err(Error::corrupt("central directory starts past EOCD"));
     }
-    let mut source = archive.into_inner();
-    if has_outer_abutting_eocd(&mut source)? {
+    reader.seek(SeekFrom::Start(cd_start))?;
+    let mut buffered = io::BufReader::with_capacity(64 * 1024, reader);
+    let mut pos = cd_start;
+    let mut count = 0u64;
+    let mut hdr = [0u8; MIN_CDFH_SIZE as usize];
+
+    while pos < eocd_off {
+        if eocd_off - pos < MIN_CDFH_SIZE {
+            return Err(Error::corrupt(
+                "truncated central directory header before EOCD",
+            ));
+        }
+        if let Err(e) = buffered.read_exact(&mut hdr) {
+            return Err(if e.kind() == io::ErrorKind::UnexpectedEof {
+                Error::corrupt("unexpected EOF reading central directory header")
+            } else {
+                Error::Io(e)
+            });
+        }
+        if &hdr[0..4] != b"PK\x01\x02" {
+            return Err(Error::corrupt(
+                "invalid central directory file header signature",
+            ));
+        }
+        let name_len = u16::from_le_bytes([hdr[28], hdr[29]]) as u64;
+        let extra_len = u16::from_le_bytes([hdr[30], hdr[31]]) as u64;
+        let comment_len = u16::from_le_bytes([hdr[32], hdr[33]]) as u64;
+        let var_len = name_len + extra_len + comment_len;
+        let next = pos
+            .checked_add(MIN_CDFH_SIZE)
+            .and_then(|v| v.checked_add(var_len))
+            .ok_or_else(|| Error::corrupt("central directory offset overflow"))?;
+        if next > eocd_off {
+            return Err(Error::corrupt("central directory entry extends past EOCD"));
+        }
+        let mut to_skip = var_len;
+        while to_skip > 0 {
+            let avail = match buffered.fill_buf() {
+                Ok(buf) => buf,
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                Err(e) => return Err(Error::Io(e)),
+            };
+            if avail.is_empty() {
+                return Err(Error::corrupt(
+                    "unexpected EOF skipping central directory entry",
+                ));
+            }
+            let step = (avail.len() as u64).min(to_skip) as usize;
+            buffered.consume(step);
+            to_skip -= step as u64;
+        }
+        pos = next;
+        count += 1;
+    }
+
+    if pos != eocd_off {
+        return Err(Error::corrupt(
+            "central directory end does not align with EOCD",
+        ));
+    }
+    Ok(count)
+}
+
+fn open_archive<R: Read + Seek>(mut source: R) -> Result<ZipArchive<PatchedTailReader<R>>> {
+    let tail = inspect_outer_tail(&mut source)?;
+    let (outer_abuts, wrapped) = match tail {
+        Some(OuterTail::Zip64 {
+            eocd_off,
+            eocd,
+            may_be_zip64,
+            single_disk,
+            abuts,
+        }) => {
+            if !may_be_zip64 && abuts {
+                if !single_disk {
+                    // Reject multi-disk EOCD64 rather than letting `zip 9.10` skip
+                    // it and silently open the non-sentinel classic EOCD as Zip32.
+                    return Err(Error::other(
+                        "Support for multi-disk files is not implemented",
+                    ));
+                }
+                // Scenario A: valid single-disk abutting EOCD64 whose classic EOCD
+                // omitted ZIP64 sentinels. Patch only the trailing classic EOCD so
+                // `zip 9.10` reads the original Locator64, EOCD64, and extensible data.
+                let patched = patch_eocd32_sentinels(eocd);
+                (
+                    abuts,
+                    PatchedTailReader::with_patch(source, eocd_off, patched),
+                )
+            } else {
+                (abuts, PatchedTailReader::new(source))
+            }
+        }
+        Some(OuterTail::Zip32 {
+            eocd_off,
+            eocd,
+            single_disk,
+            entries_total,
+            cd_size,
+            cd_off,
+            abuts,
+        }) => {
+            let min_overflow_bytes = if entries_total == u16::MAX {
+                65_536u64 * MIN_CDFH_SIZE
+            } else {
+                (entries_total as u64 + 65_536u64) * MIN_CDFH_SIZE
+            };
+            if single_disk && abuts && cd_size >= min_overflow_bytes {
+                // Scenario B: central directory is large enough to hold > 65,535 CDFHs
+                // without an EOCD64. Scan strictly to `eocd_off` before synthesizing one.
+                let actual_count = scan_central_directory_count(&mut source, cd_off, eocd_off)?;
+                if actual_count > entries_total as u64 {
+                    if (actual_count & 0xFFFF) != entries_total as u64 && entries_total != u16::MAX
+                    {
+                        return Err(Error::corrupt(format!(
+                            "ZIP central directory entry count mismatch (header {entries_total}, actual {actual_count})"
+                        )));
+                    }
+                    let comment = &eocd[22..];
+                    let synthetic = build_synthetic_zip64_tail(
+                        eocd_off,
+                        actual_count,
+                        cd_size,
+                        cd_off,
+                        comment,
+                    );
+                    (
+                        abuts,
+                        PatchedTailReader::with_patch(source, eocd_off, synthetic),
+                    )
+                } else if actual_count < entries_total as u64 {
+                    return Err(Error::corrupt(format!(
+                        "ZIP central directory entry count mismatch (header {entries_total}, actual {actual_count})"
+                    )));
+                } else {
+                    (abuts, PatchedTailReader::new(source))
+                }
+            } else {
+                (abuts, PatchedTailReader::new(source))
+            }
+        }
+        None => (false, PatchedTailReader::new(source)),
+    };
+
+    let archive = ZipArchive::new(wrapped).map_err(map_zip_err)?;
+    if archive.offset() != 0 && outer_abuts {
         return Err(Error::corrupt(
             "outer ZIP central directory is corrupted or inconsistent",
         ));
     }
-    ZipArchive::new(source).map_err(map_zip_err)
+    Ok(archive)
 }
 
-pub(crate) fn open_zip_archive(path: &Path) -> Result<(VolumeSet, ZipArchive<ZipSource>)> {
+pub(crate) fn open_zip_archive(
+    path: &Path,
+) -> Result<(VolumeSet, ZipArchive<PatchedTailReader<ZipSource>>)> {
     let set = VolumeSet::inspect(path);
     let source = if let Some(pr) = VolumeReader::try_positional(&set)? {
         ZipSource::Positional(pr)
@@ -511,13 +900,30 @@ fn extract_sequential<R: Read + Seek>(
         // path, flagged in the unix mode. Writing it out as a file would leave
         // a text file where the link should be.
         if mode.is_some_and(|m| m & S_IFMT == S_IFLNK) {
-            let mut target = String::new();
-            entry.read_to_string(&mut target)?;
+            let mut raw = Vec::new();
+            let cap = opts
+                .limits
+                .max_file_bytes
+                .map_or(MAX_SYMLINK_TARGET_BYTES, |limit| {
+                    limit.min(MAX_SYMLINK_TARGET_BYTES)
+                });
+            (&mut entry)
+                .take(cap.saturating_add(1))
+                .read_to_end(&mut raw)?;
+            budget.check_entry_bytes(name, raw.len() as u64)?;
+            if raw.len() as u64 > cap {
+                return Err(Error::corrupt(format!(
+                    "symlink target for '{name}' exceeds {MAX_SYMLINK_TARGET_BYTES} bytes"
+                )));
+            }
+            let target = String::from_utf8(raw)
+                .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+            budget.commit_bytes(target.len() as u64);
             crate::formats::prepare_leaf(&out_path, opts.overwrite)?;
             if opts.overwrite {
                 let _ = std::fs::remove_file(&out_path);
             }
-            create_symlink(&target, &out_path)?;
+            create_symlink_for_extract(&target, &out_path, opts.overwrite)?;
             guard.forget(&out_path);
             report.files_written += 1;
             crate::formats::report(
@@ -578,8 +984,8 @@ fn extract_sequential<R: Read + Seek>(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn try_extract_parallel(
-    archive: &mut ZipArchive<PositionalFileReader>,
+fn try_extract_parallel<R>(
+    archive: &mut ZipArchive<R>,
     names: &[String],
     bytes_total: u64,
     total_entries: u64,
@@ -588,7 +994,10 @@ fn try_extract_parallel(
     opts: &ExtractOptions,
     threads: usize,
     progress: ProgressFn,
-) -> Result<Option<ExtractReport>> {
+) -> Result<Option<ExtractReport>>
+where
+    R: Read + Seek + Clone + Send + Sync,
+{
     // Phase 1: 100% read-only pre-scan — validate paths, detect symlinks and
     // file/dir/case conflicts without touching the filesystem.
     let mut guard = DestGuard::new(&opts.dest);
@@ -712,7 +1121,7 @@ fn try_extract_parallel(
     };
     let remaining = AtomicUsize::new(n_workers);
     let overwrite = opts.overwrite;
-    let base_archive: &ZipArchive<PositionalFileReader> = archive;
+    let base_archive: &ZipArchive<R> = archive;
 
     std::thread::scope(|scope| {
         for _ in 0..n_workers {
@@ -1098,15 +1507,18 @@ fn build_work_chunks(
     large
 }
 
-fn test_parallel(
-    base_archive: &ZipArchive<PositionalFileReader>,
+fn test_parallel<R>(
+    base_archive: &ZipArchive<R>,
     names: &[String],
     sizes: &[u64],
     total: u64,
     pw: Option<&str>,
     threads: usize,
     progress: ProgressFn,
-) -> Result<TestReport> {
+) -> Result<TestReport>
+where
+    R: Read + Seek + Clone + Send + Sync,
+{
     let chunks = build_work_chunks(sizes.len(), |i| sizes[i]);
     let next_idx = AtomicUsize::new(0);
     let tested = AtomicU64::new(0);
@@ -2278,7 +2690,7 @@ pub(crate) struct ZipSession {
     canonical_prefix_len: usize,
     /// First index in `0..canonical_prefix_len` whose name ends with `'/'`, if any.
     first_dir_idx: Option<usize>,
-    archive: ZipArchive<PositionalFileReader>,
+    archive: ZipArchive<PatchedTailReader<PositionalFileReader>>,
 }
 
 /// True iff `normalize(s) == s` under every supported legacy code page.

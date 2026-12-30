@@ -1007,6 +1007,53 @@ pub fn create_symlink(target: &str, link: &Path) -> Result<()> {
     Ok(())
 }
 
+/// Windows `ERROR_PRIVILEGE_NOT_HELD` returned when creating a symlink without
+/// Developer Mode or `SeCreateSymbolicLinkPrivilege`.
+#[cfg(any(windows, test))]
+const WINDOWS_ERROR_PRIVILEGE_NOT_HELD: i32 = 1314;
+
+/// Try creating a symlink via `try_symlink`, falling back to writing `target` as a
+/// plain UTF-8 file only on Windows `ERROR_PRIVILEGE_NOT_HELD` (`os error 1314`).
+/// All other errors are returned unchanged.
+#[cfg(any(windows, test))]
+pub(crate) fn create_symlink_or_fallback<F>(
+    target: &str,
+    link: &Path,
+    overwrite: bool,
+    try_symlink: F,
+) -> Result<()>
+where
+    F: FnOnce(&str, &Path) -> io::Result<()>,
+{
+    match try_symlink(target, link) {
+        Ok(()) => Ok(()),
+        Err(err) if err.raw_os_error() == Some(WINDOWS_ERROR_PRIVILEGE_NOT_HELD) => {
+            let mut file = create_file(link, overwrite)?;
+            file.write_all(target.as_bytes())?;
+            Ok(())
+        }
+        Err(err) => Err(Error::Io(err)),
+    }
+}
+
+/// Create a symlink during archive extraction.
+///
+/// On Unix this behaves identically to [`create_symlink`]. On Windows it first
+/// attempts a native file symlink, and only when the OS returns
+/// `ERROR_PRIVILEGE_NOT_HELD` (`os error 1314`) degrades to writing the target
+/// path string as a regular UTF-8 file (matching 7-Zip's behavior).
+#[cfg(unix)]
+pub fn create_symlink_for_extract(target: &str, link: &Path, _overwrite: bool) -> Result<()> {
+    create_symlink(target, link)
+}
+
+#[cfg(windows)]
+pub fn create_symlink_for_extract(target: &str, link: &Path, overwrite: bool) -> Result<()> {
+    create_symlink_or_fallback(target, link, overwrite, |t, l| {
+        std::os::windows::fs::symlink_file(t, l)
+    })
+}
+
 /// Restore a link entry.
 ///
 /// A **hard** link's target names a file inside the archive, so it goes through
@@ -1039,9 +1086,9 @@ pub fn unpack_link(
     }
 
     if is_symlink {
-        create_symlink(target, out_path)?;
-        // This path is a symlink now — it must never be remembered as a
-        // directory that is safe to descend through.
+        create_symlink_for_extract(target, out_path, overwrite)?;
+        // This path is a symlink now (or a degraded plain file on unprivileged
+        // Windows) — never remember it as a directory safe to descend through.
         guard.forget(out_path);
     } else {
         let src = guard.join(target)?;
@@ -1749,5 +1796,76 @@ mod tests {
         assert!(s6.contains(&format!("f{}.bin", MAX_CLEANUP_FAILURES - 1)));
         assert!(!s6.contains(&format!("f{MAX_CLEANUP_FAILURES}.bin")));
         assert!(s6.contains("and 5 more cleanup failures"));
+    }
+
+    #[test]
+    fn create_symlink_or_fallback_handles_1314_and_preserves_other_errors() {
+        let dir = tempfile::Builder::new()
+            .prefix("ziplyn_symlink_1314_")
+            .tempdir()
+            .unwrap();
+
+        // 1. OS error 1314 degrades to writing target text as a plain UTF-8 file.
+        let link1 = dir.path().join("link_degraded");
+        create_symlink_or_fallback("../dir/target.txt", &link1, false, |_, _| {
+            Err(io::Error::from_raw_os_error(
+                WINDOWS_ERROR_PRIVILEGE_NOT_HELD,
+            ))
+        })
+        .unwrap();
+        let md = std::fs::symlink_metadata(&link1).unwrap();
+        assert!(md.file_type().is_file());
+        assert!(!md.file_type().is_symlink());
+        assert_eq!(
+            std::fs::read_to_string(&link1).unwrap(),
+            "../dir/target.txt"
+        );
+
+        // 2. Non-1314 raw OS error (e.g. ERROR_ACCESS_DENIED = 5) is propagated without fallback.
+        let link2 = dir.path().join("link_denied");
+        let err = create_symlink_or_fallback("target.txt", &link2, false, |_, _| {
+            Err(io::Error::from_raw_os_error(5))
+        })
+        .unwrap_err();
+        assert!(matches!(err, Error::Io(ref e) if e.raw_os_error() == Some(5)));
+        assert!(!link2.exists());
+
+        // 3. AlreadyExists is propagated without overwriting existing file.
+        let link3 = dir.path().join("link_exists");
+        std::fs::write(&link3, b"keep-me").unwrap();
+        let err = create_symlink_or_fallback("new-target", &link3, true, |_, _| {
+            Err(io::Error::new(io::ErrorKind::AlreadyExists, "exists"))
+        })
+        .unwrap_err();
+        assert!(matches!(err, Error::Io(ref e) if e.kind() == io::ErrorKind::AlreadyExists));
+        assert_eq!(std::fs::read(&link3).unwrap(), b"keep-me");
+
+        // 4. Error 1314 with overwrite = false must not overwrite an existing file.
+        let link4 = dir.path().join("link_no_overwrite");
+        std::fs::write(&link4, b"original").unwrap();
+        let err = create_symlink_or_fallback("replacement", &link4, false, |_, _| {
+            Err(io::Error::from_raw_os_error(
+                WINDOWS_ERROR_PRIVILEGE_NOT_HELD,
+            ))
+        })
+        .unwrap_err();
+        assert!(err.to_string().contains("already exists"));
+        assert_eq!(std::fs::read(&link4).unwrap(), b"original");
+
+        // 5. Error 1314 with overwrite = true replaces existing file content.
+        let link5 = dir.path().join("link_overwrite");
+        std::fs::write(&link5, b"old").unwrap();
+        create_symlink_or_fallback("new-utf8-目标", &link5, true, |_, _| {
+            Err(io::Error::from_raw_os_error(
+                WINDOWS_ERROR_PRIVILEGE_NOT_HELD,
+            ))
+        })
+        .unwrap();
+        assert_eq!(std::fs::read_to_string(&link5).unwrap(), "new-utf8-目标");
+
+        // 6. Successful native symlink call skips fallback completely.
+        let link6 = dir.path().join("link_native_ok");
+        create_symlink_or_fallback("ignored", &link6, false, |_, _| Ok(())).unwrap();
+        assert!(!link6.exists());
     }
 }

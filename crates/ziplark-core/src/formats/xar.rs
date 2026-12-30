@@ -15,8 +15,8 @@
 use crate::error::{Error, Result};
 use crate::formats::cpio::{next_header, restore_metadata, skip_bytes, wrap_compressed_stream};
 use crate::formats::{
-    copy_watched_limited, create_file, create_symlink, ensure_parent, prepare_dir, prepare_leaf,
-    report, DestGuard, ExtractBudget,
+    copy_watched_limited, create_file, create_symlink_for_extract, ensure_parent, prepare_dir,
+    prepare_leaf, report, DestGuard, ExtractBudget,
 };
 use crate::model::*;
 use crate::{ExtractOptions, ListOptions, ProgressFn, ReadOptions};
@@ -505,7 +505,7 @@ pub fn extract(
                     if opts.overwrite {
                         let _ = std::fs::remove_file(&out_path);
                     }
-                    create_symlink(&target, &out_path)?;
+                    create_symlink_for_extract(&target, &out_path, opts.overwrite)?;
                     guard.forget(&out_path);
                     report_out.files_written += 1;
                     continue;

@@ -2856,7 +2856,7 @@ enum RandomDiffSide<'a> {
         locs: &'a [formats::tar::TarEntryLoc],
     },
     Zip {
-        archive: zip::ZipArchive<formats::zip::ZipSource>,
+        archive: zip::ZipArchive<formats::zip::PatchedTailReader<formats::zip::ZipSource>>,
         pw: Option<String>,
     },
 }

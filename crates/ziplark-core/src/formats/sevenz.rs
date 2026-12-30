@@ -2,10 +2,10 @@ use crate::error::{Error, Result};
 use crate::formats::async_writer::{AsyncFileWriter, WriteJob, ASYNC_MAX_FILE_BYTES};
 use crate::formats::{
     attach_cleanup_error, before_prealloc_hook, collect_inputs_filtered, copy_watched,
-    copy_watched_limited_with_buf, create_file, create_symlink, file_remove, file_set_len,
-    file_write_all, path_conflict_key, prepare_dir, prepare_leaf, read_bounded, report,
-    restore_file_metadata_handle, worker_threads, AtomicExtractBudget, DestGuard, ExtractBudget,
-    ExtractErrorCollector, InputKind, COPY_CHUNK, IO_BUF_BYTES,
+    copy_watched_limited_with_buf, create_file, create_symlink_for_extract, file_remove,
+    file_set_len, file_write_all, path_conflict_key, prepare_dir, prepare_leaf, read_bounded,
+    report, restore_file_metadata_handle, worker_threads, AtomicExtractBudget, DestGuard,
+    ExtractBudget, ExtractErrorCollector, InputKind, COPY_CHUNK, IO_BUF_BYTES,
 };
 use crate::model::*;
 use crate::volumes::{PositionalFileReader, ReaderSource, VolumeReader, VolumeSet};
@@ -425,7 +425,7 @@ pub fn extract(path: &Path, opts: &ExtractOptions, progress: ProgressFn) -> Resu
                 if opts.overwrite {
                     let _ = std::fs::remove_file(&out_path);
                 }
-                create_symlink(&target, &out_path)
+                create_symlink_for_extract(&target, &out_path, opts.overwrite)
             });
             if let Err(e) = made {
                 first_error = Some(e);
