@@ -6,7 +6,38 @@ use std::sync::mpsc::{self, Receiver, TryRecvError};
 
 const API: &str = "https://api.github.com/repos/Astral-Yang/ziplyn/releases/latest";
 const RELEASES: &str = "https://github.com/Astral-Yang/ziplyn/releases";
+pub const STORE_PROTOCOL_URL: &str = "ms-windows-store://pdp/?ProductId=9NQ523WH0WSG";
+pub const STORE_WEB_URL: &str = "https://apps.microsoft.com/detail/9NQ523WH0WSG";
 pub const CURRENT: &str = env!("ZIPLYN_VERSION");
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InstallChannel {
+    MicrosoftStore,
+    #[cfg_attr(not(windows), allow(dead_code))]
+    Portable,
+    Standard,
+}
+
+impl Default for InstallChannel {
+    fn default() -> Self {
+        Self::detect()
+    }
+}
+
+impl InstallChannel {
+    pub fn detect() -> Self {
+        #[cfg(windows)]
+        {
+            if ziplark_core::shell::windows::package_family().is_some() {
+                return Self::MicrosoftStore;
+            }
+            if crate::config_dir::is_portable() {
+                return Self::Portable;
+            }
+        }
+        Self::Standard
+    }
+}
 
 #[derive(Default, Debug, PartialEq)]
 pub enum Status {
@@ -23,9 +54,21 @@ pub enum Status {
     Failed,
 }
 
-fn package_name(version: &Version) -> Option<String> {
-    match (std::env::consts::OS, std::env::consts::ARCH) {
-        ("windows", "x86_64") => Some(format!("Ziplyn-{version}-x64.msi")),
+fn package_name_for_target(
+    channel: InstallChannel,
+    os: &str,
+    arch: &str,
+    version: &Version,
+) -> Option<String> {
+    if channel == InstallChannel::MicrosoftStore {
+        return None;
+    }
+    match (os, arch) {
+        ("windows", "x86_64") => match channel {
+            InstallChannel::Portable => Some(format!("Ziplyn-{version}-windows-x64-portable.zip")),
+            InstallChannel::Standard => Some(format!("Ziplyn-{version}-x64.msi")),
+            InstallChannel::MicrosoftStore => None,
+        },
         ("macos", "aarch64") => Some(format!("Ziplyn-{version}-macos-arm64.dmg")),
         ("macos", "x86_64") => Some(format!("Ziplyn-{version}-macos-x64.dmg")),
         ("linux", "x86_64") if std::env::var_os("APPIMAGE").is_some() => {
@@ -38,7 +81,23 @@ fn package_name(version: &Version) -> Option<String> {
     }
 }
 
-fn parse(code: &[u8], body: &[u8], current: &str) -> Status {
+pub fn package_name_for(channel: InstallChannel, version: &Version) -> Option<String> {
+    package_name_for_target(channel, std::env::consts::OS, std::env::consts::ARCH, version)
+}
+
+fn open_urls_with_fallback<F>(urls: &[&str], mut opener: F) -> bool
+where
+    F: FnMut(&str) -> Result<(), String>,
+{
+    for url in urls {
+        if opener(url).is_ok() {
+            return true;
+        }
+    }
+    false
+}
+
+fn parse(code: &[u8], body: &[u8], current: &str, channel: InstallChannel) -> Status {
     match code {
         b"404" => return Status::Unpublished,
         b"403" | b"429" => return Status::RateLimited,
@@ -66,7 +125,7 @@ fn parse(code: &[u8], body: &[u8], current: &str) -> Status {
     if !version.cmp_precedence(&installed).is_gt() {
         return Status::Current;
     }
-    let package = package_name(&version).filter(|name| {
+    let package = package_name_for(channel, &version).filter(|name| {
         data["assets"].as_array().is_some_and(|assets| {
             assets.iter().any(|asset| {
                 asset["name"].as_str() == Some(name.as_str()) && asset["state"] == "uploaded"
@@ -79,7 +138,7 @@ fn parse(code: &[u8], body: &[u8], current: &str) -> Status {
     }
 }
 
-fn fetch() -> Status {
+fn fetch(channel: InstallChannel) -> Status {
     #[cfg(windows)]
     let mut cmd = {
         use std::os::windows::process::CommandExt;
@@ -119,12 +178,14 @@ fn fetch() -> Status {
         return Status::Failed;
     }
     let (body, code) = result.stdout.split_at(result.stdout.len() - 3);
-    parse(code, body, CURRENT)
+    parse(code, body, CURRENT, channel)
 }
 
 #[derive(Default)]
 pub struct Updates {
     pub status: Status,
+    pub channel: InstallChannel,
+    pub auto_checked: bool,
     pending: Option<Receiver<Status>>,
     browser: Option<Receiver<bool>>,
     pub browser_error: bool,
@@ -135,16 +196,56 @@ impl Updates {
         self.status == Status::Idle
     }
 
+    pub fn is_store(&self) -> bool {
+        self.channel == InstallChannel::MicrosoftStore
+    }
+
+    pub fn available_tag(&self) -> Option<&str> {
+        match &self.status {
+            Status::Available { tag, .. } => Some(tag.as_str()),
+            _ => None,
+        }
+    }
+
+    pub fn maybe_auto_check(&mut self, enabled: bool, waker: Option<cpui::Waker>) -> bool {
+        if !enabled || self.auto_checked || !self.is_idle() {
+            return false;
+        }
+        self.auto_checked = true;
+        self.check(waker);
+        true
+    }
+
     pub fn check(&mut self, waker: Option<cpui::Waker>) {
         if self.pending.is_some() {
             return;
         }
+        let channel = self.channel;
         let (tx, rx) = mpsc::channel();
         self.pending = Some(rx);
         self.status = Status::Checking;
         self.browser_error = false;
         std::thread::spawn(move || {
-            let _ = tx.send(fetch());
+            let _ = tx.send(fetch(channel));
+            if let Some(w) = waker {
+                w.wake();
+            }
+        });
+    }
+
+    pub fn open_store(&mut self, waker: Option<cpui::Waker>) {
+        if self.browser.is_some() {
+            return;
+        }
+        let (tx, rx) = mpsc::channel();
+        self.browser = Some(rx);
+        self.browser_error = false;
+        std::thread::spawn(move || {
+            let ok = open_urls_with_fallback(
+                &[STORE_PROTOCOL_URL, STORE_WEB_URL],
+                crate::platform::open_release_url,
+            );
+            let _ = tx.send(ok);
             if let Some(w) = waker {
                 w.wake();
             }
@@ -152,6 +253,10 @@ impl Updates {
     }
 
     pub fn open(&mut self, download: bool, waker: Option<cpui::Waker>) {
+        if download && self.is_store() {
+            self.open_store(waker);
+            return;
+        }
         if self.browser.is_some() {
             return;
         }
@@ -212,36 +317,66 @@ mod tests {
     fn numeric_versions_and_no_downgrades() {
         let body = release("v1.0.10", serde_json::json!([]));
         assert!(matches!(
-            parse(b"200", &body, "1.0.9"),
+            parse(b"200", &body, "1.0.9", InstallChannel::Standard),
             Status::Available { package: None, .. }
         ));
         for current in ["1.0.10", "1.0.10+build", "2.0.0"] {
-            assert_eq!(parse(b"200", &body, current), Status::Current);
+            assert_eq!(
+                parse(b"200", &body, current, InstallChannel::Standard),
+                Status::Current
+            );
         }
         assert!(matches!(
-            parse(b"200", &release("1.1.0", serde_json::json!([])), "1.0.0"),
+            parse(
+                b"200",
+                &release("1.1.0", serde_json::json!([])),
+                "1.0.0",
+                InstallChannel::Standard
+            ),
             Status::Available { .. }
         ));
     }
 
     #[test]
     fn no_release_and_network_errors_are_distinct() {
-        assert_eq!(parse(b"404", b"", CURRENT), Status::Unpublished);
-        assert_eq!(parse(b"429", b"", CURRENT), Status::RateLimited);
-        assert_eq!(parse(b"500", b"", CURRENT), Status::Failed);
-        assert_eq!(parse(b"200", b"invalid", CURRENT), Status::Failed);
+        assert_eq!(
+            parse(b"404", b"", CURRENT, InstallChannel::Standard),
+            Status::Unpublished
+        );
+        assert_eq!(
+            parse(b"429", b"", CURRENT, InstallChannel::Standard),
+            Status::RateLimited
+        );
+        assert_eq!(
+            parse(b"500", b"", CURRENT, InstallChannel::Standard),
+            Status::Failed
+        );
+        assert_eq!(
+            parse(b"200", b"invalid", CURRENT, InstallChannel::Standard),
+            Status::Failed
+        );
         for flag in ["draft", "prerelease"] {
             let mut data: serde_json::Value =
                 serde_json::from_slice(&release("v3.0.0", serde_json::json!([]))).unwrap();
             data[flag] = true.into();
             assert_eq!(
-                parse(b"200", data.to_string().as_bytes(), CURRENT),
+                parse(
+                    b"200",
+                    data.to_string().as_bytes(),
+                    CURRENT,
+                    InstallChannel::Standard
+                ),
                 Status::Unpublished
             );
         }
         for tag in ["v1.2.3/../other", "v2.0.0-rc.1", "latest"] {
             assert_eq!(
-                parse(b"200", &release(tag, serde_json::json!([])), CURRENT),
+                parse(
+                    b"200",
+                    &release(tag, serde_json::json!([])),
+                    CURRENT,
+                    InstallChannel::Standard
+                ),
                 Status::Failed
             );
         }
@@ -249,7 +384,7 @@ mod tests {
 
     #[test]
     fn downloads_only_match_current_platform_and_published_assets() {
-        let name = package_name(&Version::new(2, 0, 0));
+        let name = package_name_for(InstallChannel::Standard, &Version::new(2, 0, 0));
         let body = release(
             "v2.0.0",
             serde_json::json!([
@@ -258,11 +393,63 @@ mod tests {
             ]),
         );
         assert_eq!(
-            parse(b"200", &body, "1.0.0"),
+            parse(b"200", &body, "1.0.0", InstallChannel::Standard),
             Status::Available {
                 tag: "v2.0.0".into(),
                 package: name
             }
         );
+    }
+
+    #[test]
+    fn channels_match_expected_windows_assets_and_store_has_no_msi() {
+        let v = Version::new(2, 1, 0);
+        assert_eq!(
+            package_name_for_target(InstallChannel::MicrosoftStore, "windows", "x86_64", &v),
+            None
+        );
+        assert_eq!(
+            package_name_for_target(InstallChannel::Portable, "windows", "x86_64", &v),
+            Some("Ziplyn-2.1.0-windows-x64-portable.zip".into())
+        );
+        assert_eq!(
+            package_name_for_target(InstallChannel::Standard, "windows", "x86_64", &v),
+            Some("Ziplyn-2.1.0-x64.msi".into())
+        );
+
+        let body = release(
+            "v2.1.0",
+            serde_json::json!([
+                {"name": "Ziplyn-2.1.0-x64.msi", "state": "uploaded"},
+                {"name": "Ziplyn-2.1.0-windows-x64-portable.zip", "state": "uploaded"}
+            ]),
+        );
+        assert_eq!(
+            parse(b"200", &body, "1.0.0", InstallChannel::MicrosoftStore),
+            Status::Available {
+                tag: "v2.1.0".into(),
+                package: None
+            }
+        );
+    }
+
+    #[test]
+    fn auto_check_respects_toggle_and_store_url_fallback_order() {
+        let mut updates = Updates::default();
+        assert!(!updates.maybe_auto_check(false, None));
+        assert_eq!(updates.status, Status::Idle);
+        assert!(!updates.auto_checked);
+
+        let mut attempts = Vec::new();
+        let ok = open_urls_with_fallback(&[STORE_PROTOCOL_URL, STORE_WEB_URL], |url| {
+            attempts.push(url.to_owned());
+            if url == STORE_PROTOCOL_URL {
+                Err("protocol unavailable".into())
+            } else {
+                Ok(())
+            }
+        });
+        assert!(ok);
+        assert_eq!(attempts, vec![STORE_PROTOCOL_URL, STORE_WEB_URL]);
     }
 }

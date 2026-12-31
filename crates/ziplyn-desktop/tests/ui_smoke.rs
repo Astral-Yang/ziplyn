@@ -1453,3 +1453,74 @@ fn comment_panel_auto_opens_toggles_and_yields_to_inline_preview() {
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn updates_header_badge_toggle_and_channel_actions() {
+    use ziplyn_desktop::updates::{InstallChannel, Status};
+
+    let mut h = new_english_harness();
+    // No update available -> no update button in header.
+    assert!(h.find(Role::Button, "v9.9.9").is_none());
+
+    // Simulate available update on Standard channel.
+    h.app.set_update_for_test(
+        InstallChannel::Standard,
+        Status::Available {
+            tag: "v9.9.9".into(),
+            package: Some("Ziplyn-9.9.9-x64.msi".into()),
+        },
+    );
+    h.frame();
+
+    // Header badge appears and opens Settings directly on the General tab.
+    let badge = h.find(Role::Button, "v9.9.9").expect("header update badge");
+    let bb = badge.node.bounds().unwrap();
+    h.click_at((
+        ((bb.x0 + bb.x1) * 0.5) as f32,
+        ((bb.y0 + bb.y1) * 0.5) as f32,
+    ));
+    h.frame();
+
+    assert!(h
+        .find(Role::Switch, "Automatically check for updates on startup")
+        .is_some());
+    assert!(h.find(Role::Button, "Download update").is_some());
+    assert!(h.find(Role::Button, "Update in Microsoft Store").is_none());
+
+    // Toggling the switch flips `auto_check_updates`.
+    assert!(h.app.auto_check_updates());
+    let sw = h
+        .find(Role::Switch, "Automatically check for updates on startup")
+        .unwrap();
+    let sb = sw.node.bounds().unwrap();
+    h.click_at((
+        ((sb.x0 + sb.x1) * 0.5) as f32,
+        ((sb.y0 + sb.y1) * 0.5) as f32,
+    ));
+    h.frame();
+    assert!(!h.app.auto_check_updates());
+
+    // Switching to Portable keeps Download update.
+    h.app.set_update_for_test(
+        InstallChannel::Portable,
+        Status::Available {
+            tag: "v9.9.9".into(),
+            package: Some("Ziplyn-9.9.9-windows-x64-portable.zip".into()),
+        },
+    );
+    h.frame();
+    assert!(h.find(Role::Button, "Download update").is_some());
+
+    // Switching to Microsoft Store shows Store CTA and never Download update.
+    h.app.set_update_for_test(
+        InstallChannel::MicrosoftStore,
+        Status::Available {
+            tag: "v9.9.9".into(),
+            package: None,
+        },
+    );
+    h.frame();
+    assert!(h.find(Role::Button, "Update in Microsoft Store").is_some());
+    assert!(h.find(Role::Button, "View release notes").is_some());
+    assert!(h.find(Role::Button, "Download update").is_none());
+}

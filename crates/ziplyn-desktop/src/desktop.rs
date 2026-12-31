@@ -681,8 +681,10 @@ impl App for ZiplynDesktop {
         for win in win_keys {
             if let Some(state) = self.windows.get_mut(&win) {
                 state.set_waker(waker.clone());
-                if win == Window::MAIN && state.updates.is_idle() {
-                    state.updates.check(Some(waker.clone()));
+                if win == Window::MAIN {
+                    state
+                        .updates
+                        .maybe_auto_check(state.preferences.auto_check_updates, Some(waker.clone()));
                 }
                 state.wait_for_preferences = true;
                 state.step_background();

@@ -190,6 +190,7 @@ fn render_updates(app: &mut ZiplynApp, ui: &mut Ui<'_>) {
     let zh = app.lang == Lang::ZhCn;
     let text = |cn, en| if zh { cn } else { en };
     let updates = &mut app.updates;
+    let is_store = updates.is_store();
     let waker = &app.runner.waker;
     let message = match &updates.status {
         Status::Idle => text("检查 GitHub 正式版", "Check stable releases on GitHub"),
@@ -206,11 +207,15 @@ fn render_updates(app: &mut ZiplynApp, ui: &mut Ui<'_>) {
         ),
         Status::Available { .. } => text("发现新版本", "Update available"),
     };
+    let version_label = if is_store {
+        format!("Ziplyn v{CURRENT} · Microsoft Store")
+    } else {
+        format!("Ziplyn v{CURRENT}")
+    };
+    let is_available = matches!(updates.status, Status::Available { .. });
     ui.column().w_fill().gap(6).children(|ui| {
         ui.row().w_fill().items_center().gap(6).children(|ui| {
-            ui.text(format!("Ziplyn v{CURRENT}"))
-                .font_medium()
-                .text_sm();
+            ui.text(version_label).font_medium().text_sm();
             ui.spacer();
             if !matches!(updates.status, Status::Checking)
                 && ui
@@ -221,40 +226,94 @@ fn render_updates(app: &mut ZiplynApp, ui: &mut Ui<'_>) {
                 updates.check(waker.clone());
             }
         });
+        ui.switch(
+            &mut app.preferences.auto_check_updates,
+            text("启动时自动检查更新", "Automatically check for updates on startup"),
+        );
         let detail = match &updates.status {
             Status::Available { tag, .. } => format!("{message} · {tag}"),
             _ => message.to_owned(),
         };
         ui.text(detail).muted().text_sm();
+        if is_store && is_available {
+            ui.text(text(
+                "Microsoft Store 审核可能略有延迟，若暂未推送请稍后刷新商店",
+                "Store rollout may take a little time; refresh Microsoft Store if the update is not listed yet.",
+            ))
+            .muted()
+            .text_sm();
+        }
         if !matches!(updates.status, Status::Checking) {
             ui.row().gap(8).children(|ui| {
-                if matches!(
-                    updates.status,
-                    Status::Available {
-                        package: Some(_),
-                        ..
+                if is_store {
+                    if is_available {
+                        if ui
+                            .button(text("前往 Microsoft Store 更新", "Update in Microsoft Store"))
+                            .small()
+                            .primary()
+                            .clicked()
+                        {
+                            updates.open_store(waker.clone());
+                        }
+                        if ui
+                            .button(text("查看更新日志", "View release notes"))
+                            .small()
+                            .ghost()
+                            .clicked()
+                        {
+                            updates.open(false, waker.clone());
+                        }
+                    } else {
+                        if ui
+                            .button(text("打开 Microsoft Store", "Open Microsoft Store"))
+                            .small()
+                            .outline()
+                            .clicked()
+                        {
+                            updates.open_store(waker.clone());
+                        }
+                        if ui
+                            .button(text("查看 GitHub 发布页", "View GitHub releases"))
+                            .small()
+                            .ghost()
+                            .clicked()
+                        {
+                            updates.open(false, waker.clone());
+                        }
                     }
-                ) && ui
-                    .button(text("下载更新", "Download update"))
-                    .small()
-                    .primary()
-                    .clicked()
-                {
-                    updates.open(true, waker.clone());
-                }
-                if ui
-                    .button(text("查看 GitHub 发布页", "View GitHub releases"))
-                    .small()
-                    .ghost()
-                    .clicked()
-                {
-                    updates.open(false, waker.clone());
+                } else {
+                    if matches!(
+                        updates.status,
+                        Status::Available {
+                            package: Some(_),
+                            ..
+                        }
+                    ) && ui
+                        .button(text("下载更新", "Download update"))
+                        .small()
+                        .primary()
+                        .clicked()
+                    {
+                        updates.open(true, waker.clone());
+                    }
+                    if ui
+                        .button(text("查看 GitHub 发布页", "View GitHub releases"))
+                        .small()
+                        .ghost()
+                        .clicked()
+                    {
+                        updates.open(false, waker.clone());
+                    }
                 }
             });
         }
         if updates.browser_error {
-            ui.text(text("无法打开浏览器", "Could not open the browser"))
-                .text_sm();
+            ui.text(if is_store {
+                text("无法打开商店或浏览器", "Could not open the Store or browser")
+            } else {
+                text("无法打开浏览器", "Could not open the browser")
+            })
+            .text_sm();
         }
     });
 }

@@ -160,6 +160,7 @@ pub struct Settings {
     pub password_save_mode: PasswordSaveMode,
     pub recursive_extract: bool,
     pub delete_archive_after_extract: PostExtractDelete,
+    pub auto_check_updates: bool,
     pub compression_filter: CompressionFilterSettings,
     pub custom_split_size: String,
 }
@@ -178,6 +179,7 @@ impl Default for Settings {
             password_save_mode: PasswordSaveMode::Session,
             recursive_extract: true,
             delete_archive_after_extract: PostExtractDelete::None,
+            auto_check_updates: true,
             compression_filter: CompressionFilterSettings::default(),
             custom_split_size: DEFAULT_CUSTOM_SPLIT_SIZE.to_string(),
         }
@@ -261,6 +263,9 @@ impl Preferences {
                     settings["delete_archive_after_extract"].clone(),
                 )
                 .unwrap_or(defaults.delete_archive_after_extract),
+                auto_check_updates: settings["auto_check_updates"]
+                    .as_bool()
+                    .unwrap_or(defaults.auto_check_updates),
                 compression_filter: CompressionFilterSettings::parse_json(
                     &settings["compression_filter"],
                 ),
@@ -358,6 +363,9 @@ fn save_changes(file: &Path, before: Preferences, after: Preferences) -> io::Res
     }
     if old.delete_archive_after_extract != new.delete_archive_after_extract {
         latest.settings.delete_archive_after_extract = new.delete_archive_after_extract;
+    }
+    if old.auto_check_updates != new.auto_check_updates {
+        latest.settings.auto_check_updates = new.auto_check_updates;
     }
     CompressionFilterSettings::merge_into(
         &mut latest.settings.compression_filter,
@@ -525,6 +533,7 @@ mod tests {
                 password_save_mode: PasswordSaveMode::Permanent,
                 recursive_extract: false,
                 delete_archive_after_extract: PostExtractDelete::Trash,
+                auto_check_updates: false,
                 compression_filter: CompressionFilterSettings {
                     respect_gitignore: true,
                     exclude_os_clutter: true,
@@ -565,6 +574,7 @@ mod tests {
             old.settings.delete_archive_after_extract,
             PostExtractDelete::None
         );
+        assert!(old.settings.auto_check_updates);
     }
 
     #[test]
@@ -575,6 +585,7 @@ mod tests {
             "password_save_mode":"invalid","auto_try_saved_passwords":"yes",
             "auto_try_clipboard_password":"no",
             "recursive_extract":"false","delete_archive_after_extract":"shred",
+            "auto_check_updates":"no",
             "open_after_extract":false,"auto_close_progress":true
         }}"#,
         );
@@ -588,6 +599,7 @@ mod tests {
             prefs.settings.delete_archive_after_extract,
             PostExtractDelete::None
         );
+        assert!(prefs.settings.auto_check_updates);
         assert!(!prefs.settings.open_after_extract);
         assert!(prefs.settings.auto_close_progress);
     }
@@ -750,9 +762,11 @@ mod tests {
         a.settings.custom_split_size = "250M".into();
         let mut b = initial.clone();
         b.settings.auto_close_progress = true;
+        let mut c = initial.clone();
+        c.settings.auto_check_updates = false;
 
         std::thread::scope(|scope| {
-            for edited in [a, b] {
+            for edited in [a, b, c] {
                 let path = &file;
                 let init = initial.clone();
                 scope.spawn(move || save_changes(path, init, edited).unwrap());
@@ -762,6 +776,7 @@ mod tests {
         let merged = Preferences::parse(&fs::read(&file).unwrap());
         assert_eq!(merged.settings.custom_split_size, "250M");
         assert!(merged.settings.auto_close_progress);
+        assert!(!merged.settings.auto_check_updates);
     }
 
     #[test]

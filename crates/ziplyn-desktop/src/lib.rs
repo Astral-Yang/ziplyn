@@ -29,7 +29,7 @@ pub mod task;
 pub mod tree;
 #[cfg_attr(not(test), deny(clippy::disallowed_methods))]
 mod ui;
-mod updates;
+pub mod updates;
 pub mod vault;
 
 pub use app::ZiplynApp;

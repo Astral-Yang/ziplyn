@@ -26,6 +26,30 @@ pub(crate) fn config_dir() -> io::Result<PathBuf> {
     })
 }
 
+/// Return whether portable mode is active for the current executable without creating `data/`.
+#[cfg(windows)]
+pub(crate) fn is_portable() -> bool {
+    if !portable_allowed() {
+        return false;
+    }
+    let Some(exe_dir) = std::env::current_exe()
+        .ok()
+        .and_then(|exe| exe.parent().map(Path::to_path_buf))
+    else {
+        return false;
+    };
+    is_portable_marker(&exe_dir)
+}
+
+#[cfg(windows)]
+fn is_portable_marker(exe_dir: &Path) -> bool {
+    let marker = exe_dir.join(PORTABLE_MARKER);
+    match fs::symlink_metadata(&marker) {
+        Ok(meta) => !is_link_or_reparse_point(&meta) && meta.file_type().is_file(),
+        Err(_) => false,
+    }
+}
+
 fn portable_allowed() -> bool {
     #[cfg(windows)]
     {

@@ -2182,6 +2182,19 @@ impl ZiplynApp {
         self.sync_comment_panel();
     }
 
+    pub fn set_update_for_test(
+        &mut self,
+        channel: crate::updates::InstallChannel,
+        status: crate::updates::Status,
+    ) {
+        self.updates.channel = channel;
+        self.updates.status = status;
+    }
+
+    pub fn auto_check_updates(&self) -> bool {
+        self.preferences.auto_check_updates
+    }
+
     // ────────── Task launchers ──────────
 
     pub(crate) fn push_toast(
@@ -2688,10 +2701,13 @@ impl ZiplynApp {
             self.integration_action(crate::integration::Action::Query);
         }
         if let Some(version) = self.updates.poll() {
-            let message = if self.lang == Lang::ZhCn {
-                format!("发现 Ziplyn {version}，可在设置中下载更新")
-            } else {
-                format!("Ziplyn {version} is available in Settings")
+            let message = match (self.lang, self.updates.is_store()) {
+                (Lang::ZhCn, true) => {
+                    format!("发现 Ziplyn {version}，可前往 Microsoft Store 更新")
+                }
+                (Lang::En, true) => format!("Ziplyn {version} is available in Microsoft Store"),
+                (Lang::ZhCn, false) => format!("发现 Ziplyn {version}，可在设置中下载更新"),
+                (Lang::En, false) => format!("Ziplyn {version} is available in Settings"),
             };
             self.push_toast(ToastKind::Info, message, None);
         }

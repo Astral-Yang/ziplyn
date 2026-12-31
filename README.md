@@ -24,7 +24,7 @@
 - **macOS**：前往 [GitHub Releases](https://github.com/Astral-Yang/ziplyn/releases) 下载 `.dmg` 安装包。
 - **Linux**：前往 [GitHub Releases](https://github.com/Astral-Yang/ziplyn/releases) 下载 `.deb` 或 `AppImage`。
 
-> 应用启动时会自动检查一次正式稳定版更新，也可在 **Settings → Check for updates** 手动检查。检查仅通过系统 `curl` 发起只读请求，不会发送任何文件路径或压缩包内容；下载会在默认浏览器中打开。
+> 应用默认会在启动时自动检查一次正式稳定版更新（可在 **Settings → 常规与外观 → 启动时自动检查更新** 中关闭），也可随时手动点击「检查更新」。检查仅通过系统 `curl` 发起只读 HTTPS GET 请求，不上传任何用户或压缩包数据；Microsoft Store 版会跳转商店更新，其他版本在默认浏览器中打开下载。
 
 ---
 
@@ -164,7 +164,7 @@ scripts/                构建、基准测试与平台验证
 ## 安全与隐私
 
 - **构建与校验**：官方发布产物均通过公开的 GitHub Actions 工作流（[`.github/workflows/release.yml`](.github/workflows/release.yml)）从标签提交自动构建，并附带 SHA-256 校验清单。Microsoft Store MSIX 安装包（`AstralLab.Ziplyn`）由微软在商店认证通过后签名。
-- **隐私政策**：Ziplyn 不收集遥测数据，不上传文件路径、压缩包内容或密码。可选的更新检查（**Settings → Check for updates**）仅向 GitHub Releases 发起只读 HTTPS GET 请求，不发送任何用户或压缩包数据。
+- **隐私政策**：Ziplyn 不收集遥测数据，不上传文件路径、压缩包内容或密码。更新检查可在设置中开关「启动时自动检查更新」（或仅手动点击「检查更新」），仅向 GitHub Releases 发起只读 HTTPS GET 请求，不上传任何用户或压缩包数据。
 
 详见[安全政策与漏洞报告](SECURITY.md)。
 

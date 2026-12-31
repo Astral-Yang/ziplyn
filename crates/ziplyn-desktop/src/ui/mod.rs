@@ -165,6 +165,7 @@ pub fn render_header(app: &mut ZiplynApp, ui: &mut Ui<'_>) {
     let mut want_remove = false;
     let mut want_close = false;
     let mut want_vault = false;
+    let mut want_open_updates = false;
     let mut want_settings = false;
 
     let bar_row = {
@@ -378,6 +379,24 @@ pub fn render_header(app: &mut ZiplynApp, ui: &mut Ui<'_>) {
             want_vault = true;
         }
 
+        if let Some(tag) = app.updates.available_tag() {
+            let tip = if app.lang == crate::i18n::Lang::ZhCn {
+                "发现新版本，点击查看更新"
+            } else {
+                "Update available — open Settings"
+            };
+            if ui
+                .button(tag)
+                .icon(IconName::Download)
+                .outline()
+                .small()
+                .tooltip(tip)
+                .clicked()
+            {
+                want_open_updates = true;
+            }
+        }
+
         if ui
             .button(lbl_settings)
             .icon(IconName::Gear)
@@ -471,6 +490,10 @@ pub fn render_header(app: &mut ZiplynApp, ui: &mut Ui<'_>) {
     } else if want_vault {
         app.request_vault_reload_if_changed();
         app.need_open_vault_dialog = true;
+    } else if want_open_updates {
+        app.integration.category = 0;
+        app.integration_action(crate::integration::Action::Query);
+        app.need_open_settings_sheet = true;
     } else if want_settings {
         app.integration_action(crate::integration::Action::Query);
         app.need_open_settings_sheet = true;

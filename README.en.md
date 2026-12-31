@@ -24,7 +24,7 @@ A fast, minimal, cross-platform native desktop archive manager built in pure Rus
 - **macOS**: Download the `.dmg` package from [GitHub Releases](https://github.com/Astral-Yang/ziplyn/releases).
 - **Linux**: Download the `.deb` package or `AppImage` from [GitHub Releases](https://github.com/Astral-Yang/ziplyn/releases).
 
-> Ziplyn checks for stable releases once at startup and on demand from **Settings → Check for updates**. The check uses the system `curl` client, sends no archive paths or contents, and opens downloads in your browser.
+> Ziplyn checks for stable releases once at startup by default (you can toggle **Settings → General → Automatically check for updates on startup**), or on demand via **Check for updates**. Checks perform only a read-only HTTPS GET via the system `curl` client without uploading any user or archive data; Microsoft Store builds open the Store, while other builds open downloads in your browser.
 
 ---
 
@@ -164,7 +164,7 @@ scripts/                Build, benchmark and platform checks
 ## Security & Privacy
 
 - **Build & Verification**: Official release artifacts are built exclusively by automated public GitHub Actions workflows ([`.github/workflows/release.yml`](.github/workflows/release.yml)) from tagged commits and published with SHA-256 checksums. Microsoft Store MSIX packages (`AstralLab.Ziplyn`) are signed by Microsoft upon Store certification.
-- **Privacy Policy**: Ziplyn collects no telemetry and does not upload file paths, archive contents or passwords. The optional release check (**Settings → Check for updates**) performs only a read-only HTTPS GET request against GitHub Releases and sends no user or archive data.
+- **Privacy Policy**: Ziplyn collects no telemetry and does not upload file paths, archive contents or passwords. Update checks can be toggled in **Settings → General → Automatically check for updates on startup** (or triggered manually), and perform only a read-only HTTPS GET request against GitHub Releases without uploading any user or archive data.
 
 See [Security and reporting](SECURITY.md).
 
