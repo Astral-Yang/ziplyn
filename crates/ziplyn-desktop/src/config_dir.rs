@@ -203,6 +203,8 @@ impl Drop for RestoreWritable {
         #[cfg(not(unix))]
         if let Ok(meta) = fs::metadata(&self.0) {
             let mut perms = meta.permissions();
+            // On Windows, `set_readonly(false)` clears FILE_ATTRIBUTE_READONLY (not Unix 0o666).
+            #[allow(clippy::permissions_set_readonly_false)]
             perms.set_readonly(false);
             let _ = fs::set_permissions(&self.0, perms);
         }
