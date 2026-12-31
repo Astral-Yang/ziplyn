@@ -82,7 +82,12 @@ fn package_name_for_target(
 }
 
 pub fn package_name_for(channel: InstallChannel, version: &Version) -> Option<String> {
-    package_name_for_target(channel, std::env::consts::OS, std::env::consts::ARCH, version)
+    package_name_for_target(
+        channel,
+        std::env::consts::OS,
+        std::env::consts::ARCH,
+        version,
+    )
 }
 
 fn open_urls_with_fallback<F>(urls: &[&str], mut opener: F) -> bool

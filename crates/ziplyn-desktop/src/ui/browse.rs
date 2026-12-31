@@ -124,11 +124,7 @@ fn zoom_around_anchor(
 }
 
 fn render_comment_panel(app: &mut ZiplynApp, ui: &mut Ui<'_>) {
-    let Some(raw_comment) = app
-        .archive
-        .as_ref()
-        .and_then(|a| a.info.comment.clone())
-    else {
+    let Some(raw_comment) = app.archive.as_ref().and_then(|a| a.info.comment.clone()) else {
         return;
     };
     let t = ui.theme();
@@ -843,10 +839,8 @@ fn render_file_pane(app: &mut ZiplynApp, ui: &mut Ui<'_>) {
                     want_toggle_sidebar = true;
                 }
 
-                let short_name = crate::format::short_path(
-                    display_name,
-                    if has_right_pane { 18 } else { 36 },
-                );
+                let short_name =
+                    crate::format::short_path(display_name, if has_right_pane { 18 } else { 36 });
                 let archive_btn = ui
                     .button(&short_name)
                     .ghost()
@@ -1049,11 +1043,7 @@ fn render_file_pane(app: &mut ZiplynApp, ui: &mut Ui<'_>) {
                             .small()
                             .disabled(busy)
                             .tooltip(lbl_rename);
-                        let btn = if has_right_pane {
-                            btn.icon_only()
-                        } else {
-                            btn
-                        };
+                        let btn = if has_right_pane { btn.icon_only() } else { btn };
                         if btn.clicked() {
                             want_rename = true;
                         }
@@ -1066,11 +1056,7 @@ fn render_file_pane(app: &mut ZiplynApp, ui: &mut Ui<'_>) {
                             .small()
                             .disabled(busy)
                             .tooltip(lbl_remove);
-                        let btn = if has_right_pane {
-                            btn.icon_only()
-                        } else {
-                            btn
-                        };
+                        let btn = if has_right_pane { btn.icon_only() } else { btn };
                         if btn.clicked() {
                             want_remove = true;
                         }

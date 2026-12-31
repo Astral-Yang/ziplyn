@@ -243,7 +243,10 @@ mod tests {
             return;
         }
         let exe = std::env::current_exe().unwrap();
-        for (mode, tz) in [("shanghai", "Asia/Shanghai"), ("newyork", "America/New_York")] {
+        for (mode, tz) in [
+            ("shanghai", "Asia/Shanghai"),
+            ("newyork", "America/New_York"),
+        ] {
             let status = std::process::Command::new(&exe)
                 .args([
                     "--exact",
