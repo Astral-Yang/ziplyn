@@ -27,6 +27,7 @@ mod matcher;
 mod model;
 mod recursive;
 pub mod shell;
+mod timestamp;
 pub mod volumes;
 
 pub use detect::{detect, detect_by_extension, detect_magic};
@@ -45,6 +46,7 @@ pub use recursive::{
     is_recursive_archive_candidate, is_recursive_archive_extension, NestedPasswordDecision,
     NestedPasswordFn, NestedPasswordRequest, RecursiveOptions, MAX_RECURSIVE_DEPTH,
 };
+pub use timestamp::{unix_to_local_civil, CivilDateTime};
 pub use volumes::{archive_volume_files, VolumeSet};
 
 use std::collections::HashSet;

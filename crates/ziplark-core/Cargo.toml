@@ -76,6 +76,7 @@ windows-sys = { version = "0.59", features = [
     "Win32_Globalization",
     "Win32_Storage_Packaging_Appx",
     "Win32_System_SystemInformation",
+    "Win32_System_Time",
     "Win32_UI_Shell",
     # GlobalMemoryStatusEx returns a Foundation::BOOL, and Win32_System_*
     # features do not pull Foundation in by themselves.

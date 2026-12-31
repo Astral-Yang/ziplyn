@@ -268,6 +268,8 @@ pub struct Archive {
     /// RAR4 file headers carry no password-verification value, so a wrong
     /// password surfaces as `ERAR_BAD_DATA` on the first encrypted entry.
     any_unpacked: bool,
+    /// Cached local timezone rules for RAR4 MS-DOS fallback timestamps.
+    tz: crate::timestamp::LocalTimeZone,
 }
 
 // The handle is only ever used from the thread that owns the `Archive` — there
@@ -359,6 +361,7 @@ impl Archive {
             name_buf: vec![0 as sys::WCHAR; 4096],
             pending: false,
             any_unpacked: false,
+            tz: crate::timestamp::LocalTimeZone::current(),
         })
     }
 
@@ -519,9 +522,9 @@ memory at once — more than half of what this machine has",
             crc32: (hash_type == sys::RAR_HASH_CRC32 || hash_type == sys::RAR_HASH_NONE)
                 .then_some(crc),
             // RAR5 records 100-nanosecond Windows time; RAR4 only the MS-DOS
-            // stamp, which has two-second resolution and no time zone.
+            // stamp, which has two-second resolution and local wall-clock time.
             modified: filetime_to_unix(h.mtime_low, h.mtime_high)
-                .or_else(|| dos_to_unix(h.file_time)),
+                .or_else(|| self.tz.dos_u32_to_unix(h.file_time)),
             attr: h.file_attr,
             host_os: h.host_os,
             encrypted: flags & sys::RHDF_ENCRYPTED != 0,
@@ -763,32 +766,7 @@ fn pair(low: u32, high: u32) -> u64 {
 
 /// Windows FILETIME: 100-nanosecond ticks since 1601-01-01 UTC.
 fn filetime_to_unix(low: u32, high: u32) -> Option<i64> {
-    const TICKS_TO_UNIX_EPOCH: i64 = 116_444_736_000_000_000;
-    let ticks = pair(low, high) as i64;
-    if ticks == 0 {
-        return None;
-    }
-    Some((ticks - TICKS_TO_UNIX_EPOCH) / 10_000_000)
-}
-
-/// MS-DOS timestamp: two-second resolution, no time zone, nothing before 1980.
-/// With no zone recorded there is nothing to convert *from*, so the fields are
-/// read as UTC — the same choice the ZIP path makes.
-fn dos_to_unix(dos: u32) -> Option<i64> {
-    if dos == 0 {
-        return None;
-    }
-    let second = ((dos & 0x1F) * 2) as u8;
-    let minute = ((dos >> 5) & 0x3F) as u8;
-    let hour = ((dos >> 11) & 0x1F) as u8;
-    let day = ((dos >> 16) & 0x1F) as u8;
-    let month = ((dos >> 21) & 0x0F) as u8;
-    let year = ((dos >> 25) & 0x7F) as i32 + 1980;
-
-    let month = time::Month::try_from(month).ok()?;
-    let date = time::Date::from_calendar_date(year, month, day).ok()?;
-    let clock = time::Time::from_hms(hour, minute, second).ok()?;
-    Some(date.with_time(clock).assume_utc().unix_timestamp())
+    crate::timestamp::windows_filetime_to_unix(pair(low, high))
 }
 
 /// An error from the open call, which has no handle to consult for context.
@@ -916,12 +894,13 @@ mod tests {
 
     #[test]
     fn dos_timestamps_decode() {
+        let tz = crate::timestamp::LocalTimeZone::current();
         let dos = ((2026 - 1980) << 25) | (9 << 21) | (15 << 16) | (20 << 11) | (36 << 5) | 5;
-        let secs = dos_to_unix(dos).unwrap();
-        let dt = time::OffsetDateTime::from_unix_timestamp(secs).unwrap();
-        assert_eq!((dt.year(), dt.month() as u8, dt.day()), (2026, 9, 15));
-        assert_eq!((dt.hour(), dt.minute(), dt.second()), (20, 36, 10));
-        assert_eq!(dos_to_unix(0), None);
+        let secs = tz.dos_u32_to_unix(dos).unwrap();
+        let dt = crate::unix_to_local_civil(secs).unwrap();
+        assert_eq!((dt.year, dt.month, dt.day), (2026, 9, 15));
+        assert_eq!((dt.hour, dt.minute, dt.second), (20, 36, 10));
+        assert_eq!(tz.dos_u32_to_unix(0), None);
     }
 
     #[test]

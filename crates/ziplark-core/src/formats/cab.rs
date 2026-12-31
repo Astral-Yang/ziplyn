@@ -65,26 +65,6 @@ fn read_cstring<R: Read>(r: &mut R) -> Result<Vec<u8>> {
     Ok(out)
 }
 
-fn dos_to_unix(date: u16, time: u16) -> Option<i64> {
-    if date == 0 {
-        return None;
-    }
-    let year = ((date >> 9) & 0x7F) as i32 + 1980;
-    let month = ((date >> 5) & 0x0F) as u8;
-    let day = (date & 0x1F) as u8;
-    let hour = ((time >> 11) & 0x1F) as u8;
-    let min = ((time >> 5) & 0x3F) as u8;
-    let sec = ((time & 0x1F) * 2) as u8;
-    let m = time::Month::try_from(month).ok()?;
-    let d = time::Date::from_calendar_date(year, m, day).ok()?;
-    let t = time::Time::from_hms(hour, min, sec).ok()?;
-    Some(
-        time::PrimitiveDateTime::new(d, t)
-            .assume_utc()
-            .unix_timestamp(),
-    )
-}
-
 fn parse_cab(f: &mut File) -> Result<CabArchive> {
     f.seek(SeekFrom::Start(0))?;
     let mut hdr = [0u8; 36];
@@ -164,6 +144,7 @@ fn parse_cab(f: &mut File) -> Result<CabArchive> {
         ));
     }
 
+    let tz = crate::timestamp::LocalTimeZone::current();
     let mut files = Vec::with_capacity(num_files);
     for (size, folder_offset, folder_index, date, time, attribs, name_bytes) in raw_files {
         let name = if attribs & 0x80 != 0 {
@@ -177,7 +158,7 @@ fn parse_cab(f: &mut File) -> Result<CabArchive> {
             size,
             folder_offset,
             folder_index,
-            mtime: dos_to_unix(date, time),
+            mtime: tz.dos_parts_to_unix(date, time),
             readonly: (attribs & 0x01) != 0,
         });
     }

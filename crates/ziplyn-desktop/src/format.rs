@@ -1,7 +1,6 @@
 //! Formatting and icon helpers for Ziplyn desktop UI.
 
 use cpui::IconName;
-use time::OffsetDateTime;
 
 /// Format a byte count into a concise human-readable string.
 pub fn fmt_bytes(bytes: u64) -> String {
@@ -67,21 +66,17 @@ pub fn fmt_entry_size(size: u64, is_dir: bool) -> String {
     }
 }
 
-/// Format a Unix timestamp (seconds, UTC) as `YYYY-MM-DD HH:MM`.
+/// Format a Unix timestamp (seconds since UTC epoch) in local time as `YYYY-MM-DD HH:MM`.
 pub fn fmt_timestamp(ts: Option<i64>) -> String {
     let Some(secs) = ts.filter(|&s| s > 0) else {
         return String::new();
     };
-    let Ok(dt) = OffsetDateTime::from_unix_timestamp(secs) else {
+    let Some(dt) = ziplark_core::unix_to_local_civil(secs) else {
         return String::new();
     };
     format!(
         "{:04}-{:02}-{:02} {:02}:{:02}",
-        dt.year(),
-        u8::from(dt.month()),
-        dt.day(),
-        dt.hour(),
-        dt.minute()
+        dt.year, dt.month, dt.day, dt.hour, dt.minute
     )
 }
 
@@ -217,7 +212,50 @@ mod tests {
     fn formats_timestamps() {
         assert_eq!(fmt_timestamp(None), "");
         assert_eq!(fmt_timestamp(Some(0)), "");
-        assert_eq!(fmt_timestamp(Some(1_700_000_000)), "2023-11-14 22:13");
+        let secs = 1_700_000_000;
+        let dt = ziplark_core::unix_to_local_civil(secs).unwrap();
+        let expected = format!(
+            "{:04}-{:02}-{:02} {:02}:{:02}",
+            dt.year, dt.month, dt.day, dt.hour, dt.minute
+        );
+        assert_eq!(fmt_timestamp(Some(secs)), expected);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn formats_timestamps_in_non_utc_tz_and_dst() {
+        if let Ok(mode) = std::env::var("ZIPLYN_TEST_FMT_TZ_MODE") {
+            let winter = 1_705_321_810; // 2024-01-15 12:30:10 UTC
+            let summer = 1_721_046_610; // 2024-07-15 12:30:10 UTC
+            match mode.as_str() {
+                "shanghai" => {
+                    assert_eq!(fmt_timestamp(Some(1_700_000_000)), "2023-11-15 06:13");
+                    assert_eq!(fmt_timestamp(Some(winter)), "2024-01-15 20:30");
+                    assert_eq!(fmt_timestamp(Some(summer)), "2024-07-15 20:30");
+                }
+                "newyork" => {
+                    assert_eq!(fmt_timestamp(Some(1_700_000_000)), "2023-11-14 17:13");
+                    assert_eq!(fmt_timestamp(Some(winter)), "2024-01-15 07:30");
+                    assert_eq!(fmt_timestamp(Some(summer)), "2024-07-15 08:30");
+                }
+                other => panic!("unexpected mode: {other}"),
+            }
+            return;
+        }
+        let exe = std::env::current_exe().unwrap();
+        for (mode, tz) in [("shanghai", "Asia/Shanghai"), ("newyork", "America/New_York")] {
+            let status = std::process::Command::new(&exe)
+                .args([
+                    "--exact",
+                    "format::tests::formats_timestamps_in_non_utc_tz_and_dst",
+                    "--nocapture",
+                ])
+                .env("TZ", tz)
+                .env("ZIPLYN_TEST_FMT_TZ_MODE", mode)
+                .status()
+                .unwrap();
+            assert!(status.success(), "TZ={tz} subprocess failed: {status}");
+        }
     }
 
     #[test]

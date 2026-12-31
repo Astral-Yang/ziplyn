@@ -7,6 +7,7 @@ use crate::formats::{
     DestGuard, ExtractBudget, ExtractErrorCollector, InputKind, COPY_CHUNK, IO_BUF_BYTES,
 };
 use crate::model::*;
+use crate::timestamp::{unix_to_local_civil, windows_filetime_to_unix, LocalTimeZone};
 use crate::volumes::{PositionalFileReader, TwoSlotReader, VolumeReader, VolumeSet};
 use crate::{CreateOptions, ExtractOptions, Level, ListOptions, ProgressFn, ReadOptions};
 use std::collections::{BTreeSet, HashSet, VecDeque};
@@ -41,6 +42,8 @@ const S_IFLNK: u32 = 0o120000;
 const ZIP64_THRESHOLD: u64 = u32::MAX as u64;
 /// Header ID of the "extended timestamp" field (see libzip's extrafld.txt).
 const EXTENDED_TIMESTAMP_ID: u16 = 0x5455;
+/// Header ID of the NTFS extra field (PKWARE APPNOTE 4.5.5).
+const NTFS_EXTRA_FIELD_ID: u16 = 0x000a;
 
 fn map_zip_err(e: ZipError) -> Error {
     match e {
@@ -68,9 +71,9 @@ fn is_supported_compression(m: CompressionMethod) -> bool {
     )
 }
 
-fn ts(dt: Option<zip::DateTime>) -> Option<i64> {
-    dt.and_then(|d| time::PrimitiveDateTime::try_from(d).ok())
-        .map(|t| t.assume_utc().unix_timestamp())
+fn dos_ts(dt: Option<zip::DateTime>, tz: &LocalTimeZone) -> Option<i64> {
+    let d = dt?;
+    tz.dos_parts_to_unix(d.datepart(), d.timepart())
 }
 
 /// Seekable ZIP reader source (single-file positional with 2-way LRU cache, or
@@ -699,6 +702,7 @@ pub fn list(path: &Path, fmt: Format, opts: &ListOptions) -> Result<ArchiveInfo>
     let mut any_encrypted = false;
     let is_multi_vol = set.volumes.len() > 1;
 
+    let tz = LocalTimeZone::current();
     // Single pass: collect metadata and UTF-8 names together; only buffer raw bytes
     // for entries that need legacy code-page detection or explicit decoding.
     for i in 0..len {
@@ -729,7 +733,7 @@ pub fn list(path: &Path, fmt: Format, opts: &ListOptions) -> Result<ArchiveInfo>
             size,
             compressed_size: Some(compressed_size),
             encrypted,
-            modified: ts(e.last_modified()),
+            modified: entry_mtime(&e, &tz),
             crc32: Some(e.crc32()),
             split: is_multi_vol,
         });
@@ -873,6 +877,7 @@ fn extract_sequential<R: Read + Seek>(
         nested_skipped: Vec::new(),
     };
 
+    let tz = LocalTimeZone::current();
     for (i, name) in names.iter().enumerate() {
         if !selector.matches(name) {
             continue;
@@ -894,7 +899,7 @@ fn extract_sequential<R: Read + Seek>(
 
         guard.ensure_parent_cached(&out_path)?;
         let mode = entry.unix_mode();
-        let mtime = entry_mtime(&entry);
+        let mtime = entry_mtime(&entry, &tz);
 
         // A symlink is stored as a regular entry whose *content* is the target
         // path, flagged in the unix mode. Writing it out as a file would leave
@@ -1148,6 +1153,7 @@ where
                 // O(1) clone: shares Arc<Shared> central directory, private cursor & 64 KiB read-ahead cache.
                 let mut worker_arc = base_ref.clone();
                 let mut buf = vec![0u8; COPY_CHUNK];
+                let tz = LocalTimeZone::current();
 
                 while !aborted_ref.load(Ordering::Relaxed) {
                     let chunk_idx = next_ref.fetch_add(1, Ordering::Relaxed);
@@ -1182,7 +1188,7 @@ where
                             }
                         };
                         let mode = entry.unix_mode();
-                        let mtime = entry_mtime(&entry);
+                        let mtime = entry_mtime(&entry, &tz);
                         let entry_encrypted = entry.encrypted();
 
                         let mut out = match create_file(&job.out_path, overwrite) {
@@ -1694,20 +1700,57 @@ where
     })
 }
 
-/// The entry's modification time as unix seconds.
-///
-/// The base ZIP header stores an MS-DOS timestamp: two-second resolution, no
-/// time zone, and nothing before 1980. The 0x5455 "extended timestamp" extra
-/// field carries real UTC unix time, so prefer it whenever a writer left one.
-fn entry_mtime<R: Read>(entry: &zip::read::ZipFile<'_, R>) -> Option<i64> {
-    for field in entry.extra_data_fields() {
-        if let zip::extra_fields::ExtraField::ExtendedTimestamp(ts) = field {
-            if let Some(secs) = ts.mod_time() {
-                return Some(secs as i64);
+/// Parse the mtime FILETIME from a non-standard NTFS (`0x000a`) extra field
+/// payload (e.g. the 16-byte single-timestamp variant emitted by some tools
+/// that the `zip` crate keeps in `ExtraField::Custom`).
+fn parse_custom_ntfs_mtime(data: &[u8]) -> Option<i64> {
+    // 4-byte reserved field, followed by (tag: u16, size: u16, value: [u8; size]) records.
+    let mut pos = 4usize;
+    while let Some(hdr_end) = pos.checked_add(4) {
+        let header = data.get(pos..hdr_end)?;
+        let tag = u16::from_le_bytes([header[0], header[1]]);
+        let size = u16::from_le_bytes([header[2], header[3]]) as usize;
+        pos = hdr_end;
+        let val_end = pos.checked_add(size)?;
+        let value = data.get(pos..val_end)?;
+        if tag == 0x0001 && value.len() >= 8 {
+            let ticks = u64::from_le_bytes(value[..8].try_into().ok()?);
+            if let Some(secs) = windows_filetime_to_unix(ticks) {
+                return Some(secs);
             }
         }
+        pos = val_end;
     }
-    ts(entry.last_modified())
+    None
+}
+
+/// The entry's modification time as unix seconds.
+///
+/// Priority matches 7-Zip / Bandizip:
+/// 1. `0x000a` NTFS extra field (UTC Windows FILETIME, standard 32B or custom length).
+/// 2. `0x5455` extended timestamp extra field (UTC Unix seconds).
+/// 3. MS-DOS header timestamp interpreted as local wall-clock time.
+fn entry_mtime<R: Read>(entry: &zip::read::ZipFile<'_, R>, tz: &LocalTimeZone) -> Option<i64> {
+    let mut ext_mtime: Option<i64> = None;
+    for field in entry.extra_data_fields() {
+        match field {
+            zip::extra_fields::ExtraField::Ntfs(ntfs) => {
+                if let Some(secs) = windows_filetime_to_unix(ntfs.mtime()) {
+                    return Some(secs);
+                }
+            }
+            zip::extra_fields::ExtraField::Custom(c) if c.header_id == NTFS_EXTRA_FIELD_ID => {
+                if let Some(secs) = parse_custom_ntfs_mtime(&c.data) {
+                    return Some(secs);
+                }
+            }
+            zip::extra_fields::ExtraField::ExtendedTimestamp(ts) if ext_mtime.is_none() => {
+                ext_mtime = ts.mod_time().map(i64::from);
+            }
+            _ => {}
+        }
+    }
+    ext_mtime.or_else(|| dos_ts(entry.last_modified(), tz))
 }
 
 /// This file's permission bits, as ZIP records them.
@@ -1762,16 +1805,29 @@ fn entry_options<'a>(
         .large_file(meta.is_some_and(|m| m.len() >= ZIP64_THRESHOLD));
 
     if let Some(modified) = meta.and_then(|m| m.modified().ok()) {
-        let odt = time::OffsetDateTime::from(modified);
-        let pdt = time::PrimitiveDateTime::new(odt.date(), odt.time());
-        if let Ok(dt) = zip::DateTime::try_from(pdt) {
+        let secs = unix_seconds(modified);
+        // Write local wall-clock time to the MS-DOS header so tools that ignore
+        // 0x5455 (such as Windows Explorer) display the expected timestamp.
+        let local_dt = secs
+            .and_then(unix_to_local_civil)
+            .and_then(|c| {
+                let year = u16::try_from(c.year).ok()?;
+                zip::DateTime::from_date_and_time(year, c.month, c.day, c.hour, c.minute, c.second)
+                    .ok()
+            })
+            .or_else(|| {
+                let odt = time::OffsetDateTime::from(modified);
+                let pdt = time::PrimitiveDateTime::new(odt.date(), odt.time());
+                zip::DateTime::try_from(pdt).ok()
+            });
+        if let Some(dt) = local_dt {
             o = o.last_modified_time(dt);
         }
-        if let Some(secs) = unix_seconds(modified) {
+        if let Some(secs) = secs.and_then(|s| i32::try_from(s).ok()) {
             // flags byte (bit 0 = modification time present), then unix time.
             let mut data = Vec::with_capacity(5);
             data.push(0b0000_0001);
-            data.extend_from_slice(&(secs as i32).to_le_bytes());
+            data.extend_from_slice(&secs.to_le_bytes());
             o.add_extra_field(EXTENDED_TIMESTAMP_ID, data, false)
                 .map_err(map_zip_err)?;
         }
