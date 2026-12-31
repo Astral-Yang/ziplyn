@@ -37,7 +37,7 @@ impl Density {
     }
 }
 
-#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct CompressionFilterSettings {
     pub respect_gitignore: bool,
     pub exclude_os_clutter: bool,
@@ -46,6 +46,20 @@ pub struct CompressionFilterSettings {
     pub exclude_build_artifacts: bool,
     pub exclude_ide: bool,
     pub custom_excludes: String,
+}
+
+impl Default for CompressionFilterSettings {
+    fn default() -> Self {
+        Self {
+            respect_gitignore: false,
+            exclude_os_clutter: true,
+            exclude_frontend: false,
+            exclude_vcs: false,
+            exclude_build_artifacts: false,
+            exclude_ide: false,
+            custom_excludes: String::new(),
+        }
+    }
 }
 
 impl CompressionFilterSettings {
@@ -94,6 +108,10 @@ impl CompressionFilterSettings {
 
     pub fn is_default(&self) -> bool {
         *self == Self::default()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        !self.respect_gitignore && self.preset_count() == 0 && self.custom_patterns().is_empty()
     }
 
     fn parse_json(value: &serde_json::Value) -> Self {
@@ -674,7 +692,7 @@ mod tests {
         );
         let cf = &prefs.settings.compression_filter;
         assert!(cf.respect_gitignore);
-        assert!(!cf.exclude_os_clutter);
+        assert!(cf.exclude_os_clutter);
         assert!(cf.exclude_frontend);
         assert!(!cf.exclude_vcs);
         assert!(cf.exclude_build_artifacts);
@@ -686,12 +704,24 @@ mod tests {
 
         let filter = cf.to_filter();
         assert!(filter.respect_gitignore);
+        assert!(filter.exclude.contains(&".DS_Store".to_string()));
         assert!(filter.exclude.contains(&"node_modules".to_string()));
         assert!(filter.exclude.contains(&"target".to_string()));
         assert!(filter.exclude.contains(&"*.log".to_string()));
         assert!(filter.exclude.contains(&"cache".to_string()));
         assert!(!filter.exclude.contains(&".git".to_string()));
-        assert!(!filter.exclude.contains(&".DS_Store".to_string()));
+
+        // Default enables OS clutter; explicit false disables it and makes the filter empty.
+        let default_cf = CompressionFilterSettings::default();
+        assert!(default_cf.exclude_os_clutter);
+        assert!(default_cf.is_default());
+        assert!(!default_cf.is_empty());
+        let disabled = Preferences::parse(
+            br#"{"settings":{"compression_filter":{"exclude_os_clutter":false}}}"#,
+        );
+        assert!(!disabled.settings.compression_filter.exclude_os_clutter);
+        assert!(!disabled.settings.compression_filter.is_default());
+        assert!(disabled.settings.compression_filter.is_empty());
     }
 
     #[test]

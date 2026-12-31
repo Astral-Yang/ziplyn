@@ -437,7 +437,7 @@ pub fn render_create_workspace(app: &mut ZiplynApp, ui: &mut Ui<'_>) {
                         let cf = &app.preferences.compression_filter;
                         let custom_count = cf.custom_patterns().len();
                         let preset_count = cf.preset_count();
-                        let summary = if cf.is_default() {
+                        let summary = if cf.is_empty() {
                             if zh {
                                 "未启用（压缩全部内容）".to_string()
                             } else {

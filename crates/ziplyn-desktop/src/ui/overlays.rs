@@ -1198,7 +1198,7 @@ fn render_settings_sheet(app: &mut ZiplynApp, ui: &mut Ui<'_>) {
                                 ui.spacer();
                                 let n_presets = cf.preset_count();
                                 let n_custom = cf.custom_patterns().len();
-                                ui.text(if is_default {
+                                ui.text(if cf.is_empty() {
                                     text("未启用过滤", "No filters enabled").to_string()
                                 } else if zh {
                                     format!(
