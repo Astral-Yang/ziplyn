@@ -231,14 +231,16 @@ pub enum SplitUnit {
     #[default]
     Mb,
     Gb,
+    Tb,
     B,
 }
 
 impl SplitUnit {
-    pub const OPTIONS: [(SplitUnit, &'static str); 4] = [
+    pub const OPTIONS: [(SplitUnit, &'static str); 5] = [
         (SplitUnit::Kb, "KB"),
         (SplitUnit::Mb, "MB"),
         (SplitUnit::Gb, "GB"),
+        (SplitUnit::Tb, "TB"),
         (SplitUnit::B, "B"),
     ];
 
@@ -247,6 +249,7 @@ impl SplitUnit {
             SplitUnit::Kb => "K",
             SplitUnit::Mb => "M",
             SplitUnit::Gb => "G",
+            SplitUnit::Tb => "T",
             SplitUnit::B => "B",
         }
     }
@@ -255,6 +258,17 @@ impl SplitUnit {
 const SPLIT_UNIT_SUFFIXES: [&str; 13] = [
     "TIB", "TB", "T", "GIB", "GB", "G", "MIB", "MB", "M", "KIB", "KB", "K", "B",
 ];
+
+fn suffix_to_split_unit(suffix: &str) -> Option<SplitUnit> {
+    match suffix.to_ascii_uppercase().as_str() {
+        "TIB" | "TB" | "T" => Some(SplitUnit::Tb),
+        "GIB" | "GB" | "G" => Some(SplitUnit::Gb),
+        "MIB" | "MB" | "M" => Some(SplitUnit::Mb),
+        "KIB" | "KB" | "K" => Some(SplitUnit::Kb),
+        "B" => Some(SplitUnit::B),
+        _ => None,
+    }
+}
 
 fn split_numeric_and_suffix(raw: &str) -> Option<(&str, &str)> {
     let trimmed = raw.trim();
@@ -271,12 +285,15 @@ fn split_numeric_and_suffix(raw: &str) -> Option<(&str, &str)> {
     None
 }
 
+fn parse_inline_numeric_unit(raw: &str) -> Option<(&str, SplitUnit)> {
+    let (num, suffix) = split_numeric_and_suffix(raw)?;
+    num.parse::<f64>().ok().filter(|v| v.is_finite())?;
+    let unit = suffix_to_split_unit(suffix)?;
+    Some((num, unit))
+}
+
 fn strip_inline_unit_if_numeric(raw: &str) -> Option<&str> {
-    let (num, _) = split_numeric_and_suffix(raw)?;
-    num.parse::<f64>()
-        .ok()
-        .filter(|v| v.is_finite())
-        .map(|_| num)
+    parse_inline_numeric_unit(raw).map(|(num, _)| num)
 }
 
 fn normalize_split_spec(raw: &str) -> String {
@@ -321,28 +338,9 @@ pub fn parse_split_spec_parts(spec: &str) -> (String, SplitUnit) {
     if trimmed.is_empty() {
         return (String::new(), SplitUnit::Mb);
     }
-    let upper = trimmed.to_ascii_uppercase();
-    // Preserve TB specs inline since the unit dropdown exposes KB/MB/GB/B.
-    if upper.ends_with("TIB") || upper.ends_with("TB") || upper.ends_with('T') {
-        return (trimmed.to_string(), SplitUnit::Gb);
-    }
-    for (suffix, unit) in [
-        ("GIB", SplitUnit::Gb),
-        ("GB", SplitUnit::Gb),
-        ("G", SplitUnit::Gb),
-        ("MIB", SplitUnit::Mb),
-        ("MB", SplitUnit::Mb),
-        ("M", SplitUnit::Mb),
-        ("KIB", SplitUnit::Kb),
-        ("KB", SplitUnit::Kb),
-        ("K", SplitUnit::Kb),
-        ("B", SplitUnit::B),
-    ] {
-        if upper.ends_with(suffix) {
-            let num = trimmed[..trimmed.len() - suffix.len()].trim();
-            if !num.is_empty() {
-                return (num.to_string(), unit);
-            }
+    if let Some((num, suffix)) = split_numeric_and_suffix(trimmed) {
+        if let Some(unit) = suffix_to_split_unit(suffix) {
+            return (num.to_string(), unit);
         }
     }
     (trimmed.to_string(), SplitUnit::B)
@@ -594,6 +592,20 @@ impl CreateState {
         self.custom_split_unit = unit;
         self.custom_split_dirty = true;
         if let Some(num) = strip_inline_unit_if_numeric(&self.custom_split_input) {
+            self.custom_split_input = num.to_string();
+        }
+    }
+
+    pub fn on_custom_split_input_changed(&mut self) {
+        self.custom_split_dirty = true;
+        if let Some((_, unit)) = parse_inline_numeric_unit(&self.custom_split_input) {
+            self.custom_split_unit = unit;
+        }
+    }
+
+    pub fn commit_custom_split_input(&mut self) {
+        if let Some((num, unit)) = parse_inline_numeric_unit(&self.custom_split_input) {
+            self.custom_split_unit = unit;
             self.custom_split_input = num.to_string();
         }
     }
@@ -5631,19 +5643,20 @@ mod tests {
             assert!(!st.split_is_valid());
         }
 
-        // Syncing from saved preference preserves TB inline and splits normal units
+        // Syncing from saved preference splits all supported units including TB.
         st.sync_custom_split_from("1.5G");
         assert_eq!(st.custom_split_input, "1.5");
         assert_eq!(st.custom_split_unit, SplitUnit::Gb);
         assert!(st.custom_split_synced);
 
         st.sync_custom_split_from("2TB");
-        assert_eq!(st.custom_split_input, "2TB");
+        assert_eq!(st.custom_split_input, "2");
+        assert_eq!(st.custom_split_unit, SplitUnit::Tb);
         assert_eq!(
             st.resolve_split(),
             SplitResolution::Valid {
                 bytes: 2 * 1024u64.pow(4),
-                spec: "2TB".into(),
+                spec: "2T".into(),
             }
         );
     }
@@ -5739,6 +5752,68 @@ mod tests {
             st.resolve_split(),
             SplitResolution::Invalid(SplitValidationError::InvalidFormat)
         );
+    }
+
+    #[test]
+    fn custom_split_input_syncs_unit_live_and_commits_cleanly() {
+        let mut st = CreateState {
+            split: SplitPreset::Custom,
+            custom_split_unit: SplitUnit::Mb,
+            ..Default::default()
+        };
+
+        // Incremental typing: "1" -> "1G" -> "1GB" -> commit.
+        st.custom_split_input = "1".into();
+        st.on_custom_split_input_changed();
+        assert!(st.custom_split_dirty);
+        assert_eq!(st.custom_split_input, "1");
+        assert_eq!(st.custom_split_unit, SplitUnit::Mb);
+
+        st.custom_split_input = "1G".into();
+        st.on_custom_split_input_changed();
+        assert_eq!(st.custom_split_input, "1G");
+        assert_eq!(st.custom_split_unit, SplitUnit::Gb);
+
+        st.custom_split_input = "1GB".into();
+        st.on_custom_split_input_changed();
+        assert_eq!(st.custom_split_input, "1GB");
+        assert_eq!(st.custom_split_unit, SplitUnit::Gb);
+
+        st.commit_custom_split_input();
+        assert_eq!(st.custom_split_input, "1");
+        assert_eq!(st.custom_split_unit, SplitUnit::Gb);
+        assert_eq!(
+            st.resolve_split(),
+            SplitResolution::Valid {
+                bytes: 1024 * 1024 * 1024,
+                spec: "1G".into(),
+            }
+        );
+
+        // Paste/blur normalization for GB, KB, and TB specs.
+        for (raw, expected_num, expected_unit) in [
+            (" 1.5 GB ", "1.5", SplitUnit::Gb),
+            ("500k", "500", SplitUnit::Kb),
+            ("1TB", "1", SplitUnit::Tb),
+            ("2T", "2", SplitUnit::Tb),
+            ("128KIB", "128", SplitUnit::Kb),
+        ] {
+            st.custom_split_input = raw.into();
+            st.custom_split_unit = SplitUnit::Mb;
+            st.commit_custom_split_input();
+            assert_eq!(st.custom_split_input, expected_num, "input for {raw:?}");
+            assert_eq!(st.custom_split_unit, expected_unit, "unit for {raw:?}");
+        }
+
+        // Invalid input must not change unit or truncate text on commit.
+        st.custom_split_unit = SplitUnit::Mb;
+        st.custom_split_input = "abcG".into();
+        st.on_custom_split_input_changed();
+        assert_eq!(st.custom_split_unit, SplitUnit::Mb);
+        assert_eq!(st.custom_split_input, "abcG");
+        st.commit_custom_split_input();
+        assert_eq!(st.custom_split_unit, SplitUnit::Mb);
+        assert_eq!(st.custom_split_input, "abcG");
     }
 
     #[test]

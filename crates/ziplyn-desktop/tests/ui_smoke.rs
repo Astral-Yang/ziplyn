@@ -1208,6 +1208,50 @@ fn custom_split_validates_in_ui_and_creates_reopenable_volumes() {
     assert_eq!(h.app.create_state().custom_split_unit, SplitUnit::Mb);
     assert!(h.find(Role::Label, "80 MB per volume (.001…)").is_some());
 
+    // Typing an inline unit syncs the unit dropdown immediately without swallowing characters,
+    // and pressing Enter commits the normalized numeric value.
+    let custom_input = h
+        .all(Role::TextInput)
+        .into_iter()
+        .find(|e| e.node.value().is_some_and(|v| v == "80"))
+        .expect("custom split text input");
+    let ib = custom_input.node.bounds().unwrap();
+    h.click_at((
+        ((ib.x0 + ib.x1) * 0.5) as f32,
+        ((ib.y0 + ib.y1) * 0.5) as f32,
+    ));
+    h.frame();
+    h.shortcut(cpui::Shortcut::command('a'));
+    h.key(cpui::Key::Backspace);
+    h.type_text("1G");
+    h.frame();
+    assert_eq!(h.app.create_state().custom_split_input, "1G");
+    assert_eq!(h.app.create_state().custom_split_unit, SplitUnit::Gb);
+    assert!(
+        h.all(Role::ComboBox)
+            .into_iter()
+            .any(|e| e.node.value().is_some_and(|v| v == "GB")),
+        "unit dropdown must immediately display GB after typing 1G"
+    );
+    assert!(h.find(Role::Label, "1 GB per volume (.001…)").is_some());
+
+    h.type_text("B");
+    h.frame();
+    assert_eq!(h.app.create_state().custom_split_input, "1GB");
+    assert_eq!(h.app.create_state().custom_split_unit, SplitUnit::Gb);
+    assert!(
+        h.all(Role::ComboBox)
+            .into_iter()
+            .any(|e| e.node.value().is_some_and(|v| v == "GB")),
+        "unit dropdown must stay GB after typing B to complete 1GB"
+    );
+
+    h.key(cpui::Key::Enter);
+    h.frame();
+    assert_eq!(h.app.create_state().custom_split_input, "1");
+    assert_eq!(h.app.create_state().custom_split_unit, SplitUnit::Gb);
+    assert!(h.find(Role::Label, "1 GB per volume (.001…)").is_some());
+
     // Switch back to 80K for end-to-end multi-volume archive creation.
     h.app.set_custom_split("80K", SplitUnit::Mb);
     h.frame();

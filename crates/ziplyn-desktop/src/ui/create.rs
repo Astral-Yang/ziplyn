@@ -396,9 +396,19 @@ pub fn render_create_workspace(app: &mut ZiplynApp, ui: &mut Ui<'_>) {
                                         .text_input(&mut app.create.custom_split_input)
                                         .w_fill()
                                         .placeholder(ph_split)
-                                        .disabled(busy);
+                                        .disabled(busy)
+                                        .response();
                                     if input_resp.changed() {
-                                        app.create.custom_split_dirty = true;
+                                        app.create.on_custom_split_input_changed();
+                                    }
+                                    if input_resp.pasted()
+                                        || input_resp.submitted()
+                                        || input_resp.lost_focus()
+                                    {
+                                        if input_resp.pasted() {
+                                            app.create.custom_split_dirty = true;
+                                        }
+                                        app.create.commit_custom_split_input();
                                     }
                                     let unit_resp = ui
                                         .select(
