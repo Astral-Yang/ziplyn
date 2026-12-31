@@ -3,21 +3,53 @@
 All notable changes to Ziplyn (forked from **Ziplark v0.7.0**, powered by `ziplark-core`) are documented here.
 This project adheres to [Semantic Versioning](https://semver.org).
 
-## [Unreleased]
+## [1.1.2] — 2026-12
+
+### Added
+- **Auto-Update Toggle, Header Badge & Channel Awareness** (`0acbbcb`): Added an auto-update toggle and header update badge in the desktop UI, with awareness for Store and portable channels.
+- **Right-Side Archive Comment Panel** ([#19](https://github.com/Astral-Yang/ziplyn/issues/19), `886a7f7`): Added a right-side archive comment panel in the desktop browser and fixed RAR and ZIP comment handling.
+- **Portable Mode Config Directory** (`90f06b1`): Added portable mode configuration directory support, including read-only media handling.
+- **Linux System File Clipboard Support** ([#9](https://github.com/Astral-Yang/ziplyn/issues/9), `1137bed`): Added copying archive entries to the system file clipboard on Linux.
+- **Custom Windows Install Directory** (`ed15579`): Added custom install directory support to the Windows NSIS and WiX MSI installers.
+- **Custom Split Volume Sizes** ([#15](https://github.com/Astral-Yang/ziplyn/issues/15), `48fd125`): Added support for custom split volume sizes when creating archives.
+- **Recursive Nested Extraction & Post-Extract Deletion** (`b125730`): Added recursive nested archive extraction and optional source deletion after extraction across core, desktop, CLI, and MCP.
+- **Compression Exclude Filters & `.gitignore` Support** (`9838c27`): Added exclude filter presets, custom rules, and `.gitignore` support when creating archives across core, desktop, CLI, and MCP.
+- **Password Vault Frequency Sorting, Pinning & Clipboard Auto-Try** (`cf506f6`): Added frequency-based sorting with pin support in the password vault and lazy clipboard auto-try.
 
 ### Changed
 - **Archive Staging & Desktop Task Orchestration Refactor** (`b87fbe1`): Consolidated archive staging, repacking, and failure cleanup in `ziplark-core`; reused background compression tasks for quick actions; and simplified password retry planning and shell-integration state handling.
+- **Third-Party Licenses & Formatting** (`12c4e29`, `1477866`): Updated `THIRD_PARTY_LICENSES.md` for `zip` 9.10.1 and removed stale entries, and applied `rustfmt` to the desktop crate.
 
 ### Fixed
+- **Local MS-DOS & ZIP `0x000a` NTFS Timestamps** ([#20](https://github.com/Astral-Yang/ziplyn/issues/20), `9740577`): Handled local MS-DOS timestamps and ZIP `0x000a` NTFS extra fields accurately, and displayed local timestamps in the desktop UI.
+- **Large ZIP (>65,535 Entries) & Windows Symlink Error 1314** ([#17](https://github.com/Astral-Yang/ziplyn/issues/17), `463479f`): Fixed handling for ZIP archives with more than 65,535 entries and Windows symlink error 1314.
+- **ZIP Crate Upgrade & Embedded EOCD Fallback Guard** ([#16](https://github.com/Astral-Yang/ziplyn/issues/16), `e781468`): Upgraded the `zip` crate to `9.10.1` and guarded against embedded EOCD fallback.
 - **Smart Extraction Cancellation & Unsupported Split Conversion** (`b87fbe1`): Preserved cancellation propagation through smart extraction publication, rejected unsupported split archive conversion before performing filesystem operations, and added regression tests for cancellation and temporary file cleanup.
+- **CI, Lint & Platform Test Stability** (`7f4e152`, `0e1d57c`): Fixed the Windows preview filename test, formatted the desktop crate, and allowed the `permissions_set_readonly_false` clippy lint on the Windows restore path.
 
 ### 中文说明
 
+#### 新增
+- **自动更新开关、顶栏徽标与渠道识别**（`0acbbcb`）：在桌面端新增自动更新开关与顶栏更新徽标，并区分 Microsoft Store 与便携版渠道。
+- **右侧归档注释面板**（[#19](https://github.com/Astral-Yang/ziplyn/issues/19)，`886a7f7`）：在桌面端浏览视图新增右侧归档注释面板，并修复 RAR / ZIP 注释读取问题。
+- **便携模式配置目录**（`90f06b1`）：支持便携模式配置目录及只读介质回退处理。
+- **Linux 系统文件剪贴板支持**（[#9](https://github.com/Astral-Yang/ziplyn/issues/9)，`1137bed`）：支持在 Linux 上将归档条目复制到系统文件剪贴板。
+- **Windows 自定义安装目录**（`ed15579`）：为 Windows NSIS 与 WiX MSI 安装器添加自定义安装目录支持。
+- **自定义分卷大小**（[#15](https://github.com/Astral-Yang/ziplyn/issues/15)，`48fd125`）：压缩时支持自定义分卷体积。
+- **嵌套递归解压与解压后删除源文件**（`b125730`）：在核心库、桌面端、CLI 与 MCP 中新增嵌套归档递归解压及解压后删除源文件选项。
+- **压缩排除过滤规则与 `.gitignore` 支持**（`9838c27`）：在核心库、桌面端、CLI 与 MCP 中新增排除过滤预设、自定义规则与 `.gitignore` 支持。
+- **密码本频率排序、置顶与剪贴板按需自动尝试**（`cf506f6`）：支持按使用频率排序及置顶，并支持剪贴板密码延迟自动尝试。
+
 #### 变更
 - **归档暂存与桌面端任务编排重构**（`b87fbe1`）：在 `ziplark-core` 中合并归档暂存、重打包与失败清理逻辑，快捷操作复用后台压缩任务，并简化密码重试规划与系统集成状态管理。
+- **第三方许可清单与代码格式整理**（`12c4e29`、`1477866`）：随 `zip` 9.10.1 等依赖更新 `THIRD_PARTY_LICENSES.md`，移除过期条目并执行 `rustfmt`。
 
 #### 修复
+- **本地 MS-DOS 与 ZIP `0x000a` NTFS 时间戳**（[#20](https://github.com/Astral-Yang/ziplyn/issues/20)，`9740577`）：正确解析本地 MS-DOS 时间戳与 ZIP `0x000a` NTFS 扩展字段，并在界面中按本地时间显示。
+- **超 65,535 条目 ZIP 与 Windows 符号链接错误 1314**（[#17](https://github.com/Astral-Yang/ziplyn/issues/17)，`463479f`）：修复超过 65,535 个条目的 ZIP 处理及 Windows 符号链接 1314 错误。
+- **升级 `zip` 依赖并防范内嵌 EOCD 回退**（[#16](https://github.com/Astral-Yang/ziplyn/issues/16)，`e781468`）：将 `zip` crate 升级至 `9.10.1`，并防止误走内嵌 EOCD 回退路径。
 - **智能解压取消传递与不支持的分卷转换校验**（`b87fbe1`）：在智能解压发布阶段保留取消信号传递，在执行文件系统操作前拒绝不支持的分卷转换，并补充取消与临时文件清理回归测试。
+- **CI、Lint 与平台测试稳定性**（`7f4e152`、`0e1d57c`）：修复 Windows 预览文件名测试、格式化桌面端代码，并在 Windows 恢复路径上允许 `permissions_set_readonly_false` clippy 告警。
 
 ## [1.1.1] — 2026-12
 
