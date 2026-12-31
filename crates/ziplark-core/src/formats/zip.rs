@@ -682,12 +682,6 @@ pub fn list(path: &Path, fmt: Format, opts: &ListOptions) -> Result<ArchiveInfo>
         Err(e) => return Err(e),
     };
     let mut archive = open_archive(source)?;
-    let comment = Some(
-        String::from_utf8_lossy(archive.comment())
-            .trim()
-            .to_string(),
-    )
-    .filter(|c| !c.is_empty());
 
     let len = archive.len();
     let forced = opts
@@ -695,6 +689,28 @@ pub fn list(path: &Path, fmt: Format, opts: &ListOptions) -> Result<ArchiveInfo>
         .as_deref()
         .map(str::trim)
         .is_some_and(|e| !e.is_empty() && !e.eq_ignore_ascii_case("auto"));
+    let raw_comment = archive.comment();
+    let mut comment: Option<String> = None;
+    let mut legacy_comment: Option<Vec<u8>> = None;
+    if !raw_comment.is_empty() {
+        if !forced {
+            match std::str::from_utf8(raw_comment) {
+                Ok(s) => {
+                    comment = Some(s.trim().to_string()).filter(|c| !c.is_empty());
+                }
+                Err(_) => {
+                    legacy_comment = Some(raw_comment.to_vec());
+                }
+            }
+        } else if raw_comment.is_ascii() {
+            comment = std::str::from_utf8(raw_comment)
+                .ok()
+                .map(|s| s.trim().to_string())
+                .filter(|c| !c.is_empty());
+        } else {
+            legacy_comment = Some(raw_comment.to_vec());
+        }
+    }
     let mut entries = Vec::with_capacity(len);
     let mut legacy: Vec<(usize, Vec<u8>)> = Vec::new();
     let mut total_size = 0u64;
@@ -738,15 +754,21 @@ pub fn list(path: &Path, fmt: Format, opts: &ListOptions) -> Result<ArchiveInfo>
             split: is_multi_vol,
         });
     }
-    if !legacy.is_empty() || forced {
+    if !legacy.is_empty() || legacy_comment.is_some() || forced {
         let mut decoder = NameDecoder::with_override(opts.encoding.as_deref())?;
         if !forced {
             for (_, raw) in &legacy {
                 decoder.sample(raw);
             }
+            if let Some(raw_c) = &legacy_comment {
+                decoder.sample(raw_c);
+            }
         }
         for (idx, raw) in legacy {
             entries[idx].path = decoder.decode(&raw);
+        }
+        if let Some(raw_c) = legacy_comment {
+            comment = Some(decoder.decode(&raw_c).trim().to_string()).filter(|c| !c.is_empty());
         }
     }
 

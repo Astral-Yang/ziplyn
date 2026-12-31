@@ -41,9 +41,15 @@ pub(crate) fn wrap_long_tokens(text: &str, max_chars: usize) -> String {
 
 pub fn render_browse_workspace(app: &mut ZiplynApp, ui: &mut Ui<'_>) {
     let has_preview = app.inline_preview.is_some();
+    let has_comment_panel = !has_preview
+        && app.comment_panel_open
+        && app
+            .archive
+            .as_ref()
+            .is_some_and(|a| a.info.comment.is_some());
     let mut preview_w = app.preview_width;
     let render_center_and_right = |app: &mut ZiplynApp, ui: &mut Ui<'_>, pw: &mut f32| {
-        if has_preview {
+        if has_preview || has_comment_panel {
             let mut w = *pw;
             ui.resizable(&mut w)
                 .min(240)
@@ -51,7 +57,13 @@ pub fn render_browse_workspace(app: &mut ZiplynApp, ui: &mut Ui<'_>) {
                 .min_rest(320)
                 .size_second()
                 .first(|ui| render_file_pane(app, ui))
-                .second(|ui| render_inline_preview(app, ui));
+                .second(|ui| {
+                    if has_preview {
+                        render_inline_preview(app, ui);
+                    } else {
+                        render_comment_panel(app, ui);
+                    }
+                });
             *pw = w;
         } else {
             render_file_pane(app, ui);
@@ -109,6 +121,93 @@ fn zoom_around_anchor(
         anchor.0 - (anchor.0 - pan.0) * ratio,
         anchor.1 - (anchor.1 - pan.1) * ratio,
     )
+}
+
+fn render_comment_panel(app: &mut ZiplynApp, ui: &mut Ui<'_>) {
+    let Some(raw_comment) = app
+        .archive
+        .as_ref()
+        .and_then(|a| a.info.comment.clone())
+    else {
+        return;
+    };
+    let t = ui.theme();
+    let title = app.t("panel_comment");
+    let lbl_copy = app.t("btn_copy");
+    let lbl_close = app.t("btn_close");
+
+    let max_chars = ((app.preview_width - 36.0) / 7.8)
+        .floor()
+        .clamp(16.0, 120.0) as usize;
+    let needs_wrap = !app
+        .comment_wrap_cache
+        .as_ref()
+        .is_some_and(|(c, _)| *c == max_chars);
+    if needs_wrap {
+        let wrapped = wrap_long_tokens(&raw_comment, max_chars);
+        app.comment_wrap_cache = Some((max_chars, wrapped));
+    }
+    let wrap_cache = app.comment_wrap_cache.as_ref();
+
+    let mut want_copy = false;
+    let mut want_close = false;
+
+    ui.column()
+        .fill()
+        .bg(t.surface)
+        .border(1, t.border)
+        .children(|ui| {
+            ui.row()
+                .w_fill()
+                .px(10)
+                .py(7)
+                .gap(6)
+                .items_center()
+                .children(|ui| {
+                    ui.icon(IconName::FileText).size(15);
+                    ui.text(title).text_sm().font_medium().truncate();
+                    ui.spacer();
+                    if ui
+                        .button(lbl_copy)
+                        .icon(IconName::Copy)
+                        .ghost()
+                        .small()
+                        .icon_only()
+                        .tooltip(lbl_copy)
+                        .clicked()
+                    {
+                        want_copy = true;
+                    }
+                    if ui
+                        .button(lbl_close)
+                        .icon(IconName::Close)
+                        .ghost()
+                        .small()
+                        .icon_only()
+                        .tooltip(lbl_close)
+                        .clicked()
+                    {
+                        want_close = true;
+                    }
+                });
+            ui.separator();
+
+            ui.scroll().fill().p(10).children(|ui| {
+                let display = wrap_cache
+                    .filter(|(c, _)| *c == max_chars)
+                    .map_or(raw_comment.as_str(), |(_, s)| s.as_str());
+                ui.text(display).w_fill().text_sm();
+            });
+        });
+
+    if want_copy {
+        ui.copy_text(&raw_comment);
+        let msg = app.t("toast_copied").to_string();
+        app.push_toast(ToastKind::Success, msg, None);
+    }
+    if want_close {
+        app.comment_panel_open = false;
+    }
 }
 
 fn render_inline_preview(app: &mut ZiplynApp, ui: &mut Ui<'_>) {
@@ -668,6 +767,7 @@ fn render_file_pane(app: &mut ZiplynApp, ui: &mut Ui<'_>) {
     let lbl_selected = app.t("lbl_selected");
     let tip_sidebar = app.t("tip_toggle_sidebar");
     let tip_grep = app.t("tip_grep_now");
+    let tip_comment = app.t("tip_toggle_comment");
     let tip_drag_arc = app.t("tip_drag_archive");
     let tip_expand = app.t("tip_expand_collapse");
     let lbl_extract_readable = app.t("btn_extract_readable");
@@ -677,6 +777,7 @@ fn render_file_pane(app: &mut ZiplynApp, ui: &mut Ui<'_>) {
     let zh = app.lang == crate::i18n::Lang::ZhCn;
 
     let mut want_toggle_sidebar = false;
+    let mut want_toggle_comment = false;
     let mut want_clear_scope = false;
     let mut want_reopen_encoding: Option<EncodingChoice> = None;
     let mut want_grep_now = false;
@@ -719,8 +820,10 @@ fn render_file_pane(app: &mut ZiplynApp, ui: &mut Ui<'_>) {
     let selected_count = tree.selected_count();
 
     let has_inline_preview = app.inline_preview.is_some();
+    let comment_open = !has_inline_preview && comment.is_some() && app.comment_panel_open;
+    let has_right_pane = has_inline_preview || comment_open;
     ui.column().fill().overflow_hidden().children(|ui| {
-        // 1. Sub-toolbar: sidebar toggle, breadcrumb, inline filter + grep trigger, encoding
+        // 1. Sub-toolbar: sidebar toggle, breadcrumb, inline filter + grep trigger, comment toggle, encoding
         ui.row()
             .w_fill()
             .px(10)
@@ -742,7 +845,7 @@ fn render_file_pane(app: &mut ZiplynApp, ui: &mut Ui<'_>) {
 
                 let short_name = crate::format::short_path(
                     display_name,
-                    if has_inline_preview { 18 } else { 36 },
+                    if has_right_pane { 18 } else { 36 },
                 );
                 let archive_btn = ui
                     .button(&short_name)
@@ -802,7 +905,7 @@ fn render_file_pane(app: &mut ZiplynApp, ui: &mut Ui<'_>) {
                     .placeholder(filter_ph)
                     .clearable()
                     .small()
-                    .w(if has_inline_preview { 136 } else { 180 })
+                    .w(if has_right_pane { 136 } else { 180 })
                     .changed()
                 {
                     tree.set_query(&app.search_query);
@@ -821,10 +924,22 @@ fn render_file_pane(app: &mut ZiplynApp, ui: &mut Ui<'_>) {
                     want_grep_now = true;
                 }
 
+                if comment.is_some() {
+                    let btn = ui.button(tip_comment).icon(IconName::FileText);
+                    let btn = if comment_open {
+                        btn.outline()
+                    } else {
+                        btn.ghost()
+                    };
+                    if btn.small().icon_only().tooltip(tip_comment).clicked() {
+                        want_toggle_comment = true;
+                    }
+                }
+
                 if ui
                     .select(&mut encoding, &enc_options)
                     .small()
-                    .w(if has_inline_preview { 104 } else { 140 })
+                    .w(if has_right_pane { 104 } else { 140 })
                     .changed()
                 {
                     want_reopen_encoding = Some(encoding);
@@ -832,7 +947,7 @@ fn render_file_pane(app: &mut ZiplynApp, ui: &mut Ui<'_>) {
             });
         ui.separator();
 
-        // 2. Conditional notices (missing volume / archive comment)
+        // 2. Conditional notices (missing volume)
         if let Some(missing) = missing_volume {
             let missing_name = missing
                 .file_name()
@@ -866,12 +981,6 @@ fn render_file_pane(app: &mut ZiplynApp, ui: &mut Ui<'_>) {
                 });
             ui.separator();
         }
-        if let Some(text) = comment {
-            ui.row().w_fill().px(12).py(6).bg(t.surface).children(|ui| {
-                ui.text(text).muted().text_sm().mono();
-            });
-            ui.separator();
-        }
 
         // 3. Contextual selection bar (shown only when rows are checked)
         if selected_count > 0 {
@@ -889,7 +998,7 @@ fn render_file_pane(app: &mut ZiplynApp, ui: &mut Ui<'_>) {
                         .tabular_nums(true);
                     ui.spacer();
                     let extract_btn = ui
-                        .button(if has_inline_preview {
+                        .button(if has_right_pane {
                             if zh {
                                 "解压"
                             } else {
@@ -914,7 +1023,7 @@ fn render_file_pane(app: &mut ZiplynApp, ui: &mut Ui<'_>) {
                             .small()
                             .disabled(busy)
                             .tooltip(tip_copy_files);
-                        let copy_btn = if has_inline_preview {
+                        let copy_btn = if has_right_pane {
                             copy_btn.icon_only()
                         } else {
                             copy_btn
@@ -923,7 +1032,7 @@ fn render_file_pane(app: &mut ZiplynApp, ui: &mut Ui<'_>) {
                             want_copy_sel = true;
                         }
                     }
-                    if !has_inline_preview {
+                    if !has_right_pane {
                         ui.text(if zh {
                             "直接拖出选中项即可导出"
                         } else {
@@ -940,7 +1049,7 @@ fn render_file_pane(app: &mut ZiplynApp, ui: &mut Ui<'_>) {
                             .small()
                             .disabled(busy)
                             .tooltip(lbl_rename);
-                        let btn = if has_inline_preview {
+                        let btn = if has_right_pane {
                             btn.icon_only()
                         } else {
                             btn
@@ -957,7 +1066,7 @@ fn render_file_pane(app: &mut ZiplynApp, ui: &mut Ui<'_>) {
                             .small()
                             .disabled(busy)
                             .tooltip(lbl_remove);
-                        let btn = if has_inline_preview {
+                        let btn = if has_right_pane {
                             btn.icon_only()
                         } else {
                             btn
@@ -1278,6 +1387,14 @@ fn render_file_pane(app: &mut ZiplynApp, ui: &mut Ui<'_>) {
     // Apply deferred app-level actions
     if want_toggle_sidebar {
         app.sidebar_open = !app.sidebar_open;
+    }
+    if want_toggle_comment {
+        if app.inline_preview.is_some() {
+            app.clear_inline_preview();
+            app.comment_panel_open = true;
+        } else {
+            app.comment_panel_open = !app.comment_panel_open;
+        }
     }
     if let Some(enc) = want_reopen_encoding {
         if let Some(arc) = &mut app.archive {

@@ -1346,3 +1346,110 @@ fn file_clipboard_copy_button_shortcut_and_search_input_guard() {
     ziplyn_desktop::platform::clear_file_clipboard();
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn comment_panel_auto_opens_toggles_and_yields_to_inline_preview() {
+    let dir = make_temp_dir("comment_panel");
+    let archive = dir.join("commented.zip");
+    {
+        let mut writer = zip::ZipWriter::new(fs::File::create(&archive).unwrap());
+        let opts = zip::write::SimpleFileOptions::default();
+        writer.set_comment("第一行\n解压密码: 123456").unwrap();
+        writer.start_file("note.txt", opts).unwrap();
+        writer.write_all(b"preview body").unwrap();
+        writer.finish().unwrap();
+    }
+
+    let mut h = new_english_harness();
+    h.app.open_archive_path(archive);
+    pump_until(&mut h, |a| a.has_archive() && !a.is_busy());
+
+    // Comment panel opens automatically when an archive carries a comment.
+    assert!(h.find(Role::Label, "Comment").is_some());
+    assert!(h.find(Role::Label, "第一行\n解压密码: 123456").is_some());
+    assert!(h.find(Role::Button, "Archive comment").is_some());
+
+    // Click Close button inside the comment panel -> hides the panel.
+    let close_btn = h.find(Role::Button, "Close").expect("comment close button");
+    let cb = close_btn.node.bounds().unwrap();
+    h.click_at((
+        ((cb.x0 + cb.x1) * 0.5) as f32,
+        ((cb.y0 + cb.y1) * 0.5) as f32,
+    ));
+    h.frame();
+    assert!(h.find(Role::Label, "Comment").is_none());
+    assert!(h.find(Role::Label, "第一行\n解压密码: 123456").is_none());
+
+    // Click sub-toolbar Archive comment button -> re-opens the panel.
+    let toggle_btn = h
+        .find(Role::Button, "Archive comment")
+        .expect("comment toggle button");
+    let tb = toggle_btn.node.bounds().unwrap();
+    h.click_at((
+        ((tb.x0 + tb.x1) * 0.5) as f32,
+        ((tb.y0 + tb.y1) * 0.5) as f32,
+    ));
+    h.frame();
+    assert!(h.find(Role::Label, "Comment").is_some());
+    assert!(h.find(Role::Label, "第一行\n解压密码: 123456").is_some());
+
+    // Click note.txt -> inline preview takes over the right pane.
+    let row = h.find(Role::Label, "note.txt").expect("note.txt row");
+    let rb = row.node.bounds().unwrap();
+    h.click_at((
+        ((rb.x0 + rb.x1) * 0.5) as f32,
+        ((rb.y0 + rb.y1) * 0.5) as f32,
+    ));
+    pump_until(&mut h, |a| {
+        !a.is_inline_preview_loading() && a.inline_preview_data().is_some()
+    });
+    assert!(h.app.inline_preview_data().is_some());
+    assert!(h.find(Role::Label, "Comment").is_none());
+
+    // Clicking Archive comment while previewing clears preview and shows comment panel.
+    let toggle_btn = h
+        .find(Role::Button, "Archive comment")
+        .expect("comment toggle button while previewing");
+    let tb = toggle_btn.node.bounds().unwrap();
+    h.click_at((
+        ((tb.x0 + tb.x1) * 0.5) as f32,
+        ((tb.y0 + tb.y1) * 0.5) as f32,
+    ));
+    h.frame();
+    assert!(h.app.inline_preview_data().is_none());
+    assert!(h.find(Role::Label, "Comment").is_some());
+    assert!(h.find(Role::Label, "第一行\n解压密码: 123456").is_some());
+
+    // Archive without a comment shows neither panel nor toggle button.
+    let plain_entries = vec![ArchiveEntry {
+        path: "plain.txt".into(),
+        is_dir: false,
+        size: 5,
+        compressed_size: Some(5),
+        encrypted: false,
+        modified: None,
+        crc32: None,
+        split: false,
+    }];
+    let plain_tree = ArchiveTree::from_entries(&plain_entries);
+    h.app.load_archive_for_test(
+        ArchiveInfo {
+            format: Format::Zip,
+            path: PathBuf::from("plain.zip"),
+            entries: plain_entries,
+            encrypted: false,
+            total_size: 5,
+            total_compressed: 5,
+            volumes: Vec::new(),
+            missing_volume: None,
+            comment: None,
+            attributes: ArchiveAttributes::default(),
+        },
+        plain_tree,
+    );
+    h.frame();
+    assert!(h.find(Role::Label, "Comment").is_none());
+    assert!(h.find(Role::Button, "Archive comment").is_none());
+
+    let _ = fs::remove_dir_all(&dir);
+}

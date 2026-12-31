@@ -744,6 +744,8 @@ pub struct ZiplynApp {
     inline_preview_tx: std::sync::mpsc::Sender<(u64, InlinePreviewOutcome)>,
     inline_preview_rx: std::sync::mpsc::Receiver<(u64, InlinePreviewOutcome)>,
     pub(crate) preview_width: f32,
+    pub(crate) comment_panel_open: bool,
+    pub(crate) comment_wrap_cache: Option<(usize, String)>,
     pub(crate) need_open_settings_sheet: bool,
     pub(crate) integration: Integration,
     pub(crate) updates: crate::updates::Updates,
@@ -882,6 +884,8 @@ impl ZiplynApp {
             inline_preview_tx,
             inline_preview_rx,
             preview_width: 310.0,
+            comment_panel_open: false,
+            comment_wrap_cache: None,
             need_open_settings_sheet: false,
             integration: Integration::default(),
             updates: Default::default(),
@@ -2146,6 +2150,14 @@ impl ZiplynApp {
         }
     }
 
+    fn sync_comment_panel(&mut self) {
+        self.comment_panel_open = self
+            .archive
+            .as_ref()
+            .is_some_and(|a| a.info.comment.is_some());
+        self.comment_wrap_cache = None;
+    }
+
     pub fn load_archive_for_test(&mut self, info: ArchiveInfo, tree: ArchiveTree) {
         let display_name = info
             .path
@@ -2167,6 +2179,7 @@ impl ZiplynApp {
                 ziplark_core::ArchiveReadSession::new(),
             )),
         });
+        self.sync_comment_panel();
     }
 
     // ────────── Task launchers ──────────
@@ -2232,6 +2245,7 @@ impl ZiplynApp {
             self.archive = Some(parent);
             self.search_query.clear();
             self.clear_inline_preview();
+            self.sync_comment_panel();
             self.drag_stage = None;
         }
     }
@@ -2244,6 +2258,7 @@ impl ZiplynApp {
         self.pending_select_entry = None;
         self.search_query.clear();
         self.clear_inline_preview();
+        self.sync_comment_panel();
         self.drag_stage = None;
         self.external_request = None;
         self.grep_report = None;
@@ -2831,6 +2846,7 @@ impl ZiplynApp {
                         )),
                     });
                 }
+                self.sync_comment_panel();
                 if let Some(entry) = self.pending_select_entry.take() {
                     self.select_and_preview_entry(entry);
                 }

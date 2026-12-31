@@ -590,3 +590,78 @@ fn reference_and_hard_link_entries_are_restored() {
         );
     }
 }
+
+fn push_rar5_vint(out: &mut Vec<u8>, mut v: u64) {
+    loop {
+        let mut b = (v & 0x7F) as u8;
+        v >>= 7;
+        if v != 0 {
+            b |= 0x80;
+        }
+        out.push(b);
+        if v == 0 {
+            break;
+        }
+    }
+}
+
+fn push_rar5_block(out: &mut Vec<u8>, header_body: &[u8], data: &[u8]) {
+    let mut size_and_body = Vec::with_capacity(header_body.len() + 4);
+    push_rar5_vint(&mut size_and_body, header_body.len() as u64);
+    size_and_body.extend_from_slice(header_body);
+    let crc = crc32fast::hash(&size_and_body);
+    out.extend_from_slice(&crc.to_le_bytes());
+    out.extend_from_slice(&size_and_body);
+    out.extend_from_slice(data);
+}
+
+fn build_rar5_with_comment(comment_utf8: &[u8]) -> Vec<u8> {
+    let mut out = Vec::new();
+    // RAR5 signature
+    out.extend_from_slice(b"Rar!\x1A\x07\x01\x00");
+
+    // Main archive header (type = 1, flags = 0, archive_flags = 0)
+    push_rar5_block(&mut out, &[1, 0, 0], &[]);
+
+    // Service header "CMT" (type = 3, flags = 0x02 data area present)
+    let mut cmt = Vec::new();
+    push_rar5_vint(&mut cmt, 3); // header type = service
+    push_rar5_vint(&mut cmt, 0x02); // HFL_DATA
+    push_rar5_vint(&mut cmt, comment_utf8.len() as u64); // data size
+    push_rar5_vint(&mut cmt, 0); // file flags
+    push_rar5_vint(&mut cmt, comment_utf8.len() as u64); // unpacked size
+    push_rar5_vint(&mut cmt, 0); // attributes
+    push_rar5_vint(&mut cmt, 0); // compression info: stored (method 0, v0)
+    push_rar5_vint(&mut cmt, 0); // host OS: Windows
+    push_rar5_vint(&mut cmt, 3); // name length
+    cmt.extend_from_slice(b"CMT");
+    push_rar5_block(&mut out, &cmt, comment_utf8);
+
+    // End of archive header (type = 5, flags = 0, end_flags = 0)
+    push_rar5_block(&mut out, &[5, 0, 0], &[]);
+    out
+}
+
+#[test]
+fn rar5_utf8_chinese_comment_is_reported() {
+    let dir = tmp("utf8_comment");
+    let path = dir.join("default.rar");
+    fs::write(&path, build_rar5_with_comment("注释测试".as_bytes())).unwrap();
+    let info = plain(&path);
+    assert_eq!(info.comment.as_deref(), Some("注释测试"));
+}
+
+#[test]
+fn rar5_oversized_comment_preserves_truncated_prefix() {
+    let dir = tmp("big_comment");
+    let path = dir.join("big.rar");
+    let long_comment = "A".repeat(70_000);
+    fs::write(&path, build_rar5_with_comment(long_comment.as_bytes())).unwrap();
+    let info = plain(&path);
+    let got = info
+        .comment
+        .as_deref()
+        .expect("oversized comment must not be discarded");
+    assert!(got.len() >= 64 * 1024 - 1, "unexpected length: {}", got.len());
+    assert!(got.chars().all(|c| c == 'A'));
+}
