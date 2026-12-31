@@ -51,8 +51,14 @@ jobs:
 
   linux:
     needs: meta
-    name: package linux (deb + AppImage + CLI/MCP)
-    runs-on: ubuntu-latest
+    name: package linux (${{ matrix.label }} deb + AppImage + CLI/MCP)
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { runner: ubuntu-latest, target: x86_64-unknown-linux-gnu, deb_arch: amd64, appimage_arch: x86_64, elf_machine: "X86-64", label: x64 }
+          - { runner: ubuntu-24.04-arm, target: aarch64-unknown-linux-gnu, deb_arch: arm64, appimage_arch: aarch64, elf_machine: "AArch64", label: arm64 }
     container:
       image: ubuntu:22.04
     defaults:
@@ -73,16 +79,22 @@ jobs:
           echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
       - uses: Swatinem/rust-cache@v2
         with:
-          key: linux-glibc235
+          key: linux-${{ matrix.label }}-glibc235
       - name: Build release binaries
         env:
           ZIPLYN_RELEASE_VERSION: ${{ needs.meta.outputs.version }}
         run: cargo build --release -p ziplyn-desktop -p ziplark-cli -p ziplark-mcp
-      - name: Verify GLIBC <= 2.35 baseline
+      - name: Verify GLIBC <= 2.35 baseline and binary architecture
         run: |
           set -euo pipefail
           for bin in target/release/ziplyn target/release/ziplark target/release/ziplark-mcp; do
             test -x "$bin" || { echo "Missing binary: $bin"; exit 1; }
+            machine="$(readelf -h "$bin" | grep -F 'Machine:')"
+            echo "$bin ELF $machine"
+            echo "$machine" | grep -qF "${{ matrix.elf_machine }}" || {
+              echo "ERROR: $bin ELF machine does not match ${{ matrix.elf_machine }}"
+              exit 1
+            }
             max_glibc="$( { objdump -T "$bin" | grep -oE 'GLIBC_[0-9]+\.[0-9]+' || true; } | sed 's/GLIBC_//' | sort -uV | tail -n1 )"
             echo "$bin max GLIBC: ${max_glibc:-none}"
             if [ -n "$max_glibc" ]; then
@@ -96,16 +108,16 @@ jobs:
         run: |
           VER="${{ needs.meta.outputs.version }}"
           TAG="${{ needs.meta.outputs.tag }}"
-          bash packaging/linux/package-deb.sh target/release/ziplyn "$VER" dist
-          bash packaging/linux/package-appimage.sh target/release/ziplyn "$VER" dist
-          cli_dir="ziplyn-cli-${TAG}-x86_64-unknown-linux-gnu"
+          bash packaging/linux/package-deb.sh target/release/ziplyn "$VER" dist "${{ matrix.deb_arch }}"
+          bash packaging/linux/package-appimage.sh target/release/ziplyn "$VER" dist "${{ matrix.appimage_arch }}"
+          cli_dir="ziplyn-cli-${TAG}-${{ matrix.target }}"
           mkdir -p "$cli_dir"
           cp target/release/ziplark target/release/ziplark-mcp README.md LICENSE NOTICE THIRD_PARTY_LICENSES.md "$cli_dir/"
           tar czf "dist/${cli_dir}.tar.gz" "$cli_dir"
-          (cd dist && sha256sum * > SHA256SUMS-linux.txt)
+          (cd dist && sha256sum * > "SHA256SUMS-linux-${{ matrix.label }}.txt")
       - uses: actions/upload-artifact@v6
         with:
-          name: ziplyn-linux
+          name: ziplyn-linux-${{ matrix.label }}
           path: dist/*
           if-no-files-found: error
 
@@ -412,7 +424,7 @@ jobs:
           TAG: ${{ needs.meta.outputs.tag }}
         run: |
           set -euo pipefail
-          for platform in linux macos-arm64 macos-x64 windows; do
+          for platform in linux-x64 linux-arm64 macos-arm64 macos-x64 windows; do
             sha256sum --check --strict "SHA256SUMS-$platform.txt"
           done
           for file in \
@@ -423,12 +435,15 @@ jobs:
             "Ziplyn-$VERSION-macos-arm64.dmg" \
             "Ziplyn-$VERSION-macos-x64.dmg" \
             "ziplyn_${VERSION}_amd64.deb" \
+            "ziplyn_${VERSION}_arm64.deb" \
             "ziplyn-cli-$TAG-x86_64-unknown-linux-gnu.tar.gz" \
+            "ziplyn-cli-$TAG-aarch64-unknown-linux-gnu.tar.gz" \
             "ziplyn-cli-$TAG-aarch64-apple-darwin.tar.gz" \
             "ziplyn-cli-$TAG-x86_64-apple-darwin.tar.gz"; do
             test -s "$file" || { echo "Missing package: $file"; exit 1; }
           done
           test -s "Ziplyn-$VERSION-x86_64.AppImage" || test -s "ziplyn-$VERSION-linux-x86_64.tar.gz"
+          test -s "Ziplyn-$VERSION-aarch64.AppImage" || test -s "ziplyn-$VERSION-linux-aarch64.tar.gz"
       - name: Extract release notes from CHANGELOG.md
         id: notes
         env:

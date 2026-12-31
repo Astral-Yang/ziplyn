@@ -14,7 +14,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-26-intel]
+        os: [ubuntu-latest, ubuntu-24.04-arm, macos-26-intel]
     steps:
       - uses: actions/checkout@v5
       - name: Verify Finder icons with iconutil
@@ -25,7 +25,7 @@ jobs:
           components: rustfmt, clippy
       - uses: Swatinem/rust-cache@v2
       - name: Install Linux CPUI system libs (no WebKitGTK/Tauri)
-        if: matrix.os == 'ubuntu-latest'
+        if: runner.os == 'Linux'
         run: |
           sudo apt-get update
           sudo apt-get install -y libfontconfig1-dev libdbus-1-dev libxkbcommon-dev libx11-dev libwayland-dev
@@ -56,11 +56,26 @@ jobs:
             lipo "target/aarch64-apple-darwin/release/$bin" -verify_arch arm64
           done
       - name: Verify Linux .deb packaging
-        if: matrix.os == 'ubuntu-latest'
+        if: runner.os == 'Linux'
         run: |
-          bash packaging/linux/package-deb.sh target/release/ziplyn 1.0.0 dist
-          dpkg-deb --info dist/ziplyn_1.0.0_*.deb
-          dpkg-deb --extract dist/ziplyn_1.0.0_*.deb "$RUNNER_TEMP/unpacked"
+          set -euo pipefail
+          arch="$(dpkg --print-architecture)"
+          case "$arch" in
+            amd64) elf_machine="X86-64" ;;
+            arm64) elf_machine="AArch64" ;;
+            *) echo "Unexpected Debian architecture: $arch"; exit 1 ;;
+          esac
+          machine="$(readelf -h target/release/ziplyn | grep -F 'Machine:')"
+          echo "ziplyn ELF $machine"
+          echo "$machine" | grep -qF "$elf_machine"
+          bash packaging/linux/package-deb.sh target/release/ziplyn 1.0.0 dist "$arch"
+          deb="dist/ziplyn_1.0.0_${arch}.deb"
+          test -s "$deb"
+          deb_arch="$(dpkg-deb --field "$deb" Architecture)"
+          echo "Packaged $deb (Architecture: $deb_arch)"
+          test "$deb_arch" = "$arch"
+          dpkg-deb --info "$deb"
+          dpkg-deb --extract "$deb" "$RUNNER_TEMP/unpacked"
           for file in LICENSE NOTICE THIRD_PARTY_LICENSES.md; do
             cmp "$file" "$RUNNER_TEMP/unpacked/usr/share/doc/ziplyn/$file"
           done

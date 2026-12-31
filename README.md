@@ -22,7 +22,7 @@
 
 - **Windows（推荐）**：前往 [Microsoft Store 下载 Ziplyn](https://apps.microsoft.com/detail/9NQ523WH0WSG?hl=zh-cn&gl=TW&ocid=pdpshare)，或从 [GitHub Releases](https://github.com/Astral-Yang/ziplyn/releases) 下载安装包（NSIS / MSI）与便携版。
 - **macOS**：前往 [GitHub Releases](https://github.com/Astral-Yang/ziplyn/releases) 下载 `.dmg` 安装包。
-- **Linux**：前往 [GitHub Releases](https://github.com/Astral-Yang/ziplyn/releases) 下载 `.deb` 或 `AppImage`。
+- **Linux**：前往 [GitHub Releases](https://github.com/Astral-Yang/ziplyn/releases) 下载 `.deb`、`AppImage` / 便携包或 CLI+MCP（支持 `x86_64` 与 `arm64`）。
 
 > 应用默认会在启动时自动检查一次正式稳定版更新（可在 **Settings → 常规与外观 → 启动时自动检查更新** 中关闭），也可随时手动点击「检查更新」。检查仅通过系统 `curl` 发起只读 HTTPS GET 请求，不上传任何用户或压缩包数据；Microsoft Store 版会跳转商店更新，其他版本在默认浏览器中打开下载。
 
@@ -108,7 +108,7 @@ ziplark-mcp --allow-write
 ### 环境要求
 
 - **Rust**：`1.89` 或更高版本（已在 Rust `1.100.1` 上测试）。
-- **Linux**：`libfontconfig1-dev`、`libdbus-1-dev`、`libxkbcommon-dev`、`libx11-dev`、`libwayland-dev`、`build-essential`、`g++`。
+- **Linux**：`libfontconfig1-dev`、`libdbus-1-dev`、`libxkbcommon-dev`、`libx11-dev`、`libwayland-dev`、`build-essential`、`g++`（支持 `x86_64` 与 `arm64` / `aarch64-unknown-linux-gnu`）。
 - **Windows / macOS**：标准 MSVC 或 Xcode 工具链。Windows 下 `.cargo/config.toml` 会静态链接 CRT（`+crt-static`），发布的二进制文件无需用户额外安装 VC++ 运行库。
 
 ### 构建与运行
@@ -141,7 +141,7 @@ python3 scripts/bench-desktop.py
 
 原生安装包脚本位于 [`packaging/`](packaging)：
 
-- **Linux**：[`packaging/linux/package-deb.sh`](packaging/linux/package-deb.sh) 与 [`packaging/linux/package-appimage.sh`](packaging/linux/package-appimage.sh)
+- **Linux**：[`packaging/linux/package-deb.sh`](packaging/linux/package-deb.sh) 与 [`packaging/linux/package-appimage.sh`](packaging/linux/package-appimage.sh)（支持 `x86_64` 与 `arm64` / `aarch64`）
 - **macOS**：[`packaging/macos/package-macos.sh`](packaging/macos/package-macos.sh)（`.app` 应用包 + `.dmg`）
 - **Windows**：[`packaging/windows/ziplyn.nsi`](packaging/windows/ziplyn.nsi)（NSIS）、[`packaging/windows/ziplyn.wxs`](packaging/windows/ziplyn.wxs)（WiX v4 MSI）以及 [`packaging/windows/msix/`](packaging/windows/msix)（Microsoft Store MSIX 与用于 Windows 11 一级右键菜单的 Sparse MSIX），并提供洁净机 PE 验证脚本 [`scripts/windows-smoke.ps1`](scripts/windows-smoke.ps1)
 

@@ -54,11 +54,13 @@ pub enum Status {
     Failed,
 }
 
-fn package_name_for_target(
+fn package_name_for_env(
     channel: InstallChannel,
     os: &str,
     arch: &str,
     version: &Version,
+    is_appimage: bool,
+    is_debian: bool,
 ) -> Option<String> {
     if channel == InstallChannel::MicrosoftStore {
         return None;
@@ -71,14 +73,29 @@ fn package_name_for_target(
         },
         ("macos", "aarch64") => Some(format!("Ziplyn-{version}-macos-arm64.dmg")),
         ("macos", "x86_64") => Some(format!("Ziplyn-{version}-macos-x64.dmg")),
-        ("linux", "x86_64") if std::env::var_os("APPIMAGE").is_some() => {
-            Some(format!("Ziplyn-{version}-x86_64.AppImage"))
-        }
-        ("linux", "x86_64") if std::path::Path::new("/etc/debian_version").exists() => {
-            Some(format!("ziplyn_{version}_amd64.deb"))
-        }
+        ("linux", "x86_64") if is_appimage => Some(format!("Ziplyn-{version}-x86_64.AppImage")),
+        ("linux", "x86_64") if is_debian => Some(format!("ziplyn_{version}_amd64.deb")),
+        ("linux", "aarch64") if is_appimage => Some(format!("Ziplyn-{version}-aarch64.AppImage")),
+        ("linux", "aarch64") if is_debian => Some(format!("ziplyn_{version}_arm64.deb")),
         _ => None,
     }
+}
+
+fn package_name_for_target(
+    channel: InstallChannel,
+    os: &str,
+    arch: &str,
+    version: &Version,
+) -> Option<String> {
+    let (is_appimage, is_debian) = if os == "linux" {
+        (
+            std::env::var_os("APPIMAGE").is_some(),
+            std::path::Path::new("/etc/debian_version").exists(),
+        )
+    } else {
+        (false, false)
+    };
+    package_name_for_env(channel, os, arch, version, is_appimage, is_debian)
 }
 
 pub fn package_name_for(channel: InstallChannel, version: &Version) -> Option<String> {
@@ -435,6 +452,80 @@ mod tests {
                 tag: "v2.1.0".into(),
                 package: None
             }
+        );
+    }
+
+    #[test]
+    fn linux_assets_match_x86_64_and_aarch64_environments() {
+        let v = Version::new(2, 1, 0);
+        // x86_64: AppImage takes precedence over Debian .deb, other distros return None.
+        assert_eq!(
+            package_name_for_env(InstallChannel::Standard, "linux", "x86_64", &v, true, false),
+            Some("Ziplyn-2.1.0-x86_64.AppImage".into())
+        );
+        assert_eq!(
+            package_name_for_env(InstallChannel::Standard, "linux", "x86_64", &v, true, true),
+            Some("Ziplyn-2.1.0-x86_64.AppImage".into())
+        );
+        assert_eq!(
+            package_name_for_env(InstallChannel::Standard, "linux", "x86_64", &v, false, true),
+            Some("ziplyn_2.1.0_amd64.deb".into())
+        );
+        assert_eq!(
+            package_name_for_env(
+                InstallChannel::Standard,
+                "linux",
+                "x86_64",
+                &v,
+                false,
+                false
+            ),
+            None
+        );
+
+        // aarch64: AppImage takes precedence over Debian .deb, other distros return None.
+        assert_eq!(
+            package_name_for_env(
+                InstallChannel::Standard,
+                "linux",
+                "aarch64",
+                &v,
+                true,
+                false
+            ),
+            Some("Ziplyn-2.1.0-aarch64.AppImage".into())
+        );
+        assert_eq!(
+            package_name_for_env(InstallChannel::Standard, "linux", "aarch64", &v, true, true),
+            Some("Ziplyn-2.1.0-aarch64.AppImage".into())
+        );
+        assert_eq!(
+            package_name_for_env(
+                InstallChannel::Standard,
+                "linux",
+                "aarch64",
+                &v,
+                false,
+                true
+            ),
+            Some("ziplyn_2.1.0_arm64.deb".into())
+        );
+        assert_eq!(
+            package_name_for_env(
+                InstallChannel::Standard,
+                "linux",
+                "aarch64",
+                &v,
+                false,
+                false
+            ),
+            None
+        );
+
+        // Unsupported architectures return None.
+        assert_eq!(
+            package_name_for_env(InstallChannel::Standard, "linux", "riscv64", &v, true, true),
+            None
         );
     }
 

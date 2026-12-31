@@ -22,7 +22,7 @@ A fast, minimal, cross-platform native desktop archive manager built in pure Rus
 
 - **Windows (recommended)**: Get [Ziplyn on the Microsoft Store](https://apps.microsoft.com/detail/9NQ523WH0WSG?hl=zh-cn&gl=TW&ocid=pdpshare), or download installers (NSIS / MSI) and portable builds from [GitHub Releases](https://github.com/Astral-Yang/ziplyn/releases).
 - **macOS**: Download the `.dmg` package from [GitHub Releases](https://github.com/Astral-Yang/ziplyn/releases).
-- **Linux**: Download the `.deb` package or `AppImage` from [GitHub Releases](https://github.com/Astral-Yang/ziplyn/releases).
+- **Linux**: Download `.deb`, `AppImage` / portable tarball, or CLI+MCP archives from [GitHub Releases](https://github.com/Astral-Yang/ziplyn/releases) (supports `x86_64` and `arm64`).
 
 > Ziplyn checks for stable releases once at startup by default (you can toggle **Settings → General → Automatically check for updates on startup**), or on demand via **Check for updates**. Checks perform only a read-only HTTPS GET via the system `curl` client without uploading any user or archive data; Microsoft Store builds open the Store, while other builds open downloads in your browser.
 
@@ -108,7 +108,7 @@ ziplark-mcp --allow-write
 ### Prerequisites
 
 - **Rust**: `1.89` or newer (tested on Rust `1.100.1`).
-- **Linux**: `libfontconfig1-dev`, `libdbus-1-dev`, `libxkbcommon-dev`, `libx11-dev`, `libwayland-dev`, `build-essential`, `g++`.
+- **Linux**: `libfontconfig1-dev`, `libdbus-1-dev`, `libxkbcommon-dev`, `libx11-dev`, `libwayland-dev`, `build-essential`, `g++` (supports `x86_64` and `arm64` / `aarch64-unknown-linux-gnu`).
 - **Windows / macOS**: Standard MSVC or Xcode toolchain. On Windows, `.cargo/config.toml` links the CRT statically (`+crt-static`) so release binaries run cleanly without requiring VC++ Redistributables.
 
 ### Build & Run
@@ -141,7 +141,7 @@ python3 scripts/bench-desktop.py
 
 Native installer scripts live under [`packaging/`](packaging):
 
-- **Linux**: [`packaging/linux/package-deb.sh`](packaging/linux/package-deb.sh) & [`packaging/linux/package-appimage.sh`](packaging/linux/package-appimage.sh)
+- **Linux**: [`packaging/linux/package-deb.sh`](packaging/linux/package-deb.sh) & [`packaging/linux/package-appimage.sh`](packaging/linux/package-appimage.sh) (supports `x86_64` and `arm64` / `aarch64`)
 - **macOS**: [`packaging/macos/package-macos.sh`](packaging/macos/package-macos.sh) (`.app` bundle + `.dmg`)
 - **Windows**: [`packaging/windows/ziplyn.nsi`](packaging/windows/ziplyn.nsi) (NSIS), [`packaging/windows/ziplyn.wxs`](packaging/windows/ziplyn.wxs) (WiX v4 MSI), and [`packaging/windows/msix/`](packaging/windows/msix) (Microsoft Store MSIX & Sparse MSIX for Windows 11 top-level context menu), plus clean-machine PE verification in [`scripts/windows-smoke.ps1`](scripts/windows-smoke.ps1)
 
