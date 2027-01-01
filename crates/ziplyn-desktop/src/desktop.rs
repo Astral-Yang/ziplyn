@@ -199,6 +199,7 @@ pub struct ZiplynDesktop {
     shared_lang_pref: LangPreference,
     shared_lang: Lang,
     shared_vault_snapshot: crate::vault::VaultSnapshot,
+    shared_master_key: crate::vault::SharedMasterKey,
 }
 
 impl ZiplynDesktop {
@@ -250,6 +251,7 @@ impl ZiplynDesktop {
         let shared_lang_pref = main_app.lang_pref();
         let shared_lang = main_app.lang();
         let shared_vault_snapshot = main_app.vault_snapshot();
+        let shared_master_key = main_app.shared_master_key();
 
         let mut windows = HashMap::new();
         windows.insert(Window::MAIN, main_app);
@@ -274,6 +276,7 @@ impl ZiplynDesktop {
             shared_lang_pref,
             shared_lang,
             shared_vault_snapshot,
+            shared_master_key,
         }
     }
 
@@ -290,6 +293,7 @@ impl ZiplynDesktop {
     }
 
     fn restore_window_vault(&self, state: &mut ZiplynApp) {
+        state.attach_shared_master_key(std::sync::Arc::clone(&self.shared_master_key));
         state.sync_vault_snapshot(&self.shared_vault_snapshot);
         if matches!(
             self.shared_vault_snapshot.backend,
@@ -1245,5 +1249,62 @@ mod tests {
         assert!(desktop.window_app(win).is_some());
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn multi_window_master_password_unlock_and_lock_sync() {
+        use crate::vault::{
+            MasterPasswordOp, SavedState, VaultBackendStatus, VaultEvent, VaultProtector,
+        };
+        let mut desktop = ZiplynDesktop::new(Vec::new(), None);
+        let (w2, _opts) = desktop.alloc_window(None);
+
+        // Both windows share the exact same SharedMasterKey Arc.
+        assert!(std::sync::Arc::ptr_eq(
+            &desktop
+                .window_app(Window::MAIN)
+                .unwrap()
+                .shared_master_key(),
+            &desktop.window_app(w2).unwrap().shared_master_key()
+        ));
+
+        // Window A unlocks master password mode -> Window B reflects unlocked state after sync.
+        let mut tmp = crate::vault::PasswordVault::new_memory_only();
+        tmp.apply_local_add_saved("synced-entry", Some("Sync".into()), false);
+        let _ = desktop
+            .window_app_mut(Window::MAIN)
+            .unwrap()
+            .vault
+            .apply_event(VaultEvent::ModeChanged {
+                op: MasterPasswordOp::Unlock,
+                backend: VaultBackendStatus::Available(VaultProtector::MasterPassword),
+                os_protector: None,
+                saved: SavedState {
+                    next_id: 2,
+                    entries: tmp.saved_entries().to_vec(),
+                    stamp: None,
+                },
+                cleared: false,
+            });
+        desktop.sync_shared_state(Window::MAIN);
+        assert_eq!(
+            desktop.window_app(w2).unwrap().vault.backend_status(),
+            &VaultBackendStatus::Available(VaultProtector::MasterPassword)
+        );
+        assert_eq!(desktop.window_app(w2).unwrap().vault.saved_len(), 1);
+
+        // Window B locks -> Window A clears entries and moves to Locked immediately after sync.
+        let _ = desktop
+            .window_app_mut(w2)
+            .unwrap()
+            .vault
+            .apply_event(VaultEvent::Locked);
+        desktop.sync_shared_state(w2);
+        assert!(desktop.window_app(Window::MAIN).unwrap().vault.is_locked());
+        assert_eq!(
+            desktop.window_app(Window::MAIN).unwrap().vault.saved_len(),
+            0
+        );
+        assert!(desktop.window_app(w2).unwrap().vault.is_locked());
     }
 }

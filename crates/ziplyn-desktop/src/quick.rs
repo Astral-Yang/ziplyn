@@ -531,11 +531,15 @@ struct QuickPasswordState {
         String,
         std::sync::mpsc::Sender<crate::task::NestedPasswordReply>,
     )>,
+    vault_unlock_input: String,
+    vault_unlock_busy: bool,
+    vault_unlock_error: Option<String>,
 }
 
 impl Drop for QuickPasswordState {
     fn drop(&mut self) {
         zeroize_clear(&mut self.input);
+        zeroize_clear(&mut self.vault_unlock_input);
     }
 }
 
@@ -1195,6 +1199,54 @@ impl Quick {
         }
         self.active = None;
     }
+    fn handle_vault_event(&mut self, ev: crate::vault::VaultEvent) {
+        match &ev {
+            crate::vault::VaultEvent::ModeChanged { op, .. } => {
+                let op = *op;
+                let _ = self.vault.apply_event(ev);
+                zeroize_clear(&mut self.pw_state.vault_unlock_input);
+                self.pw_state.vault_unlock_busy = false;
+                self.pw_state.vault_unlock_error = None;
+                if op == crate::vault::MasterPasswordOp::Unlock
+                    && self.pw_state.prompting
+                    && self.vault.enabled_saved_len() > 0
+                {
+                    self.pw_state.skipped_auto = true;
+                }
+            }
+            crate::vault::VaultEvent::MasterPasswordOpFailed { message, .. } => {
+                let zh = self.lang == Lang::ZhCn;
+                let localized = if crate::vault::is_incorrect_master_password_error(message) {
+                    if zh {
+                        "主密码不正确。".to_string()
+                    } else {
+                        "Incorrect master password.".to_string()
+                    }
+                } else {
+                    message.clone()
+                };
+                self.pw_state.vault_unlock_busy = false;
+                self.pw_state.vault_unlock_error = Some(localized);
+                let _ = self.vault.apply_event(ev);
+            }
+            crate::vault::VaultEvent::Error {
+                load_error: None, ..
+            } => {
+                if let Some(err) = self.vault.apply_event(ev) {
+                    self.cleanup_warnings.push(err);
+                    if let Some(path) = self.vault.vault_path() {
+                        self.vault_worker
+                            .reload_if_changed(path.to_path_buf(), None);
+                    }
+                }
+            }
+            _ => {
+                if let Some(err) = self.vault.apply_event(ev) {
+                    self.cleanup_warnings.push(err);
+                }
+            }
+        }
+    }
 }
 
 pub(crate) fn output_directory(output: &Path) -> PathBuf {
@@ -1219,22 +1271,7 @@ impl App for Quick {
         self.runner.set_waker(app.waker());
         self.vault_worker.set_waker(app.waker());
         for ev in self.vault_worker.drain_events() {
-            let should_rollback = matches!(
-                &ev,
-                crate::vault::VaultEvent::Error {
-                    load_error: None,
-                    ..
-                }
-            );
-            if let Some(err) = self.vault.apply_event(ev) {
-                self.cleanup_warnings.push(err);
-                if should_rollback {
-                    if let Some(path) = self.vault.vault_path() {
-                        self.vault_worker
-                            .reload_if_changed(path.to_path_buf(), None);
-                    }
-                }
-            }
+            self.handle_vault_event(ev);
         }
         let writer = self
             .options
@@ -1337,6 +1374,7 @@ impl App for Quick {
         let mut skip_pw_archive = false;
         let mut cancel_all_pw = false;
         let mut skip_auto_pw = false;
+        let mut unlock_vault_pw = false;
 
         ui.column().fill().p(22).gap(12).children(|ui| {
             ui.row().w_fill().items_center().children(|ui| {
@@ -1456,6 +1494,7 @@ impl App for Quick {
                         let pw_resp = ui
                             .text_input(&mut self.pw_state.input)
                             .password()
+                            .revealable()
                             .placeholder(self.lang.s("ph_pw_enter"))
                             .w_fill()
                             .response();
@@ -1521,7 +1560,13 @@ impl App for Quick {
                                         .placeholder(self.lang.s("ph_pw_label"))
                                         .w_fill();
                                 } else {
-                                    ui.text(if zh {
+                                    ui.text(if self.vault.is_locked() {
+                                        if zh {
+                                            "密码本已锁定，解锁后可永久保存；当前将仅本次会话记住。"
+                                        } else {
+                                            "Vault is locked; unlock it to save permanently (will keep for this session only)."
+                                        }
+                                    } else if zh {
                                         "系统密钥保护不可用，将回退为仅本次会话记住。"
                                     } else {
                                         "System key protection unavailable; will keep for this session only."
@@ -1530,6 +1575,45 @@ impl App for Quick {
                                     .text_sm();
                                 }
                             }
+                        }
+                        if self.vault.is_locked() {
+                            ui.separator();
+                            ui.column().w_fill().gap(4).children(|ui| {
+                                ui.text(self.lang.s("vault_locked_hint")).muted().text_sm();
+                                let busy = self.pw_state.vault_unlock_busy;
+                                ui.row().w_fill().gap(6).items_center().children(|ui| {
+                                    if ui
+                                        .text_input(&mut self.pw_state.vault_unlock_input)
+                                        .password()
+                                        .revealable()
+                                        .placeholder(self.lang.s("vault_ph_master_unlock"))
+                                        .w_fill()
+                                        .disabled(busy)
+                                        .submitted()
+                                    {
+                                        unlock_vault_pw = true;
+                                    }
+                                    if ui
+                                        .button(if busy {
+                                            self.lang.s("vault_unlocking")
+                                        } else {
+                                            self.lang.s("btn_unlock")
+                                        })
+                                        .outline()
+                                        .small()
+                                        .disabled(
+                                            busy || self.pw_state.vault_unlock_input.is_empty(),
+                                        )
+                                        .clicked()
+                                    {
+                                        unlock_vault_pw = true;
+                                    }
+                                });
+                                if let Some(err) = &self.pw_state.vault_unlock_error {
+                                    let danger = ui.theme().danger;
+                                    ui.text(err).text_sm().text_color(danger);
+                                }
+                            });
                         }
                     });
                 });
@@ -1753,6 +1837,27 @@ impl App for Quick {
         if save_mode_changed {
             self.save_options();
         }
+        if unlock_vault_pw
+            && !self.pw_state.vault_unlock_busy
+            && !self.pw_state.vault_unlock_input.is_empty()
+        {
+            if let Some(path) = self.vault.vault_path().map(PathBuf::from) {
+                let pw = Zeroizing::new(std::mem::take(&mut self.pw_state.vault_unlock_input));
+                self.pw_state.vault_unlock_busy = true;
+                self.pw_state.vault_unlock_error = None;
+                if !self.vault_worker.unlock_master_password(path, pw) {
+                    self.pw_state.vault_unlock_busy = false;
+                    self.pw_state.vault_unlock_error = Some(
+                        if zh {
+                            "密码本后台线程不可用"
+                        } else {
+                            "Password vault worker unavailable"
+                        }
+                        .to_string(),
+                    );
+                }
+            }
+        }
         if try_clipboard_pw {
             self.pw_state.prompting = false;
             self.pw_state.skipped_auto = false;
@@ -1885,6 +1990,8 @@ impl App for Quick {
         } else if skip_pw_archive {
             self.pw_state.prompting = false;
             zeroize_clear(&mut self.pw_state.input);
+            zeroize_clear(&mut self.pw_state.vault_unlock_input);
+            self.pw_state.vault_unlock_error = None;
             self.pw_state.label_input.clear();
             self.pw_state.selected_saved_id = None;
             if let Some((_, _, reply)) = self.pw_state.pending_nested_reply.take() {
@@ -1922,6 +2029,8 @@ impl App for Quick {
         } else if cancel_all_pw {
             self.pw_state.prompting = false;
             zeroize_clear(&mut self.pw_state.input);
+            zeroize_clear(&mut self.pw_state.vault_unlock_input);
+            self.pw_state.vault_unlock_error = None;
             self.pw_state.label_input.clear();
             self.pw_state.selected_saved_id = None;
             if let Some((_, _, reply)) = self.pw_state.pending_nested_reply.take() {
@@ -3418,5 +3527,78 @@ mod tests {
             );
             assert_eq!(arc.exists(), expect_exists, "archive {name}");
         }
+    }
+
+    #[test]
+    fn quick_unlocking_master_vault_during_prompt_enables_try_saved() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("passwords.vault");
+        let shared = crate::vault::new_shared_master_key();
+        let mut pw_state = QuickPasswordState::default();
+        pw_state.prompting = true;
+        pw_state.skipped_auto = false;
+        let mut q = Quick {
+            title: "Quick",
+            lang: Lang::ZhCn,
+            mode: Mode::ExtractHere,
+            paths: vec![dir.path().join("enc.zip")],
+            index: 0,
+            delete_after: PostExtractDelete::None,
+            runner: TaskRunner::new(),
+            active: None,
+            finished: None,
+            output: None,
+            failures: Vec::new(),
+            cleanup_warnings: Vec::new(),
+            options: JobOptions::default(),
+            dialog_cancelled: false,
+            vault: PasswordVault::new_memory_only(),
+            vault_worker: VaultWorker::with_shared_key(shared),
+            pw_state,
+        };
+        q.options.settings.auto_try_saved_passwords = true;
+        let _ = q.vault.apply_event(crate::vault::VaultEvent::Initialized {
+            backend: crate::vault::VaultBackendStatus::Locked,
+            os_protector: None,
+            path: Some(path.clone()),
+            saved: None,
+            load_error: None,
+        });
+
+        let mut h = cpui_test::Harness::new(q);
+        h.app.pw_state.save_mode = PasswordSaveMode::Permanent;
+        h.app.pw_state.vault_unlock_input = "quick-mp".into();
+        h.frame();
+        assert!(h
+            .find(
+                cpui_test::Role::Label,
+                "密码本已锁定，解锁后可永久保存；当前将仅本次会话记住。"
+            )
+            .is_some());
+
+        let mut tmp = PasswordVault::new_memory_only();
+        tmp.apply_local_add_saved("saved-pw", Some("Q".into()), false);
+        h.app
+            .handle_vault_event(crate::vault::VaultEvent::ModeChanged {
+                op: crate::vault::MasterPasswordOp::Unlock,
+                backend: crate::vault::VaultBackendStatus::Available(
+                    crate::vault::VaultProtector::MasterPassword,
+                ),
+                os_protector: None,
+                saved: crate::vault::SavedState {
+                    next_id: 2,
+                    entries: tmp.saved_entries().to_vec(),
+                    stamp: None,
+                },
+                cleared: false,
+            });
+        h.frame();
+        assert!(h.app.vault.can_persist());
+        assert_eq!(h.app.vault.enabled_saved_len(), 1);
+        assert!(h.app.pw_state.vault_unlock_input.is_empty());
+        assert!(h.app.pw_state.skipped_auto);
+        assert!(h
+            .find(cpui_test::Role::Button, "用已保存密码尝试 (1)")
+            .is_some());
     }
 }

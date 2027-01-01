@@ -26,6 +26,11 @@ serde_json.workspace = true
 serde.workspace = true
 semver = "1"
 tempfile = "3"
+aes = "0.8"
+hmac = "0.12"
+sha2 = "0.10"
+getrandom = "0.3"
+subtle = "2.6"
 
 [target.'cfg(target_os = "macos")'.dependencies]
 objc2 = "0.6"
@@ -38,24 +43,12 @@ objc2-uniform-type-identifiers = { version = "0.3.2", default-features = false, 
 winreg = "0.55"
 windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Security_Cryptography", "Win32_Storage_FileSystem", "Win32_System_Com", "Win32_System_DataExchange", "Win32_System_Memory", "Win32_UI_Shell", "Win32_UI_Shell_Common", "Win32_UI_WindowsAndMessaging"] }
 
-[target.'cfg(not(target_os = "windows"))'.dependencies]
-aes = "0.8"
-hmac = "0.12"
-sha2 = "0.10"
-getrandom = "0.3"
-subtle = "2.6"
-
 [build-dependencies]
 embed-resource = "3"
 
 [dev-dependencies]
 cpui-test = "0.4"
 zip = { version = "9.10", default-features = false, features = ["deflate-flate2-zlib-rs"] }
-aes = "0.8"
-hmac = "0.12"
-sha2 = "0.10"
-getrandom = "0.3"
-subtle = "2.6"
 
 [target.'cfg(unix)'.dependencies]
 rustix = { version = "1", features = ["fs"] }

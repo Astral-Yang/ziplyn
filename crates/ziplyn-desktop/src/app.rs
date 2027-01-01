@@ -12,7 +12,8 @@ use crate::task::{
 use crate::tree::ArchiveTree;
 use crate::ui;
 use crate::vault::{
-    zeroize_clear, PasswordSaveMode, PasswordVault, VaultBackendStatus, VaultSnapshot, VaultWorker,
+    is_incorrect_master_password_error, zeroize_clear, MasterPasswordOp, PasswordSaveMode,
+    PasswordVault, SharedMasterKey, VaultBackendStatus, VaultSnapshot, VaultWorker,
 };
 use cpui::{App, AppControl, Appearance, FileDialog, FileDialogOutcome, Key, Shortcut, Ui};
 use std::collections::{HashSet, VecDeque};
@@ -697,6 +698,51 @@ impl CreateState {
     }
 }
 
+/// Active mode for the focused Master Password modal (`DLG_MASTER_PASSWORD`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum MasterPasswordDialogMode {
+    Enable,
+    Unlock,
+    Change,
+    Disable,
+    ResetConfirm,
+}
+
+/// Zeroized form state for master-password enable/unlock/change/disable/reset flows.
+#[derive(Default)]
+pub(crate) struct MasterPasswordUiState {
+    pub mode: Option<MasterPasswordDialogMode>,
+    pub current: String,
+    pub new_pw: String,
+    pub confirm: String,
+    pub error: Option<String>,
+    pub busy: bool,
+}
+
+impl MasterPasswordUiState {
+    pub fn clear(&mut self) {
+        zeroize_clear(&mut self.current);
+        zeroize_clear(&mut self.new_pw);
+        zeroize_clear(&mut self.confirm);
+        self.error = None;
+        self.busy = false;
+        self.mode = None;
+    }
+
+    pub fn open(&mut self, mode: MasterPasswordDialogMode) {
+        self.clear();
+        self.mode = Some(mode);
+    }
+}
+
+impl Drop for MasterPasswordUiState {
+    fn drop(&mut self) {
+        zeroize_clear(&mut self.current);
+        zeroize_clear(&mut self.new_pw);
+        zeroize_clear(&mut self.confirm);
+    }
+}
+
 /// Root CPUI application for Ziplyn Desktop.
 pub struct ZiplynApp {
     pub(crate) runner: TaskRunner,
@@ -791,6 +837,9 @@ pub struct ZiplynApp {
     pub(crate) need_open_rename_dialog: bool,
     pub(crate) need_open_vault_dialog: bool,
     pub(crate) need_open_clear_saved_dialog: bool,
+    pub(crate) master_pw_ui: MasterPasswordUiState,
+    pub(crate) need_open_master_pw_dialog: bool,
+    pub(crate) need_close_master_pw_dialog: bool,
 
     pub(crate) extract_dialog: ExtractDialogState,
     pub(crate) need_open_extract_dialog: bool,
@@ -931,6 +980,9 @@ impl ZiplynApp {
             need_open_rename_dialog: false,
             need_open_vault_dialog: false,
             need_open_clear_saved_dialog: false,
+            master_pw_ui: MasterPasswordUiState::default(),
+            need_open_master_pw_dialog: false,
+            need_close_master_pw_dialog: false,
             extract_dialog: ExtractDialogState::default(),
             need_open_extract_dialog: false,
             last_retry_context: None,
@@ -1126,6 +1178,18 @@ impl ZiplynApp {
         self.vault.sync_from_snapshot(snap);
     }
 
+    pub fn shared_master_key(&self) -> SharedMasterKey {
+        self.vault_worker.shared_master_key()
+    }
+
+    pub fn attach_shared_master_key(&mut self, shared_key: SharedMasterKey) {
+        let existing_waker = self.runner.waker.clone();
+        self.vault_worker = VaultWorker::with_shared_key(shared_key);
+        if let Some(w) = existing_waker {
+            self.vault_worker.set_waker(w);
+        }
+    }
+
     pub fn start_vault_init(&mut self) {
         if self.vault_init_started {
             return;
@@ -1133,7 +1197,7 @@ impl ZiplynApp {
         self.vault_init_started = true;
         self.vault = PasswordVault::new_initializing();
         self.password_save_mode = self.preferences.password_save_mode;
-        self.vault_worker.init(None, None);
+        self.vault_worker.init(None, None, None);
     }
 
     pub fn load_persistent_vault(&mut self) {
@@ -1149,16 +1213,72 @@ impl ZiplynApp {
 
     pub(crate) fn poll_vault_events(&mut self) {
         for ev in self.vault_worker.drain_events() {
-            let should_rollback = matches!(
-                &ev,
-                crate::vault::VaultEvent::Error {
-                    load_error: None,
-                    ..
+            self.handle_vault_event(ev);
+        }
+    }
+
+    pub(crate) fn handle_vault_event(&mut self, ev: crate::vault::VaultEvent) {
+        let zh = self.lang == Lang::ZhCn;
+        match &ev {
+            crate::vault::VaultEvent::ModeChanged { op, .. } => {
+                let op = *op;
+                let _ = self.vault.apply_event(ev);
+                self.master_pw_ui.clear();
+                self.need_close_master_pw_dialog = true;
+                if op == MasterPasswordOp::Unlock
+                    && (self.password_retry.is_some() || self.pending_nested_password.is_some())
+                    && self.vault.enabled_saved_len() > 0
+                {
+                    self.password_skipped_auto = true;
                 }
-            );
-            if let Some(err) = self.vault.apply_event(ev) {
-                self.push_toast(ToastKind::Error, err, None);
-                if should_rollback {
+                let msg = match (op, zh) {
+                    (MasterPasswordOp::Enable, true) => "已启用主密码加密",
+                    (MasterPasswordOp::Enable, false) => "Master password encryption enabled",
+                    (MasterPasswordOp::Unlock, true) => "密码本已解锁",
+                    (MasterPasswordOp::Unlock, false) => "Password vault unlocked",
+                    (MasterPasswordOp::Change, true) => "主密码已更新",
+                    (MasterPasswordOp::Change, false) => "Master password updated",
+                    (MasterPasswordOp::Disable, true) => "已切回系统密钥保护",
+                    (MasterPasswordOp::Disable, false) => "Switched back to OS key protection",
+                    (MasterPasswordOp::Reset, true) => "已备份原密码本并重置",
+                    (MasterPasswordOp::Reset, false) => "Vault backed up and reset",
+                };
+                self.push_toast(ToastKind::Success, msg, None);
+            }
+            crate::vault::VaultEvent::Locked => {
+                let _ = self.vault.apply_event(ev);
+                self.vault_show_plain = false;
+                self.password_selected_saved_id = None;
+                self.master_pw_ui.clear();
+                let msg = if zh {
+                    "密码本已锁定"
+                } else {
+                    "Password vault locked"
+                };
+                self.push_toast(ToastKind::Info, msg, None);
+            }
+            crate::vault::VaultEvent::MasterPasswordOpFailed { message, .. } => {
+                let localized = if is_incorrect_master_password_error(message) {
+                    if zh {
+                        "主密码不正确。".to_string()
+                    } else {
+                        "Incorrect master password.".to_string()
+                    }
+                } else {
+                    message.clone()
+                };
+                self.master_pw_ui.busy = false;
+                self.master_pw_ui.error = Some(localized.clone());
+                let _ = self.vault.apply_event(ev);
+                if self.master_pw_ui.mode.is_none() && !self.need_open_vault_dialog {
+                    self.push_toast(ToastKind::Error, localized, None);
+                }
+            }
+            crate::vault::VaultEvent::Error {
+                load_error: None, ..
+            } => {
+                if let Some(err) = self.vault.apply_event(ev) {
+                    self.push_toast(ToastKind::Error, err, None);
                     if let Some(path) = self.vault.vault_path() {
                         // Pass `None` to force a disk reload (even if the vault file does not
                         // exist yet) so any optimistic local update rolls back cleanly.
@@ -1167,18 +1287,109 @@ impl ZiplynApp {
                     }
                 }
             }
+            _ => {
+                if let Some(err) = self.vault.apply_event(ev) {
+                    self.push_toast(ToastKind::Error, err, None);
+                }
+            }
         }
     }
 
     pub(crate) fn request_vault_reload_if_changed(&self) {
         if matches!(
             self.vault.backend_status(),
-            VaultBackendStatus::Available(_)
+            VaultBackendStatus::Available(_) | VaultBackendStatus::Locked
         ) {
             if let Some(path) = self.vault.vault_path() {
                 self.vault_worker
                     .reload_if_changed(path.to_path_buf(), self.vault.stamp());
             }
+        }
+    }
+
+    pub(crate) fn open_master_password_dialog(&mut self, mode: MasterPasswordDialogMode) {
+        self.master_pw_ui.open(mode);
+        self.need_close_master_pw_dialog = false;
+        self.need_open_master_pw_dialog = true;
+    }
+
+    pub(crate) fn vault_enable_master_password_async(&mut self, new_password: Zeroizing<String>) {
+        if let Some(path) = self.vault.vault_path().map(PathBuf::from) {
+            self.master_pw_ui.error = None;
+            self.master_pw_ui.busy = true;
+            if !self.vault_worker.enable_master_password(path, new_password) {
+                self.master_pw_ui.busy = false;
+                self.master_pw_ui.error = Some(self.worker_unavailable_msg().to_string());
+            }
+        }
+    }
+
+    pub(crate) fn vault_unlock_master_password_async(&mut self, password: Zeroizing<String>) {
+        if let Some(path) = self.vault.vault_path().map(PathBuf::from) {
+            self.master_pw_ui.error = None;
+            self.master_pw_ui.busy = true;
+            if !self.vault_worker.unlock_master_password(path, password) {
+                self.master_pw_ui.busy = false;
+                self.master_pw_ui.error = Some(self.worker_unavailable_msg().to_string());
+            }
+        }
+    }
+
+    pub(crate) fn vault_lock_master_password_async(&mut self) {
+        let _ = self.vault_worker.lock_master_password();
+    }
+
+    pub(crate) fn vault_change_master_password_async(
+        &mut self,
+        current_password: Zeroizing<String>,
+        new_password: Zeroizing<String>,
+    ) {
+        if let Some(path) = self.vault.vault_path().map(PathBuf::from) {
+            self.master_pw_ui.error = None;
+            self.master_pw_ui.busy = true;
+            if !self
+                .vault_worker
+                .change_master_password(path, current_password, new_password)
+            {
+                self.master_pw_ui.busy = false;
+                self.master_pw_ui.error = Some(self.worker_unavailable_msg().to_string());
+            }
+        }
+    }
+
+    pub(crate) fn vault_disable_master_password_async(
+        &mut self,
+        current_password: Zeroizing<String>,
+    ) {
+        if let Some(path) = self.vault.vault_path().map(PathBuf::from) {
+            self.master_pw_ui.error = None;
+            self.master_pw_ui.busy = true;
+            if !self
+                .vault_worker
+                .disable_master_password(path, current_password)
+            {
+                self.master_pw_ui.busy = false;
+                self.master_pw_ui.error = Some(self.worker_unavailable_msg().to_string());
+            }
+        }
+    }
+
+    pub(crate) fn vault_reset_master_async(&mut self) {
+        if let Some(path) = self.vault.vault_path().map(PathBuf::from) {
+            self.master_pw_ui.error = None;
+            self.master_pw_ui.busy = true;
+            if !self.vault_worker.reset_master_vault(path) {
+                self.master_pw_ui.busy = false;
+                self.master_pw_ui.error = Some(self.worker_unavailable_msg().to_string());
+            }
+        }
+    }
+
+    fn worker_unavailable_msg(&self) -> &'static str {
+        if self.lang == Lang::ZhCn {
+            "密码本后台线程不可用"
+        } else {
+            "Password vault worker unavailable"
         }
     }
 
@@ -5368,6 +5579,7 @@ mod tests {
             .vault
             .apply_event(crate::vault::VaultEvent::Initialized {
                 backend: crate::vault::VaultBackendStatus::Unavailable("mem".into()),
+                os_protector: None,
                 path: None,
                 saved: Some(crate::vault::SavedState {
                     next_id: 2,
@@ -5421,6 +5633,7 @@ mod tests {
                 .vault
                 .apply_event(crate::vault::VaultEvent::Initialized {
                     backend: crate::vault::VaultBackendStatus::Unavailable("mem".into()),
+                    os_protector: None,
                     path: None,
                     saved: Some(crate::vault::SavedState {
                         next_id: 2,
@@ -5890,5 +6103,65 @@ mod tests {
             std::thread::sleep(std::time::Duration::from_millis(5));
         }
         assert!(!app.is_busy());
+    }
+
+    #[test]
+    fn unlocking_master_vault_during_password_prompt_enables_try_saved() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("passwords.vault");
+
+        let mut app = ZiplynApp::new(None);
+        app.preferences.auto_try_saved_passwords = true;
+        app.password_skipped_auto = false;
+        app.password_retry = Some(PasswordRetry::Open {
+            path: dir.path().join("enc.zip"),
+            encoding: None,
+        });
+        app.handle_vault_event(crate::vault::VaultEvent::Initialized {
+            backend: VaultBackendStatus::Locked,
+            os_protector: None,
+            path: Some(path),
+            saved: None,
+            load_error: None,
+        });
+        app.master_pw_ui.open(MasterPasswordDialogMode::Unlock);
+        app.master_pw_ui.current = "secret".into();
+
+        // Unlocking with an empty vault must NOT flip password_skipped_auto.
+        app.handle_vault_event(crate::vault::VaultEvent::ModeChanged {
+            op: MasterPasswordOp::Unlock,
+            backend: VaultBackendStatus::Available(crate::vault::VaultProtector::MasterPassword),
+            os_protector: None,
+            saved: crate::vault::SavedState {
+                next_id: 1,
+                entries: Vec::new(),
+                stamp: None,
+            },
+            cleared: false,
+        });
+        assert!(!app.password_skipped_auto);
+        assert!(app.master_pw_ui.mode.is_none());
+        assert!(app.master_pw_ui.current.is_empty());
+
+        // Unlocking with enabled saved entries during a password prompt sets password_skipped_auto = true.
+        let mut tmp = PasswordVault::new_memory_only();
+        tmp.apply_local_add_saved("arc-secret", Some("S".into()), false);
+        app.handle_vault_event(crate::vault::VaultEvent::ModeChanged {
+            op: MasterPasswordOp::Unlock,
+            backend: VaultBackendStatus::Available(crate::vault::VaultProtector::MasterPassword),
+            os_protector: None,
+            saved: crate::vault::SavedState {
+                next_id: 2,
+                entries: tmp.saved_entries().to_vec(),
+                stamp: None,
+            },
+            cleared: false,
+        });
+        assert!(app.vault.can_persist());
+        assert_eq!(app.vault.enabled_saved_len(), 1);
+        assert!(
+            app.password_skipped_auto,
+            "unlocking master vault during a password prompt must expose Try saved passwords"
+        );
     }
 }

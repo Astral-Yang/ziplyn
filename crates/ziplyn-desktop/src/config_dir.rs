@@ -1,29 +1,75 @@
 use std::{
     ffi::OsString,
-    fs, io,
+    fs,
+    io::{self, Write},
     path::{Path, PathBuf},
+    sync::OnceLock,
 };
 
 const PORTABLE_MARKER: &str = "portable";
 const PORTABLE_DATA_DIR: &str = "data";
+const LEGACY_MIGRATE_FILES: [&str; 2] = ["preferences.json", "passwords.vault"];
 #[cfg(windows)]
 const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
 
-/// Resolve the configuration directory used for `preferences.json` and `passwords.vault`.
+/// How the active configuration directory was resolved.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ConfigLocationMode {
+    /// Explicit `<exe_dir>/portable` marker file is active.
+    ExplicitPortable,
+    /// Standard install following a writable `<exe_dir>/data` directory.
+    InstallDir,
+    /// Fallback to the OS user configuration directory.
+    StandardUser,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct ResolvedConfigDir {
+    pub(crate) path: PathBuf,
+    pub(crate) mode: ConfigLocationMode,
+}
+
+/// Resolve and cache the configuration directory used for `preferences.json` and `passwords.vault`.
 ///
-/// Portable mode is enabled only when `portable_allowed()` is true and a regular (non-symlink,
-/// non-reparse-point) `portable` marker file sits alongside the executable. When active, this
-/// returns `<exe_dir>/data` without creating it eagerly so read-only media stays read-only and
-/// write paths report errors instead of falling back to the user profile directory.
-///
-/// External open / drag-out staging lives separately in `external.rs` and is unaffected.
+/// Priority:
+/// 1. Explicit portable mode (`portable_allowed()` and regular `<exe_dir>/portable` marker):
+///    returns `<exe_dir>/data` and fails closed on symlinks / reparse points / non-directory `data`.
+/// 2. Standard install following `<exe_dir>/data` when non-packaged, outside a macOS `.app` bundle,
+///    `data` is absent or a plain directory, and a real write probe succeeds. On first transition
+///    from the legacy user config dir, existing `preferences.json` / `passwords.vault` are copied
+///    atomically into `<exe_dir>/data` without writing anything into the legacy directory.
+/// 3. Fallback to the OS user configuration directory (`%APPDATA%\ziplyn`,
+///    `~/Library/Application Support/ziplyn`, `$XDG_CONFIG_HOME/ziplyn`).
 pub(crate) fn config_dir() -> io::Result<PathBuf> {
-    let exe_dir = std::env::current_exe()
-        .ok()
-        .and_then(|exe| exe.parent().map(Path::to_path_buf));
-    resolve_config_dir(exe_dir.as_deref(), portable_allowed(), |key| {
-        std::env::var_os(key)
-    })
+    config_location().map(|r| r.path)
+}
+
+pub(crate) fn config_location() -> io::Result<ResolvedConfigDir> {
+    static CACHE: OnceLock<Result<ResolvedConfigDir, (io::ErrorKind, String)>> = OnceLock::new();
+    CACHE
+        .get_or_init(|| {
+            let exe_dir = std::env::current_exe()
+                .ok()
+                .and_then(|exe| exe.parent().map(Path::to_path_buf));
+            let resolved = resolve_config_dir_ex(
+                exe_dir.as_deref(),
+                portable_allowed(),
+                follow_exe_allowed(),
+                probe_data_dir_writable,
+                |key| std::env::var_os(key),
+            )
+            .map_err(|e| (e.kind(), e.to_string()))?;
+            if resolved.mode == ConfigLocationMode::InstallDir {
+                if let Ok(legacy) = standard_config_dir(|key| std::env::var_os(key)) {
+                    if legacy != resolved.path {
+                        let _ = migrate_legacy_files(&legacy, &resolved.path, resolved.mode);
+                    }
+                }
+            }
+            Ok(resolved)
+        })
+        .clone()
+        .map_err(|(kind, msg)| io::Error::new(kind, msg))
 }
 
 /// Return whether portable mode is active for the current executable without creating `data/`.
@@ -66,6 +112,77 @@ fn portable_allowed() -> bool {
     }
 }
 
+fn follow_exe_allowed() -> bool {
+    // Keep `cargo test` binaries isolated from `target/debug/deps/data/`.
+    if cfg!(test) {
+        return false;
+    }
+    #[cfg(windows)]
+    {
+        ziplark_core::shell::windows::package_family().is_none()
+            && !ziplark_core::shell::windows::is_machine_install()
+    }
+    #[cfg(target_os = "macos")]
+    {
+        std::env::var_os("APP_SANDBOX_CONTAINER_ID").is_none()
+    }
+    #[cfg(not(any(windows, target_os = "macos")))]
+    {
+        std::env::var_os("APPIMAGE").is_none()
+    }
+}
+
+/// Return true if `exe_dir` sits inside a macOS `<Name>.app/Contents/MacOS` bundle.
+#[cfg(any(target_os = "macos", test))]
+pub(crate) fn is_in_macos_app_bundle(exe_dir: &Path) -> bool {
+    let Some(macos) = exe_dir.file_name().and_then(|n| n.to_str()) else {
+        return false;
+    };
+    if !macos.eq_ignore_ascii_case("MacOS") {
+        return false;
+    }
+    let Some(contents) = exe_dir.parent() else {
+        return false;
+    };
+    let Some(contents_name) = contents.file_name().and_then(|n| n.to_str()) else {
+        return false;
+    };
+    if !contents_name.eq_ignore_ascii_case("Contents") {
+        return false;
+    }
+    contents
+        .parent()
+        .and_then(|p| p.file_name())
+        .and_then(|n| n.to_str())
+        .is_some_and(|name| name.to_ascii_lowercase().ends_with(".app"))
+}
+
+/// Real writability probe that checks NTFS ACLs and read-only media accurately.
+/// Probes inside `<exe_dir>/data` when it already exists as a plain directory, or
+/// inside `<exe_dir>` otherwise without creating `data/`.
+pub(crate) fn probe_data_dir_writable(exe_dir: &Path) -> bool {
+    let data_dir = exe_dir.join(PORTABLE_DATA_DIR);
+    let probe_target = match fs::symlink_metadata(&data_dir) {
+        Ok(meta) => {
+            if is_link_or_reparse_point(&meta) || !meta.file_type().is_dir() {
+                return false;
+            }
+            data_dir.as_path()
+        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => exe_dir,
+        Err(_) => return false,
+    };
+    tempfile::NamedTempFile::new_in(probe_target).is_ok()
+}
+
+pub(crate) fn is_plain_dir_or_missing(path: &Path) -> io::Result<bool> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) => Ok(!is_link_or_reparse_point(&meta) && meta.file_type().is_dir()),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(true),
+        Err(e) => Err(e),
+    }
+}
+
 fn is_link_or_reparse_point(meta: &fs::Metadata) -> bool {
     #[cfg(windows)]
     {
@@ -78,21 +195,131 @@ fn is_link_or_reparse_point(meta: &fs::Metadata) -> bool {
     }
 }
 
-/// Pure resolver taking explicit executable directory, install-policy flag, and env lookup
-/// so unit tests never mutate global environment variables or write next to the test binary.
+/// Pure resolver taking explicit executable directory, install-policy flags, writability probe,
+/// and env lookup so unit tests never mutate global state or write next to the test binary.
+pub(crate) fn resolve_config_dir_ex(
+    exe_dir: Option<&Path>,
+    portable_allowed: bool,
+    follow_exe_allowed: bool,
+    probe_writable: impl FnOnce(&Path) -> bool,
+    env: impl Fn(&str) -> Option<OsString>,
+) -> io::Result<ResolvedConfigDir> {
+    if portable_allowed {
+        if let Some(dir) = exe_dir {
+            if let Some(data_dir) = check_portable_dir(dir)? {
+                return Ok(ResolvedConfigDir {
+                    path: data_dir,
+                    mode: ConfigLocationMode::ExplicitPortable,
+                });
+            }
+        }
+    }
+    if follow_exe_allowed {
+        if let Some(dir) = exe_dir {
+            #[cfg(target_os = "macos")]
+            let in_bundle = is_in_macos_app_bundle(dir);
+            #[cfg(not(target_os = "macos"))]
+            let in_bundle = false;
+            if !in_bundle {
+                let data_dir = dir.join(PORTABLE_DATA_DIR);
+                if matches!(is_plain_dir_or_missing(&data_dir), Ok(true)) && probe_writable(dir) {
+                    return Ok(ResolvedConfigDir {
+                        path: data_dir,
+                        mode: ConfigLocationMode::InstallDir,
+                    });
+                }
+            }
+        }
+    }
+    Ok(ResolvedConfigDir {
+        path: standard_config_dir(env)?,
+        mode: ConfigLocationMode::StandardUser,
+    })
+}
+
+/// Legacy 3-argument resolver preserving explicit-portable-only semantics for existing callers/tests.
+#[cfg(test)]
 pub(crate) fn resolve_config_dir(
     exe_dir: Option<&Path>,
     portable_allowed: bool,
     env: impl Fn(&str) -> Option<OsString>,
 ) -> io::Result<PathBuf> {
-    if portable_allowed {
-        if let Some(dir) = exe_dir {
-            if let Some(data_dir) = check_portable_dir(dir)? {
-                return Ok(data_dir);
-            }
-        }
+    resolve_config_dir_ex(exe_dir, portable_allowed, false, |_| false, env).map(|r| r.path)
+}
+
+/// Copy legacy `preferences.json` / `passwords.vault` from `legacy_dir` into `data_dir`
+/// once when running in [`ConfigLocationMode::InstallDir`].
+///
+/// Guarantees:
+/// - Never migrates in `ExplicitPortable` or `StandardUser` mode.
+/// - Never writes `.lock` or any other file into `legacy_dir`.
+/// - Never follows symlinks or Windows reparse points on either source or destination.
+/// - Uses `persist_noclobber` so concurrent processes never overwrite newer data.
+pub(crate) fn migrate_legacy_files(
+    legacy_dir: &Path,
+    data_dir: &Path,
+    mode: ConfigLocationMode,
+) -> io::Result<()> {
+    if mode != ConfigLocationMode::InstallDir || legacy_dir == data_dir {
+        return Ok(());
     }
-    standard_config_dir(env)
+    if !matches!(is_plain_dir_or_missing(data_dir), Ok(true)) {
+        return Ok(());
+    }
+    for name in LEGACY_MIGRATE_FILES {
+        let src = legacy_dir.join(name);
+        let dst = data_dir.join(name);
+        let is_private = name == "passwords.vault";
+        let _ = migrate_legacy_file(&src, &dst, is_private);
+    }
+    Ok(())
+}
+
+fn migrate_legacy_file(src: &Path, dst: &Path, private: bool) -> io::Result<bool> {
+    if dst.symlink_metadata().is_ok() {
+        return Ok(false);
+    }
+    let meta = match fs::symlink_metadata(src) {
+        Ok(m) => m,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(false),
+        Err(e) => return Err(e),
+    };
+    if is_link_or_reparse_point(&meta) || !meta.file_type().is_file() {
+        return Ok(false);
+    }
+    let data = fs::read(src)?;
+    let parent = dst
+        .parent()
+        .ok_or_else(|| io::Error::other("Invalid destination path"))?;
+    let mut builder = fs::DirBuilder::new();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        builder.mode(0o700);
+    }
+    builder.recursive(true).create(parent)?;
+    if !matches!(is_plain_dir_or_missing(parent), Ok(true)) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "Target data directory must not be a symlink or reparse point",
+        ));
+    }
+    let mut tmp = tempfile::NamedTempFile::new_in(parent)?;
+    #[cfg(unix)]
+    if private {
+        use std::os::unix::fs::PermissionsExt;
+        tmp.as_file()
+            .set_permissions(fs::Permissions::from_mode(0o600))?;
+    }
+    #[cfg(not(unix))]
+    let _ = private;
+    tmp.write_all(&data)?;
+    tmp.as_file().sync_all()?;
+    match tmp.persist_noclobber(dst) {
+        Ok(_) => Ok(true),
+        Err(e) if e.error.kind() == io::ErrorKind::AlreadyExists => Ok(false),
+        Err(e) => Err(e.error),
+    }
 }
 
 /// Inspect `<exe_dir>/portable` and validate `<exe_dir>/data` if active.
@@ -516,5 +743,175 @@ mod tests {
         fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o755)).unwrap();
         assert!(res.unwrap().is_none());
         assert!(!lock_exists);
+    }
+
+    #[test]
+    fn follow_exe_dir_selects_data_dir_when_writable_without_creating_it() {
+        let exe = tempfile::tempdir().unwrap();
+        let user = tempfile::tempdir().unwrap();
+        let resolved = resolve_config_dir_ex(
+            Some(exe.path()),
+            true,
+            true,
+            probe_data_dir_writable,
+            fake_env(user.path()),
+        )
+        .unwrap();
+        assert_eq!(resolved.mode, ConfigLocationMode::InstallDir);
+        assert_eq!(resolved.path, exe.path().join("data"));
+        assert!(!resolved.path.exists(), "must not eagerly create data/");
+        assert!(!expected_standard(user.path()).exists());
+    }
+
+    #[test]
+    fn follow_exe_dir_falls_back_when_unwritable_or_disallowed() {
+        let exe = tempfile::tempdir().unwrap();
+        let user = tempfile::tempdir().unwrap();
+
+        let unwritable = resolve_config_dir_ex(
+            Some(exe.path()),
+            true,
+            true,
+            |_| false,
+            fake_env(user.path()),
+        )
+        .unwrap();
+        assert_eq!(unwritable.mode, ConfigLocationMode::StandardUser);
+        assert_eq!(unwritable.path, expected_standard(user.path()));
+
+        let disallowed = resolve_config_dir_ex(
+            Some(exe.path()),
+            true,
+            false,
+            |_| true,
+            fake_env(user.path()),
+        )
+        .unwrap();
+        assert_eq!(disallowed.mode, ConfigLocationMode::StandardUser);
+        assert_eq!(disallowed.path, expected_standard(user.path()));
+    }
+
+    #[test]
+    fn follow_exe_dir_rejects_unsafe_data_dir_and_falls_back() {
+        let exe = tempfile::tempdir().unwrap();
+        let user = tempfile::tempdir().unwrap();
+        let data = exe.path().join("data");
+        fs::write(&data, b"not-a-dir").unwrap();
+
+        let resolved = resolve_config_dir_ex(
+            Some(exe.path()),
+            true,
+            true,
+            |_| true,
+            fake_env(user.path()),
+        )
+        .unwrap();
+        assert_eq!(resolved.mode, ConfigLocationMode::StandardUser);
+        assert_eq!(resolved.path, expected_standard(user.path()));
+
+        #[cfg(unix)]
+        {
+            fs::remove_file(&data).unwrap();
+            let target = user.path().join("target-data");
+            fs::create_dir(&target).unwrap();
+            std::os::unix::fs::symlink(&target, &data).unwrap();
+            let resolved = resolve_config_dir_ex(
+                Some(exe.path()),
+                true,
+                true,
+                |_| true,
+                fake_env(user.path()),
+            )
+            .unwrap();
+            assert_eq!(resolved.mode, ConfigLocationMode::StandardUser);
+            assert_eq!(resolved.path, expected_standard(user.path()));
+        }
+
+        #[cfg(windows)]
+        {
+            fs::remove_file(&data).unwrap();
+            let target = user.path().join("target-data");
+            fs::create_dir(&target).unwrap();
+            create_junction(&data, &target).unwrap();
+            let resolved = resolve_config_dir_ex(
+                Some(exe.path()),
+                true,
+                true,
+                probe_data_dir_writable,
+                fake_env(user.path()),
+            )
+            .unwrap();
+            let _ = fs::remove_dir(&data);
+            assert_eq!(resolved.mode, ConfigLocationMode::StandardUser);
+            assert_eq!(resolved.path, expected_standard(user.path()));
+        }
+    }
+
+    #[test]
+    fn macos_app_bundle_path_detection() {
+        assert!(is_in_macos_app_bundle(Path::new(
+            "/Applications/Ziplyn.app/Contents/MacOS"
+        )));
+        assert!(is_in_macos_app_bundle(Path::new(
+            "/Users/demo/Ziplyn.APP/contents/macos"
+        )));
+        assert!(!is_in_macos_app_bundle(Path::new("/usr/local/bin")));
+        assert!(!is_in_macos_app_bundle(Path::new(
+            "/Applications/Ziplyn/Contents/MacOS"
+        )));
+    }
+
+    #[test]
+    fn legacy_migration_copies_once_without_writing_to_legacy_dir() {
+        let legacy = tempfile::tempdir().unwrap();
+        let data = tempfile::tempdir().unwrap();
+        let target = data.path().join("data");
+
+        fs::write(legacy.path().join("preferences.json"), br#"{"version":2}"#).unwrap();
+        fs::write(legacy.path().join("passwords.vault"), b"ZPV1-fake-vault").unwrap();
+
+        // ExplicitPortable must NOT migrate anything from legacy directory.
+        migrate_legacy_files(legacy.path(), &target, ConfigLocationMode::ExplicitPortable).unwrap();
+        assert!(!target.exists());
+
+        // StandardUser must NOT migrate.
+        migrate_legacy_files(legacy.path(), &target, ConfigLocationMode::StandardUser).unwrap();
+        assert!(!target.exists());
+
+        // InstallDir migrates both files without touching or locking legacy_dir.
+        migrate_legacy_files(legacy.path(), &target, ConfigLocationMode::InstallDir).unwrap();
+        assert_eq!(
+            fs::read(target.join("preferences.json")).unwrap(),
+            br#"{"version":2}"#
+        );
+        assert_eq!(
+            fs::read(target.join("passwords.vault")).unwrap(),
+            b"ZPV1-fake-vault"
+        );
+        assert!(
+            !legacy.path().join("preferences.lock").exists(),
+            "must never create .lock in legacy dir"
+        );
+        assert!(
+            !legacy.path().join("passwords.lock").exists(),
+            "must never create .lock in legacy dir"
+        );
+
+        // Second migration must NOT overwrite existing destination files.
+        fs::write(target.join("preferences.json"), br#"{"version":99}"#).unwrap();
+        migrate_legacy_files(legacy.path(), &target, ConfigLocationMode::InstallDir).unwrap();
+        assert_eq!(
+            fs::read(target.join("preferences.json")).unwrap(),
+            br#"{"version":99}"#
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn is_portable_marker_stays_false_without_marker() {
+        let exe = tempfile::tempdir().unwrap();
+        assert!(!is_portable_marker(exe.path()));
+        fs::write(exe.path().join("portable"), b"").unwrap();
+        assert!(is_portable_marker(exe.path()));
     }
 }

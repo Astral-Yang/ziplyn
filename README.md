@@ -37,7 +37,7 @@
   - 原生 **快速预览**（UTF-8 文本、PNG/JPEG/WebP 位图直显、二进制十六进制视图）。
   - 支持嵌套压缩包逐层下钻浏览，退出时通过 RAII 自动清理临时目录。
   - 无需完整解压即可执行全文 `grep` 搜索、跨格式 `diff`（含 unified patch）以及 SHA-256 / SHA-1 / CRC32 校验清单生成。
-  - **加密密码本**：默认仅保存在内存会话中（经 `zeroize` 擦除），可选经系统级密钥保护（Windows DPAPI / macOS Keychain / Linux Secret Service）加密落盘，并在打开、预览、拖出与解压时自动尝试解锁，严禁明文存储。
+  - **加密密码本**：默认仅保存在内存会话中（经 `zeroize` 擦除），永久保存默认使用系统级密钥保护（Windows DPAPI / macOS Keychain / Linux Secret Service）加密落盘，也支持在设置或密码本中切换为可选的**主密码加密模式**（PBKDF2-HMAC-SHA256 + AES-256-CTR / HMAC-SHA256，适合 C 盘自动还原或跨设备便携使用）。所有密码输入框均支持临时明文查看按钮，严禁明文落盘。
   - 单实例启动移交、多窗口同步、桌面通知、分组式系统右键菜单集成以及后台暂存式 `DragOut` 拖拽导出。
 - **强化版 `ziplark-core` 安全防线**：在全部 10 个后端上统一强制执行 Zip Slip 路径穿越防护、符号链接 / 硬链接 / Windows Reparse Point 拦截、Windows 保留设备名与 NTFS ADS 过滤、特殊 tar 设备节点拦截以及 Zip Bomb 限制（`ExtractLimits`）。
 
@@ -72,12 +72,13 @@
 - 个人版请直接启动安装或卸载程序，避免选择“以管理员身份运行”。如果电脑上已有两个范围的 EXE 安装，可选择要升级的那一份，默认升级当前用户版。若提示计算机级注册冲突，请联系管理员检查原安装，安装器会保留指向其他版本的注册。
 - “已注册”表示检测到了配置。若菜单未出现，请查看设置页的策略提示。关闭 UAC 后，以管理员权限运行的资源管理器可能忽略用户级 COM 注册。建议恢复 UAC 并重启，或改用所有用户版。请勿将用户目录中的 DLL 注册到 HKLM。个人版卸载不会移除手动添加的计算机级注册。
 
-### Windows 便携版
+### 数据存储位置与 Windows 便携版
 
-- 便携版 ZIP（`Ziplyn-<版本>-windows-x64-portable.zip`）在可执行文件同级内置空的 `portable` 标记文件。检测到普通 `portable` 文件时，Ziplyn 会将配置（`preferences.json`）与密码本（`passwords.vault`）统一保存在同级 `data/` 目录中，不写入宿主用户目录（`%APPDATA%\ziplyn\`）。
-- 升级时解压覆盖程序文件不会覆盖已有 `data/` 目录；删除 `portable` 文件可切换回标准用户配置目录。
-- 便携模式仅在非 MSIX、非计算机级（`AllUsers`）安装下生效。若 `portable` 或 `data` 为符号链接 / Windows Reparse Point，或 `data` 已存在但并非目录，Ziplyn 会直接报错拒绝，不会静默回退到用户目录。外部打开 / 拖出暂存目录仍使用本机缓存（`%LOCALAPPDATA%\Ziplyn\External`）。
-- **跨机提示**：Windows 密码本底层使用系统 **DPAPI** 加密，绑定当前计算机与当前 Windows 账户，随 U 盘带到其他电脑时无法跨机解密。换机后需重新解锁/重建密码本（程序在重置时会自动备份原文件，不会静默损毁）。
+- **默认跟随主程序目录**：在安装目录可写且非沙盒 / MSIX / macOS `.app` 包的环境下，Ziplyn 默认将配置（`preferences.json`）、密码本（`passwords.vault`）与外部打开/拖出暂存目录（`external/`）统一保存在主程序同级的 `data/` 目录中，不在 `%APPDATA%` 或 `%LOCALAPPDATA%` 等其他目录创建应用文件。从旧版本升级时，若旧用户目录存在对应文件且新 `data/` 目录尚无同名文件，会一次性原子复制到 `data/`（不会向旧目录写入任何文件）。
+- **受限环境自动回退**：MSIX / Microsoft Store、只读 `Program Files`、macOS `.app` 包、AppImage 或只读系统目录会自动回退到标准用户目录（`%APPDATA%\ziplyn\`、`~/Library/Application Support/ziplyn/`、`$XDG_CONFIG_HOME/ziplyn/`）与系统本地缓存目录。
+- **显式便携模式**：便携版 ZIP（`Ziplyn-<版本>-windows-x64-portable.zip`）在可执行文件同级内置空的 `portable` 标记文件（用于区分更新渠道）。检测到普通 `portable` 文件时，Ziplyn 将数据固定在同级 `data/` 目录中，不与宿主用户目录发生迁移或回退；若 `portable` 或 `data` 为符号链接 / Windows Reparse Point，或 `data` 已存在但并非目录，会直接 fail-closed 报错拒绝。只读便携介质下外部暂存回退至系统本地缓存目录。
+- **覆盖升级与卸载**：NSIS / MSI 覆盖升级与卸载均不会删除用户 `$INSTDIR\data\` 目录；删除 `portable` 文件可切回标准更新渠道。
+- **跨机提示**：默认密码本使用系统 **DPAPI / 钥匙串 / Secret Service** 加密，绑定当前系统与账户；如需随 U 盘跨机携带或在 C 盘自动还原环境使用，请在 **设置 → 解压 → 密码本加密方式** 中切换为**主密码加密模式**。忘记主密码时可在锁定界面确认“忘记主密码？重置…”，程序会先将原文件备份为 `passwords.vault.bak-…`，不会静默丢数据。
 
 ## 命令行工具与 MCP 服务端
 

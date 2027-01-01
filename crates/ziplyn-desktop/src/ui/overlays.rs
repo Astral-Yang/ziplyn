@@ -9,9 +9,9 @@ use crate::ui::DLG_ASSOC_HINT;
 #[cfg(windows)]
 use crate::ui::DLG_RESTART_EXPLORER;
 use crate::ui::{
-    DLG_ADD_DROPPED, DLG_CLEAR_SAVED, DLG_DIFF, DLG_EXTRACT, DLG_GREP, DLG_HASH, DLG_OVERWRITE,
-    DLG_PASSWORD, DLG_REMOVE, DLG_RENAME, DLG_SALVAGE, DLG_VAULT, FILE_DLG_EXTRACT_ALL,
-    SHEET_SETTINGS,
+    DLG_ADD_DROPPED, DLG_CLEAR_SAVED, DLG_DIFF, DLG_EXTRACT, DLG_GREP, DLG_HASH,
+    DLG_MASTER_PASSWORD, DLG_OVERWRITE, DLG_PASSWORD, DLG_REMOVE, DLG_RENAME, DLG_SALVAGE,
+    DLG_VAULT, FILE_DLG_EXTRACT_ALL, SHEET_SETTINGS,
 };
 use cpui::{Align, Appearance, FileDialog, IconName, Ui};
 use ziplark_core::{DiffStatus, HashAlgorithm};
@@ -121,6 +121,7 @@ pub fn render_overlays(app: &mut ZiplynApp, ui: &mut Ui<'_>) {
     render_hash_dialog(app, ui);
     render_vault_dialog(app, ui);
     render_password_dialog(app, ui);
+    render_master_password_dialog(app, ui);
     render_rename_dialog(app, ui);
     render_external_request(app, ui);
     #[cfg(any(windows, target_os = "macos", target_os = "linux"))]
@@ -156,6 +157,14 @@ fn open_pending_overlays(app: &mut ZiplynApp, ui: &mut Ui<'_>) {
     if app.need_open_clear_saved_dialog {
         app.need_open_clear_saved_dialog = false;
         ui.open_dialog(DLG_CLEAR_SAVED);
+    }
+    if app.need_open_master_pw_dialog {
+        app.need_open_master_pw_dialog = false;
+        ui.open_dialog(DLG_MASTER_PASSWORD);
+    }
+    if app.need_close_master_pw_dialog {
+        app.need_close_master_pw_dialog = false;
+        ui.close_dialog(DLG_MASTER_PASSWORD);
     }
     if app.need_open_password_dialog {
         app.need_open_password_dialog = false;
@@ -1104,6 +1113,8 @@ fn render_settings_sheet(app: &mut ZiplynApp, ui: &mut Ui<'_>) {
                                 }
                                 ui.text(lbl_pw_save_mode_desc).muted().text_sm();
                             });
+                            ui.separator();
+                            render_vault_encryption_settings(app, ui);
                         }
                         2 => {
                             let cf = &mut app.preferences.compression_filter;
@@ -2240,8 +2251,333 @@ fn render_hash_dialog(app: &mut ZiplynApp, ui: &mut Ui<'_>) {
     }
 }
 
+fn render_vault_encryption_settings(app: &mut ZiplynApp, ui: &mut Ui<'_>) {
+    use crate::app::MasterPasswordDialogMode;
+    use crate::vault::{VaultBackendStatus, VaultProtector};
+
+    let zh = app.lang == Lang::ZhCn;
+    let lbl_title = app.t("vault_mode_title");
+    let lbl_desc = app.t("vault_mode_desc");
+    let lbl_enable = app.t("vault_enable_master");
+    let lbl_change = app.t("vault_change_master");
+    let lbl_disable = app.t("vault_disable_master");
+    let lbl_lock = app.t("vault_lock");
+    let lbl_unlock = app.t("vault_unlock_btn");
+    let lbl_forgot = app.t("vault_forgot_reset");
+    let os_available = app.vault.os_protector().is_some();
+    let has_path = app.vault.vault_path().is_some();
+
+    let status_text = match app.vault.backend_status() {
+        VaultBackendStatus::Initializing => {
+            if zh {
+                "正在检测密钥保护状态…".to_string()
+            } else {
+                "Checking key protection…".to_string()
+            }
+        }
+        VaultBackendStatus::Available(VaultProtector::MasterPassword) => {
+            app.t("vault_mode_master_unlocked").to_string()
+        }
+        VaultBackendStatus::Locked => app.t("vault_mode_master_locked").to_string(),
+        VaultBackendStatus::Available(p) => p.label(zh).to_string(),
+        VaultBackendStatus::Unavailable(reason) => {
+            if zh {
+                format!("系统密钥不可用（{reason}）")
+            } else {
+                format!("OS key store unavailable ({reason})")
+            }
+        }
+    };
+
+    let mut open_mode: Option<MasterPasswordDialogMode> = None;
+    let mut want_lock = false;
+
+    ui.column().w_fill().gap(8).children(|ui| {
+        ui.row().w_fill().items_center().gap(8).children(|ui| {
+            ui.text(lbl_title).font_medium().text_sm();
+            ui.spacer();
+            ui.badge(&status_text);
+        });
+        ui.text(lbl_desc).muted().text_sm();
+        if !app.vault.is_initializing() && has_path {
+            ui.row().w_fill().gap(8).items_center().children(|ui| {
+                match app.vault.backend_status() {
+                    VaultBackendStatus::Available(VaultProtector::MasterPassword) => {
+                        if ui.button(lbl_lock).outline().small().clicked() {
+                            want_lock = true;
+                        }
+                        if ui.button(lbl_change).outline().small().clicked() {
+                            open_mode = Some(MasterPasswordDialogMode::Change);
+                        }
+                        if os_available && ui.button(lbl_disable).ghost().small().clicked() {
+                            open_mode = Some(MasterPasswordDialogMode::Disable);
+                        }
+                    }
+                    VaultBackendStatus::Locked => {
+                        if ui.button(lbl_unlock).primary().small().clicked() {
+                            open_mode = Some(MasterPasswordDialogMode::Unlock);
+                        }
+                        if ui.button(lbl_forgot).ghost().small().clicked() {
+                            open_mode = Some(MasterPasswordDialogMode::ResetConfirm);
+                        }
+                    }
+                    VaultBackendStatus::Available(_) | VaultBackendStatus::Unavailable(_) => {
+                        if ui.button(lbl_enable).outline().small().clicked() {
+                            open_mode = Some(MasterPasswordDialogMode::Enable);
+                        }
+                    }
+                    VaultBackendStatus::Initializing => {}
+                }
+            });
+            if matches!(
+                app.vault.backend_status(),
+                VaultBackendStatus::Available(VaultProtector::MasterPassword)
+            ) && !os_available
+            {
+                ui.text(app.t("vault_master_os_unavailable"))
+                    .muted()
+                    .text_sm();
+            }
+        }
+    });
+
+    if want_lock {
+        app.vault_lock_master_password_async();
+    } else if let Some(mode) = open_mode {
+        app.open_master_password_dialog(mode);
+    }
+}
+
+fn render_master_password_dialog(app: &mut ZiplynApp, ui: &mut Ui<'_>) {
+    use crate::app::MasterPasswordDialogMode;
+
+    let Some(mode) = app.master_pw_ui.mode else {
+        return;
+    };
+    let zh = app.lang == Lang::ZhCn;
+    let lbl_cancel = app.t("btn_cancel");
+    let lbl_working = app.t("vault_working");
+    let ph_cur = app.t("vault_ph_master_current");
+    let ph_new = app.t("vault_ph_master_new");
+    let ph_confirm = app.t("vault_ph_master_confirm");
+    let ph_unlock = app.t("vault_ph_master_unlock");
+
+    let (title, desc, confirm_label, is_danger) = match mode {
+        MasterPasswordDialogMode::Enable => (
+            app.t("vault_master_enable_title"),
+            app.t("vault_master_enable_desc"),
+            app.t("vault_master_enable_confirm"),
+            false,
+        ),
+        MasterPasswordDialogMode::Unlock => (
+            app.t("vault_master_unlock_title"),
+            app.t("vault_locked_desc"),
+            app.t("btn_unlock"),
+            false,
+        ),
+        MasterPasswordDialogMode::Change => (
+            app.t("vault_master_change_title"),
+            app.t("vault_master_change_desc"),
+            app.t("vault_master_change_confirm"),
+            false,
+        ),
+        MasterPasswordDialogMode::Disable => (
+            app.t("vault_master_disable_title"),
+            app.t("vault_master_disable_desc"),
+            app.t("vault_master_disable_confirm"),
+            false,
+        ),
+        MasterPasswordDialogMode::ResetConfirm => (
+            app.t("vault_reset_title"),
+            app.t("vault_reset_desc"),
+            app.t("vault_reset_confirm"),
+            true,
+        ),
+    };
+
+    let busy = app.master_pw_ui.busy;
+    let error_text = app.master_pw_ui.error.clone();
+    let mut submit = false;
+    let mut cancel = false;
+
+    ui.dialog(DLG_MASTER_PASSWORD).title(title).children(|ui| {
+        ui.column().w(410).gap(12).children(|ui| {
+            ui.text(desc).muted().text_sm();
+
+            match mode {
+                MasterPasswordDialogMode::Unlock => {
+                    if ui
+                        .text_input(&mut app.master_pw_ui.current)
+                        .password()
+                        .revealable()
+                        .placeholder(ph_unlock)
+                        .w_fill()
+                        .disabled(busy)
+                        .submitted()
+                    {
+                        submit = true;
+                    }
+                }
+                MasterPasswordDialogMode::Enable => {
+                    ui.text_input(&mut app.master_pw_ui.new_pw)
+                        .password()
+                        .revealable()
+                        .placeholder(ph_new)
+                        .w_fill()
+                        .disabled(busy);
+                    if ui
+                        .text_input(&mut app.master_pw_ui.confirm)
+                        .password()
+                        .revealable()
+                        .placeholder(ph_confirm)
+                        .w_fill()
+                        .disabled(busy)
+                        .submitted()
+                    {
+                        submit = true;
+                    }
+                }
+                MasterPasswordDialogMode::Change => {
+                    ui.text_input(&mut app.master_pw_ui.current)
+                        .password()
+                        .revealable()
+                        .placeholder(ph_cur)
+                        .w_fill()
+                        .disabled(busy);
+                    ui.text_input(&mut app.master_pw_ui.new_pw)
+                        .password()
+                        .revealable()
+                        .placeholder(ph_new)
+                        .w_fill()
+                        .disabled(busy);
+                    if ui
+                        .text_input(&mut app.master_pw_ui.confirm)
+                        .password()
+                        .revealable()
+                        .placeholder(ph_confirm)
+                        .w_fill()
+                        .disabled(busy)
+                        .submitted()
+                    {
+                        submit = true;
+                    }
+                }
+                MasterPasswordDialogMode::Disable => {
+                    if ui
+                        .text_input(&mut app.master_pw_ui.current)
+                        .password()
+                        .revealable()
+                        .placeholder(ph_cur)
+                        .w_fill()
+                        .disabled(busy)
+                        .submitted()
+                    {
+                        submit = true;
+                    }
+                }
+                MasterPasswordDialogMode::ResetConfirm => {}
+            }
+
+            if let Some(err) = &error_text {
+                let danger = ui.theme().danger;
+                ui.text(err).text_sm().text_color(danger);
+            }
+
+            let can_submit = !busy
+                && match mode {
+                    MasterPasswordDialogMode::Unlock | MasterPasswordDialogMode::Disable => {
+                        !app.master_pw_ui.current.is_empty()
+                    }
+                    MasterPasswordDialogMode::Enable => {
+                        !app.master_pw_ui.new_pw.is_empty() && !app.master_pw_ui.confirm.is_empty()
+                    }
+                    MasterPasswordDialogMode::Change => {
+                        !app.master_pw_ui.current.is_empty()
+                            && !app.master_pw_ui.new_pw.is_empty()
+                            && !app.master_pw_ui.confirm.is_empty()
+                    }
+                    MasterPasswordDialogMode::ResetConfirm => true,
+                };
+
+            ui.row().w_fill().gap(8).items_center().children(|ui| {
+                ui.spacer();
+                if ui.button(lbl_cancel).ghost().disabled(busy).clicked() {
+                    cancel = true;
+                }
+                let btn_text = if busy { lbl_working } else { confirm_label };
+                let btn = ui.button(btn_text).disabled(!can_submit);
+                let clicked = if is_danger {
+                    btn.danger().clicked()
+                } else {
+                    btn.primary().clicked()
+                };
+                if clicked {
+                    submit = true;
+                }
+            });
+        });
+    });
+
+    let dismissed = ui.dialog_dismissed(DLG_MASTER_PASSWORD);
+    if dismissed && busy {
+        ui.open_dialog(DLG_MASTER_PASSWORD);
+    }
+    if cancel || (dismissed && !busy) {
+        app.master_pw_ui.clear();
+        ui.close_dialog(DLG_MASTER_PASSWORD);
+    } else if submit && !busy {
+        match mode {
+            MasterPasswordDialogMode::Unlock => {
+                if app.master_pw_ui.current.is_empty() {
+                    return;
+                }
+                let pw = zeroize::Zeroizing::new(std::mem::take(&mut app.master_pw_ui.current));
+                app.vault_unlock_master_password_async(pw);
+            }
+            MasterPasswordDialogMode::Enable => {
+                if let Err(err) = crate::vault::validate_new_master_password(
+                    &app.master_pw_ui.new_pw,
+                    &app.master_pw_ui.confirm,
+                    zh,
+                ) {
+                    app.master_pw_ui.error = Some(err);
+                    return;
+                }
+                let new_pw = zeroize::Zeroizing::new(std::mem::take(&mut app.master_pw_ui.new_pw));
+                crate::vault::zeroize_clear(&mut app.master_pw_ui.confirm);
+                app.vault_enable_master_password_async(new_pw);
+            }
+            MasterPasswordDialogMode::Change => {
+                if let Err(err) = crate::vault::validate_new_master_password(
+                    &app.master_pw_ui.new_pw,
+                    &app.master_pw_ui.confirm,
+                    zh,
+                ) {
+                    app.master_pw_ui.error = Some(err);
+                    return;
+                }
+                let cur = zeroize::Zeroizing::new(std::mem::take(&mut app.master_pw_ui.current));
+                let new_pw = zeroize::Zeroizing::new(std::mem::take(&mut app.master_pw_ui.new_pw));
+                crate::vault::zeroize_clear(&mut app.master_pw_ui.confirm);
+                app.vault_change_master_password_async(cur, new_pw);
+            }
+            MasterPasswordDialogMode::Disable => {
+                if app.master_pw_ui.current.is_empty() {
+                    return;
+                }
+                let cur = zeroize::Zeroizing::new(std::mem::take(&mut app.master_pw_ui.current));
+                app.vault_disable_master_password_async(cur);
+            }
+            MasterPasswordDialogMode::ResetConfirm => {
+                app.vault_reset_master_async();
+            }
+        }
+    }
+}
+
 fn render_vault_dialog(app: &mut ZiplynApp, ui: &mut Ui<'_>) {
-    use crate::vault::VaultBackendStatus;
+    use crate::app::MasterPasswordDialogMode;
+    use crate::vault::{VaultBackendStatus, VaultProtector};
 
     let zh = app.lang == Lang::ZhCn;
     let lbl_title = app.t("dlg_vault");
@@ -2258,6 +2594,14 @@ fn render_vault_dialog(app: &mut ZiplynApp, ui: &mut Ui<'_>) {
     let lbl_hide = app.t("btn_hide");
     let lbl_locate = app.t("vault_locate_file");
     let lbl_reset_corrupt = app.t("vault_reset_corrupt");
+    let lbl_lock = app.t("vault_lock");
+    let lbl_change_master = app.t("vault_change_master");
+    let lbl_enable_master_short = app.t("vault_enable_master_short");
+    let lbl_locked_desc = app.t("vault_locked_desc");
+    let lbl_unlock = app.t("btn_unlock");
+    let lbl_unlocking = app.t("vault_unlocking");
+    let lbl_forgot = app.t("vault_forgot_reset");
+    let ph_master_unlock = app.t("vault_ph_master_unlock");
     let tip_remove = app.t("tip_remove");
     let tip_pin = app.t("vault_pin");
     let tip_unpin = app.t("vault_unpin");
@@ -2266,6 +2610,11 @@ fn render_vault_dialog(app: &mut ZiplynApp, ui: &mut Ui<'_>) {
     let ph_label = app.t("ph_pw_label");
 
     let can_persist = app.vault.can_persist();
+    let is_locked = app.vault.is_locked();
+    let is_master_unlocked = matches!(
+        app.vault.backend_status(),
+        VaultBackendStatus::Available(VaultProtector::MasterPassword)
+    );
     let backend_badge = match app.vault.backend_status() {
         VaultBackendStatus::Initializing => (
             false,
@@ -2275,6 +2624,10 @@ fn render_vault_dialog(app: &mut ZiplynApp, ui: &mut Ui<'_>) {
                 "Checking OS key store…".to_string()
             },
         ),
+        VaultBackendStatus::Available(VaultProtector::MasterPassword) => {
+            (true, app.t("vault_mode_master_unlocked").to_string())
+        }
+        VaultBackendStatus::Locked => (false, app.t("vault_mode_master_locked").to_string()),
         VaultBackendStatus::Available(p) => (true, p.label(zh).to_string()),
         VaultBackendStatus::Unavailable(reason) => (
             false,
@@ -2287,9 +2640,18 @@ fn render_vault_dialog(app: &mut ZiplynApp, ui: &mut Ui<'_>) {
     };
     let load_error = app.vault.load_error().map(str::to_string);
     let has_vault_file = app.vault.vault_path().is_some_and(|p| p.exists());
+    let unlock_busy = app.master_pw_ui.busy;
+    let inline_unlock_error = if is_locked && app.master_pw_ui.mode.is_none() {
+        app.master_pw_ui.error.clone()
+    } else {
+        None
+    };
 
     let mut add_session = false;
     let mut add_saved = false;
+    let mut unlock_inline = false;
+    let mut want_lock = false;
+    let mut open_master_mode: Option<MasterPasswordDialogMode> = None;
     let mut remove_session_idx: Option<usize> = None;
     let mut promote_session_idx: Option<usize> = None;
     let mut toggle_saved: Option<(u64, bool)> = None;
@@ -2309,6 +2671,20 @@ fn render_vault_dialog(app: &mut ZiplynApp, ui: &mut Ui<'_>) {
             ui.row().w_fill().gap(8).items_center().children(|ui| {
                 ui.badge(&backend_badge.1);
                 ui.spacer();
+                if is_master_unlocked {
+                    if ui.button(lbl_lock).ghost().small().clicked() {
+                        want_lock = true;
+                    }
+                    if ui.button(lbl_change_master).ghost().small().clicked() {
+                        open_master_mode = Some(MasterPasswordDialogMode::Change);
+                    }
+                } else if !is_locked
+                    && !app.vault.is_initializing()
+                    && app.vault.vault_path().is_some()
+                    && ui.button(lbl_enable_master_short).ghost().small().clicked()
+                {
+                    open_master_mode = Some(MasterPasswordDialogMode::Enable);
+                }
                 if has_vault_file
                     && ui
                         .button(lbl_locate)
@@ -2331,44 +2707,91 @@ fn render_vault_dialog(app: &mut ZiplynApp, ui: &mut Ui<'_>) {
                 });
             }
 
-            ui.column().w_fill().gap(6).children(|ui| {
-                if ui
-                    .text_input(&mut app.vault_input)
-                    .password()
-                    .placeholder(ph_vault_add)
-                    .w_fill()
-                    .submitted()
-                {
-                    if can_persist {
-                        add_saved = true;
-                    } else {
-                        add_session = true;
-                    }
-                }
-                ui.row().w_fill().gap(8).items_center().children(|ui| {
-                    ui.text_input(&mut app.vault_label_input)
-                        .placeholder(ph_label)
-                        .w_fill();
+            if is_locked {
+                ui.column().w_fill().gap(6).children(|ui| {
+                    ui.text(lbl_locked_desc).muted().text_sm();
                     if ui
-                        .button(lbl_add_session)
-                        .outline()
-                        .small()
-                        .disabled(app.vault_input.is_empty())
-                        .clicked()
+                        .text_input(&mut app.master_pw_ui.current)
+                        .password()
+                        .revealable()
+                        .placeholder(ph_master_unlock)
+                        .w_fill()
+                        .disabled(unlock_busy)
+                        .submitted()
                     {
-                        add_session = true;
+                        unlock_inline = true;
                     }
-                    if ui
-                        .button(lbl_add_saved)
-                        .primary()
-                        .small()
-                        .disabled(app.vault_input.is_empty() || !can_persist)
-                        .clicked()
-                    {
-                        add_saved = true;
+                    if let Some(err) = &inline_unlock_error {
+                        let danger = ui.theme().danger;
+                        ui.text(err).text_sm().text_color(danger);
                     }
+                    ui.row().w_fill().gap(8).items_center().children(|ui| {
+                        if ui
+                            .button(lbl_forgot)
+                            .ghost()
+                            .small()
+                            .disabled(unlock_busy)
+                            .clicked()
+                        {
+                            open_master_mode = Some(MasterPasswordDialogMode::ResetConfirm);
+                        }
+                        ui.spacer();
+                        if ui
+                            .button(if unlock_busy {
+                                lbl_unlocking
+                            } else {
+                                lbl_unlock
+                            })
+                            .primary()
+                            .small()
+                            .disabled(unlock_busy || app.master_pw_ui.current.is_empty())
+                            .clicked()
+                        {
+                            unlock_inline = true;
+                        }
+                    });
                 });
-            });
+            } else {
+                ui.column().w_fill().gap(6).children(|ui| {
+                    if ui
+                        .text_input(&mut app.vault_input)
+                        .password()
+                        .revealable()
+                        .placeholder(ph_vault_add)
+                        .w_fill()
+                        .submitted()
+                    {
+                        if can_persist {
+                            add_saved = true;
+                        } else {
+                            add_session = true;
+                        }
+                    }
+                    ui.row().w_fill().gap(8).items_center().children(|ui| {
+                        ui.text_input(&mut app.vault_label_input)
+                            .placeholder(ph_label)
+                            .w_fill();
+                        if ui
+                            .button(lbl_add_session)
+                            .outline()
+                            .small()
+                            .disabled(app.vault_input.is_empty())
+                            .clicked()
+                        {
+                            add_session = true;
+                        }
+                        if ui
+                            .button(lbl_add_saved)
+                            .primary()
+                            .small()
+                            .disabled(app.vault_input.is_empty() || !can_persist)
+                            .clicked()
+                        {
+                            add_saved = true;
+                        }
+                    });
+                });
+            }
 
             ui.separator();
 
@@ -2556,6 +2979,16 @@ fn render_vault_dialog(app: &mut ZiplynApp, ui: &mut Ui<'_>) {
         });
     });
 
+    if unlock_inline && !app.master_pw_ui.current.is_empty() && !unlock_busy {
+        let pw = zeroize::Zeroizing::new(std::mem::take(&mut app.master_pw_ui.current));
+        app.vault_unlock_master_password_async(pw);
+    }
+    if want_lock {
+        app.vault_lock_master_password_async();
+    }
+    if let Some(mode) = open_master_mode {
+        app.open_master_password_dialog(mode);
+    }
     if add_session && !app.vault_input.is_empty() {
         let pw = zeroize::Zeroizing::new(std::mem::take(&mut app.vault_input));
         app.vault_label_input.clear();
@@ -2602,6 +3035,9 @@ fn render_vault_dialog(app: &mut ZiplynApp, ui: &mut Ui<'_>) {
         app.vault_show_plain = false;
         crate::vault::zeroize_clear(&mut app.vault_input);
         app.vault_label_input.clear();
+        if app.master_pw_ui.mode.is_none() {
+            app.master_pw_ui.clear();
+        }
         if want_close {
             ui.close_dialog(DLG_VAULT);
         }
@@ -2642,20 +3078,34 @@ fn render_password_dialog(app: &mut ZiplynApp, ui: &mut Ui<'_>) {
         crate::vault::saved_picker_options(app.vault.saved_entries(), lbl_pick_saved, zh);
 
     let is_nested = app.pending_nested_password.is_some();
+    let vault_locked = app.vault.is_locked();
     let lbl_skip_nested = app.t("btn_skip_nested");
+    let lbl_vault_locked_hint = app.t("vault_locked_hint");
+    let lbl_unlock_vault = app.t("vault_unlock_btn");
     let mut submit_pw = false;
     let mut try_saved_clicked = false;
     let mut try_clipboard_clicked = false;
     let mut skip_nested_clicked = false;
+    let mut unlock_vault_clicked = false;
     let mut cancel_pw = ui.dialog_dismissed(DLG_PASSWORD);
     let prompt_msg = app.password_prompt_msg.clone();
 
     ui.dialog(DLG_PASSWORD).title(lbl_title).children(|ui| {
         ui.column().w(410).gap(12).children(|ui| {
             ui.text(&prompt_msg).muted().text_sm();
+            if vault_locked {
+                ui.row().w_fill().gap(8).items_center().children(|ui| {
+                    ui.text(lbl_vault_locked_hint).muted().text_sm();
+                    ui.spacer();
+                    if ui.button(lbl_unlock_vault).outline().small().clicked() {
+                        unlock_vault_clicked = true;
+                    }
+                });
+            }
             let pw_resp = ui
                 .text_input(&mut app.password_input)
                 .password()
+                .revealable()
                 .placeholder(ph_pw)
                 .w_fill()
                 .response();
@@ -2708,7 +3158,13 @@ fn render_password_dialog(app: &mut ZiplynApp, ui: &mut Ui<'_>) {
                             .placeholder(ph_label)
                             .w_fill();
                     } else {
-                        ui.text(if zh {
+                        ui.text(if app.vault.is_locked() {
+                            if zh {
+                                "密码本已锁定，解锁后可永久保存；当前将仅本次会话记住。"
+                            } else {
+                                "Vault is locked; unlock it to save permanently (will keep for this session only)."
+                            }
+                        } else if zh {
                             "当前环境不支持系统密钥保护，将回退为仅本次会话记住。"
                         } else {
                             "System key protection is unavailable; will fall back to session memory."
@@ -2771,7 +3227,9 @@ fn render_password_dialog(app: &mut ZiplynApp, ui: &mut Ui<'_>) {
         });
     });
 
-    if skip_nested_clicked {
+    if unlock_vault_clicked {
+        app.open_master_password_dialog(crate::app::MasterPasswordDialogMode::Unlock);
+    } else if skip_nested_clicked {
         ui.close_dialog(DLG_PASSWORD);
         crate::vault::zeroize_clear(&mut app.password_input);
         app.password_label_input.clear();
@@ -4124,5 +4582,232 @@ mod association_tests {
         if let Some(t) = hn.app.app.active_task.as_mut() {
             t.request_cancel();
         }
+    }
+
+    #[test]
+    fn password_dialogs_expose_revealable_toggle_and_vault_encryption_settings() {
+        use crate::app::MasterPasswordDialogMode;
+        use crate::vault::{VaultBackendStatus, VaultEvent};
+
+        struct Host {
+            app: ZiplynApp,
+            opened_settings: bool,
+        }
+        impl cpui::App for Host {
+            fn ui(&mut self, ui: &mut Ui<'_>) {
+                ui.set_locale(cpui::Locale::zh_cn());
+                if !self.opened_settings {
+                    self.opened_settings = true;
+                    ui.open_dialog(SHEET_SETTINGS);
+                }
+                render_overlays(&mut self.app, ui);
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let vault_path = dir.path().join("passwords.vault");
+
+        let mut app = ZiplynApp::default();
+        app.set_lang(Lang::ZhCn);
+        app.integration.category = 1;
+        let _ = app.vault.apply_event(VaultEvent::Initialized {
+            backend: VaultBackendStatus::Unavailable("no keyring".into()),
+            os_protector: None,
+            path: Some(vault_path),
+            saved: None,
+            load_error: None,
+        });
+        let mut h = Harness::with(
+            cpui_test::Setup::new().size(900, 820),
+            Host {
+                app,
+                opened_settings: false,
+            },
+        );
+        h.frame();
+        assert!(h.find(Role::Label, "密码本加密方式").is_some());
+        assert!(h.find(Role::Button, "切换为主密码加密…").is_some());
+
+        // Clicking opens Enable dialog with revealable password inputs.
+        h.click(Role::Button, "切换为主密码加密…");
+        h.frame();
+        h.frame();
+        assert_eq!(
+            h.app.app.master_pw_ui.mode,
+            Some(MasterPasswordDialogMode::Enable)
+        );
+        assert_eq!(
+            h.all(Role::Button)
+                .into_iter()
+                .filter(|e| e.name() == Some("显示密码"))
+                .count(),
+            2,
+            "both master password inputs must expose cpui native revealable toggle"
+        );
+
+        // Cancel clears inputs and closes dialog.
+        h.app.app.master_pw_ui.new_pw = "secret123".into();
+        h.app.app.master_pw_ui.confirm = "secret123".into();
+        h.click(Role::Button, "取消");
+        h.frame();
+        assert!(h.app.app.master_pw_ui.mode.is_none());
+        assert!(h.app.app.master_pw_ui.new_pw.is_empty());
+        assert!(h.app.app.master_pw_ui.confirm.is_empty());
+    }
+
+    #[test]
+    fn locked_vault_and_password_dialogs_show_unlock_entry_and_revealable() {
+        use crate::vault::{VaultBackendStatus, VaultEvent};
+
+        struct Host {
+            app: ZiplynApp,
+            open_pw: bool,
+            open_vault: bool,
+        }
+        impl cpui::App for Host {
+            fn ui(&mut self, ui: &mut Ui<'_>) {
+                ui.set_locale(cpui::Locale::zh_cn());
+                if self.open_pw {
+                    self.open_pw = false;
+                    ui.open_dialog(DLG_PASSWORD);
+                }
+                if self.open_vault {
+                    self.open_vault = false;
+                    ui.open_dialog(DLG_VAULT);
+                }
+                render_overlays(&mut self.app, ui);
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = ZiplynApp::default();
+        app.set_lang(Lang::ZhCn);
+        app.password_prompt_msg = "需要密码".into();
+        let _ = app.vault.apply_event(VaultEvent::Initialized {
+            backend: VaultBackendStatus::Locked,
+            os_protector: None,
+            path: Some(dir.path().join("passwords.vault")),
+            saved: None,
+            load_error: None,
+        });
+        let mut h = Harness::with(
+            cpui_test::Setup::new().size(900, 720),
+            Host {
+                app,
+                open_pw: true,
+                open_vault: false,
+            },
+        );
+        h.frame();
+        assert!(h
+            .find(Role::Label, "密码本已锁定，解锁后可填充或尝试已保存密码。")
+            .is_some());
+        assert!(h.find(Role::Button, "解锁密码本").is_some());
+        assert!(h.find(Role::Button, "显示密码").is_some());
+
+        // Locked vault dialog shows unlock form + forgot-password reset button + revealable input.
+        h.click(Role::Button, "取消");
+        h.frame();
+        h.app.open_vault = true;
+        h.frame();
+        h.frame();
+        assert!(h.find(Role::Label, "主密码加密（已锁定）").is_some());
+        assert!(h.find(Role::Button, "忘记主密码？重置…").is_some());
+        assert!(h.find(Role::Button, "显示密码").is_some());
+    }
+
+    #[test]
+    fn master_password_dialog_stacks_above_password_dialog_and_handles_dismiss() {
+        use crate::app::MasterPasswordDialogMode;
+        use crate::vault::{PasswordSaveMode, VaultBackendStatus, VaultEvent};
+
+        struct Host {
+            app: ZiplynApp,
+            open_pw: bool,
+            pw_open: bool,
+            master_open: bool,
+        }
+        impl cpui::App for Host {
+            fn ui(&mut self, ui: &mut Ui<'_>) {
+                ui.set_locale(cpui::Locale::zh_cn());
+                if self.open_pw {
+                    self.open_pw = false;
+                    ui.open_dialog(DLG_PASSWORD);
+                }
+                render_overlays(&mut self.app, ui);
+                self.pw_open = ui.is_dialog_open(DLG_PASSWORD);
+                self.master_open = ui.is_dialog_open(DLG_MASTER_PASSWORD);
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = ZiplynApp::default();
+        app.set_lang(Lang::ZhCn);
+        app.password_prompt_msg = "需要密码".into();
+        app.password_save_mode = PasswordSaveMode::Permanent;
+        let _ = app.vault.apply_event(VaultEvent::Initialized {
+            backend: VaultBackendStatus::Locked,
+            os_protector: None,
+            path: Some(dir.path().join("passwords.vault")),
+            saved: None,
+            load_error: None,
+        });
+        let mut h = Harness::with(
+            cpui_test::Setup::new().size(900, 720),
+            Host {
+                app,
+                open_pw: true,
+                pw_open: false,
+                master_open: false,
+            },
+        );
+        h.frame();
+        assert!(h.app.pw_open);
+        assert!(h
+            .find(
+                Role::Label,
+                "密码本已锁定，解锁后可永久保存；当前将仅本次会话记住。"
+            )
+            .is_some());
+
+        // Click "解锁密码本" while DLG_PASSWORD remains open: DLG_MASTER_PASSWORD must open on top and receive input/clicks.
+        h.click(Role::Button, "解锁密码本");
+        h.frame();
+        h.frame();
+        assert!(h.app.pw_open);
+        assert!(h.app.master_open);
+        assert_eq!(
+            h.app.app.master_pw_ui.mode,
+            Some(MasterPasswordDialogMode::Unlock)
+        );
+        // The topmost modal must expose the unlock input description and allow clicking "取消" directly.
+        assert!(h
+            .find(
+                Role::Label,
+                "此密码本已启用主密码加密，请输入主密码以解锁已保存的密码。"
+            )
+            .is_some());
+
+        // While busy == true, Escape must NOT wipe master_pw_ui or close DLG_MASTER_PASSWORD.
+        h.app.app.master_pw_ui.busy = true;
+        h.app.app.master_pw_ui.current = "in-flight".into();
+        h.frame();
+        h.key(cpui::Key::Escape);
+        h.frame();
+        assert!(h.app.master_open);
+        assert_eq!(
+            h.app.app.master_pw_ui.mode,
+            Some(MasterPasswordDialogMode::Unlock)
+        );
+        assert_eq!(h.app.app.master_pw_ui.current, "in-flight");
+
+        // While busy == false, Escape dismisses DLG_MASTER_PASSWORD, clears buffers, and resets mode.
+        h.app.app.master_pw_ui.busy = false;
+        h.frame();
+        h.key(cpui::Key::Escape);
+        h.frame();
+        assert!(!h.app.master_open);
+        assert!(h.app.app.master_pw_ui.mode.is_none());
+        assert!(h.app.app.master_pw_ui.current.is_empty());
     }
 }

@@ -41,6 +41,7 @@ pub const SHEET_SETTINGS: &str = "ziplyn-sheet-settings";
 pub const DLG_EXTERNAL: &str = "ziplyn-external";
 pub const DLG_PASSWORD: &str = "ziplyn-dlg-password";
 pub const DLG_VAULT: &str = "ziplyn-dlg-vault";
+pub const DLG_MASTER_PASSWORD: &str = "ziplyn-dlg-master-password";
 pub const DLG_CLEAR_SAVED: &str = "ziplyn-dlg-clear-saved";
 pub const DLG_EXTRACT: &str = "ziplyn-extract-dialog";
 pub const DLG_GREP: &str = "ziplyn-dlg-grep";
@@ -61,6 +62,7 @@ pub fn any_modal_open(ui: &Ui<'_>) -> bool {
         DLG_PASSWORD,
         DLG_EXTERNAL,
         DLG_VAULT,
+        DLG_MASTER_PASSWORD,
         DLG_CLEAR_SAVED,
         DLG_EXTRACT,
         DLG_GREP,

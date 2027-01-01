@@ -498,12 +498,14 @@ pub fn render_create_workspace(app: &mut ZiplynApp, ui: &mut Ui<'_>) {
                             ui.text(lbl_password).muted().text_sm();
                             ui.text_input(&mut app.create.password)
                                 .password()
+                                .revealable()
                                 .placeholder(ph_pw_opt);
                         });
                         ui.column().w_fill().gap(4).children(|ui| {
                             ui.text(lbl_repeat_pw).muted().text_sm();
                             ui.text_input(&mut app.create.password_repeat)
                                 .password()
+                                .revealable()
                                 .placeholder(ph_pw_rep);
                         });
                         if !app.create.passwords_match() {

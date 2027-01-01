@@ -1,5 +1,7 @@
+use crate::config_dir::{config_location, is_plain_dir_or_missing, ConfigLocationMode};
 use crate::preview::NestedTempDir;
 use std::{
+    ffi::OsString,
     fs, io,
     path::{Path, PathBuf},
     time::Duration,
@@ -8,31 +10,75 @@ use ziplark_core::{Error, Result};
 
 const RETENTION: Duration = Duration::from_secs(7 * 86400);
 
-fn root() -> io::Result<PathBuf> {
+fn system_cache_root(env: impl Fn(&str) -> Option<OsString>) -> io::Result<PathBuf> {
+    let abs_env = |key| env(key).map(PathBuf::from).filter(|p| p.is_absolute());
     #[cfg(windows)]
-    let base = std::env::var_os("LOCALAPPDATA").map(PathBuf::from);
+    let base = abs_env("LOCALAPPDATA");
     #[cfg(target_os = "macos")]
-    let base = std::env::var_os("HOME").map(|p| PathBuf::from(p).join("Library/Caches"));
+    let base = abs_env("HOME").map(|p| p.join("Library/Caches"));
     #[cfg(all(unix, not(target_os = "macos")))]
-    let base = std::env::var_os("XDG_CACHE_HOME")
-        .map(PathBuf::from)
-        .filter(|p| p.is_absolute())
-        .or_else(|| std::env::var_os("HOME").map(|p| PathBuf::from(p).join(".cache")));
-    let path = base
-        .filter(|p| p.is_absolute())
+    let base = abs_env("XDG_CACHE_HOME").or_else(|| abs_env("HOME").map(|p| p.join(".cache")));
+    Ok(base
         .ok_or_else(|| io::Error::other("Missing local cache directory"))?
-        .join("Ziplyn/External");
+        .join("Ziplyn/External"))
+}
+
+fn ensure_safe_root(path: &Path) -> io::Result<PathBuf> {
+    if let Some(parent) = path.parent() {
+        if !is_plain_dir_or_missing(parent)? {
+            return Err(io::Error::other("Unsafe temporary parent directory"));
+        }
+    }
+    if !is_plain_dir_or_missing(path)? {
+        return Err(io::Error::other("Unsafe temporary directory"));
+    }
     let mut builder = fs::DirBuilder::new();
     #[cfg(unix)]
     {
         use std::os::unix::fs::DirBuilderExt;
         builder.mode(0o700);
     }
-    builder.recursive(true).create(&path)?;
-    if !plain_dir(&path)? || !plain_dir(path.parent().unwrap())? {
+    builder.recursive(true).create(path)?;
+    if !plain_dir(path)? || !plain_dir(path.parent().unwrap())? {
         return Err(io::Error::other("Unsafe temporary directory"));
     }
-    Ok(path)
+    Ok(path.to_path_buf())
+}
+
+pub(crate) fn resolve_external_root(
+    location: Option<(&Path, ConfigLocationMode)>,
+    probe_writable: impl FnOnce(&Path) -> bool,
+    env: impl Fn(&str) -> Option<OsString>,
+) -> io::Result<PathBuf> {
+    if let Some((data_dir, mode)) = location {
+        let use_data_dir = match mode {
+            ConfigLocationMode::InstallDir => true,
+            ConfigLocationMode::ExplicitPortable => {
+                if let Some(exe_dir) = data_dir.parent() {
+                    probe_writable(exe_dir)
+                } else {
+                    false
+                }
+            }
+            ConfigLocationMode::StandardUser => false,
+        };
+        if use_data_dir && matches!(is_plain_dir_or_missing(data_dir), Ok(true)) {
+            let ext = data_dir.join("external");
+            if matches!(is_plain_dir_or_missing(&ext), Ok(true)) {
+                return ensure_safe_root(&ext);
+            }
+        }
+    }
+    let path = system_cache_root(env)?;
+    ensure_safe_root(&path)
+}
+
+fn root() -> io::Result<PathBuf> {
+    let loc = config_location().ok();
+    let loc_ref = loc.as_ref().map(|r| (r.path.as_path(), r.mode));
+    resolve_external_root(loc_ref, crate::config_dir::probe_data_dir_writable, |key| {
+        std::env::var_os(key)
+    })
 }
 
 fn plain_dir(path: &Path) -> io::Result<bool> {
@@ -449,5 +495,47 @@ mod tests {
         );
         cleanup(&ext_root, Duration::ZERO);
         assert!(!copy_path.exists(), "expired ./ TAR copy must be cleaned");
+    }
+
+    #[test]
+    fn resolve_external_root_uses_install_data_dir_and_falls_back() {
+        let exe = tempfile::tempdir().unwrap();
+        let cache = tempfile::tempdir().unwrap();
+        let data_dir = exe.path().join("data");
+        let cache_root = cache.path().to_path_buf();
+        let fake_env = move |key: &str| {
+            matches!(key, "LOCALAPPDATA" | "XDG_CACHE_HOME" | "HOME")
+                .then(|| cache_root.as_os_str().to_os_string())
+        };
+
+        // InstallDir mode places staging under <exe_dir>/data/external without touching cache.
+        let ext = resolve_external_root(
+            Some((&data_dir, ConfigLocationMode::InstallDir)),
+            |_| true,
+            &fake_env,
+        )
+        .unwrap();
+        assert_eq!(ext, data_dir.join("external"));
+        assert!(ext.is_dir());
+        assert!(!cache.path().join("Ziplyn").exists());
+
+        // Read-only ExplicitPortable falls back to system cache dir.
+        let fallback = resolve_external_root(
+            Some((&data_dir, ConfigLocationMode::ExplicitPortable)),
+            |_| false,
+            &fake_env,
+        )
+        .unwrap();
+        assert!(fallback.starts_with(cache.path()));
+        assert!(fallback.ends_with(Path::new("Ziplyn").join("External")));
+
+        // StandardUser always uses system cache dir.
+        let std_root = resolve_external_root(
+            Some((&data_dir, ConfigLocationMode::StandardUser)),
+            |_| true,
+            &fake_env,
+        )
+        .unwrap();
+        assert!(std_root.starts_with(cache.path()));
     }
 }
