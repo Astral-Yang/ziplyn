@@ -74,11 +74,22 @@
 
 ### 数据存储位置与 Windows 便携版
 
-- **默认跟随主程序目录**：在安装目录可写且非沙盒 / MSIX / macOS `.app` 包的环境下，Ziplyn 默认将配置（`preferences.json`）、密码本（`passwords.vault`）与外部打开/拖出暂存目录（`external/`）统一保存在主程序同级的 `data/` 目录中，不在 `%APPDATA%` 或 `%LOCALAPPDATA%` 等其他目录创建应用文件。从旧版本升级时，若旧用户目录存在对应文件且新 `data/` 目录尚无同名文件，会一次性原子复制到 `data/`（不会向旧目录写入任何文件）。
-- **受限环境自动回退**：MSIX / Microsoft Store、只读 `Program Files`、macOS `.app` 包、AppImage 或只读系统目录会自动回退到标准用户目录（`%APPDATA%\ziplyn\`、`~/Library/Application Support/ziplyn/`、`$XDG_CONFIG_HOME/ziplyn/`）与系统本地缓存目录。
+- **默认跟随主程序目录**：在个人安装（非 AllUsers 计算机级安装）、安装目录可写且非沙盒 / MSIX / macOS `.app` 包的环境下，Ziplyn 默认将配置（`preferences.json`）、密码本（`passwords.vault`）与外部打开/拖出暂存目录（`external/`）统一保存在主程序同级的 `data/` 目录中，不在 `%APPDATA%` 或 `%LOCALAPPDATA%` 等其他目录创建应用文件。从旧版本升级时，若旧用户目录存在对应文件且新 `data/` 目录尚无同名文件，会一次性原子复制到 `data/`（不会向旧目录写入任何文件）。
+- **受限环境自动回退**：MSIX / Microsoft Store、Windows 全用户安装（`AllUsers`）、只读 `Program Files`、macOS `.app` 包、AppImage 或只读系统目录会自动回退到标准用户目录（`%APPDATA%\ziplyn\`、`~/Library/Application Support/ziplyn/`、`$XDG_CONFIG_HOME/ziplyn/`）与系统本地缓存目录。
 - **显式便携模式**：便携版 ZIP（`Ziplyn-<版本>-windows-x64-portable.zip`）在可执行文件同级内置空的 `portable` 标记文件（用于区分更新渠道）。检测到普通 `portable` 文件时，Ziplyn 将数据固定在同级 `data/` 目录中，不与宿主用户目录发生迁移或回退；若 `portable` 或 `data` 为符号链接 / Windows Reparse Point，或 `data` 已存在但并非目录，会直接 fail-closed 报错拒绝。只读便携介质下外部暂存回退至系统本地缓存目录。
 - **覆盖升级与卸载**：NSIS / MSI 覆盖升级与卸载均不会删除用户 `$INSTDIR\data\` 目录；删除 `portable` 文件可切回标准更新渠道。
-- **跨机提示**：默认密码本使用系统 **DPAPI / 钥匙串 / Secret Service** 加密，绑定当前系统与账户；如需随 U 盘跨机携带或在 C 盘自动还原环境使用，请在 **设置 → 解压 → 密码本加密方式** 中切换为**主密码加密模式**。忘记主密码时可在锁定界面确认“忘记主密码？重置…”，程序会先将原文件备份为 `passwords.vault.bak-…`，不会静默丢数据。
+
+### 密码本与两种加密存储模式
+
+Ziplyn 的密码本支持**仅会话内存**（退出即通过 `zeroize` 擦除）与**本地加密持久化**（`passwords.vault`），严禁将明文密码写入磁盘、`preferences.json` 或日志，且所有密码输入框均提供临时显示/隐藏切换按钮。持久化存储支持以下两种加密模式，可在 **设置 → 解压 → 密码本加密方式** 或 **密码本对话框** 中查看与切换：
+
+| 存储模式 | 加密机制 | 解锁体验 | 适用场景 |
+|---|---|---|---|
+| **系统密钥保护（默认）** | Windows **DPAPI**（`CurrentUser`）、macOS **钥匙串** + AES-256-CTR / HMAC-SHA256、Linux **Secret Service** + AES-256-CTR / HMAC-SHA256 | **静默无感**：启动后自动加载，无需额外输入主密码即可自动尝试已保存密码 | 日常单机使用 |
+| **主密码加密（可选）** | **PBKDF2-HMAC-SHA256**（600,000 次迭代 + 随机盐）派生密钥 + **AES-256-CTR / HMAC-SHA256**（Encrypt-then-MAC，每次写盘新 nonce） | **按会话解锁**：启动后处于锁定状态，输入一次主密码后本会话（含多窗口）保持解锁并可随时手动锁定；快捷解压弹窗亦支持内联解锁 | **C 盘自动还原环境**（安装至非系统盘）、**U 盘跨设备便携使用**，或无 Secret Service 的 Linux 环境 |
+
+- **无缝切换与改密**：在系统密钥与主密码模式之间互相切换，或修改主密码时，均会在排他锁保护下自动解密并用新密钥/新盐值原子重加密，已有密码条目不会丢失；从主密码切回系统密钥需校验当前主密码。
+- **安全备份重置**：主密码加密完全自包含在 `passwords.vault` 中且无后门。如忘记主密码，可在锁定界面使用带二次确认的 **忘记主密码？重置…**，程序会先将原文件备份为 `passwords.vault.bak-…` 再重建为空密码本，不会静默丢数据。
 
 ## 命令行工具与 MCP 服务端
 
