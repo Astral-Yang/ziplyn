@@ -332,9 +332,16 @@ mod tests {
         let safe = unrelated.join("keep");
         fs::write(&safe, b"safe").unwrap();
         let zip = fixture(root);
-        let session =
-            NestedTempDir::extract_in(prepare_in(root, 4).unwrap(), &zip, ENTRY, None, None, None)
-                .unwrap();
+        let session = NestedTempDir::extract_in(
+            crate::i18n::Lang::En,
+            prepare_in(root, 4).unwrap(),
+            &zip,
+            ENTRY,
+            None,
+            None,
+            None,
+        )
+        .unwrap();
         let original = session.file_path().to_owned();
         let renamed = original.with_extension("txt");
         dispatch(session, |_| Ok(())).unwrap();
@@ -362,8 +369,16 @@ mod tests {
             .to_string()
             .contains("space"));
         let extract = || {
-            NestedTempDir::extract_in(prepare_in(root, 4).unwrap(), &zip, ENTRY, None, None, None)
-                .unwrap()
+            NestedTempDir::extract_in(
+                crate::i18n::Lang::En,
+                prepare_in(root, 4).unwrap(),
+                &zip,
+                ENTRY,
+                None,
+                None,
+                None,
+            )
+            .unwrap()
         };
         let failed = extract();
         let gone = failed.temp_dir().to_owned();
@@ -475,6 +490,7 @@ mod tests {
         let ext_root = dir.path().join("ext-tar");
         fs::create_dir(&ext_root).unwrap();
         let session = NestedTempDir::extract_in(
+            crate::i18n::Lang::En,
             prepare_in(&ext_root, 9).unwrap(),
             &tar_path,
             "./dir/note.txt",

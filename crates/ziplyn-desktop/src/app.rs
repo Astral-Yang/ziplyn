@@ -156,8 +156,8 @@ impl CreateLevel {
 
     pub fn options(lang: Lang) -> [(CreateLevel, &'static str); 4] {
         match lang {
-            Lang::En => Self::OPTIONS,
-            Lang::ZhCn => [
+            l if l != Lang::ZhCn => Self::OPTIONS.map(|(k, v)| (k, l.tr(v))),
+            _ => [
                 (CreateLevel::Default, "默认"),
                 (CreateLevel::Best, "极限压缩（体积最小）"),
                 (CreateLevel::Fast, "快速"),
@@ -1297,13 +1297,21 @@ impl ZiplynApp {
             crate::vault::VaultEvent::Updated { cleared, .. } => {
                 let cleared = *cleared;
                 if let Some(err) = self.vault.apply_event(ev) {
-                    self.push_toast(ToastKind::Error, err, None);
+                    self.push_toast(
+                        ToastKind::Error,
+                        self.lang.tr("Password vault error"),
+                        Some(err),
+                    );
                 }
                 self.prune_vault_ui_state(cleared);
             }
             crate::vault::VaultEvent::Reloaded { .. } => {
                 if let Some(err) = self.vault.apply_event(ev) {
-                    self.push_toast(ToastKind::Error, err, None);
+                    self.push_toast(
+                        ToastKind::Error,
+                        self.lang.tr("Password vault error"),
+                        Some(err),
+                    );
                 }
                 self.prune_vault_ui_state(false);
             }
@@ -1311,11 +1319,7 @@ impl ZiplynApp {
                 let _ = self.vault.apply_event(ev);
                 self.prune_vault_ui_state(true);
                 self.master_pw_ui.clear();
-                let msg = if zh {
-                    "密码本已锁定"
-                } else {
-                    "Password vault locked"
-                };
+                let msg = self.lang.pick("密码本已锁定", "Password vault locked");
                 self.push_toast(ToastKind::Info, msg, None);
             }
             crate::vault::VaultEvent::MasterPasswordOpFailed { message, .. } => {
@@ -1323,10 +1327,10 @@ impl ZiplynApp {
                     if zh {
                         "主密码不正确。".to_string()
                     } else {
-                        "Incorrect master password.".to_string()
+                        self.lang.tr("Incorrect master password.").to_string()
                     }
                 } else {
-                    message.clone()
+                    format!("{} · {message}", self.lang.tr("Password vault error"))
                 };
                 self.master_pw_ui.busy = false;
                 self.master_pw_ui.error = Some(localized.clone());
@@ -1339,7 +1343,11 @@ impl ZiplynApp {
                 load_error: None, ..
             } => {
                 if let Some(err) = self.vault.apply_event(ev) {
-                    self.push_toast(ToastKind::Error, err, None);
+                    self.push_toast(
+                        ToastKind::Error,
+                        self.lang.tr("Password vault error"),
+                        Some(err),
+                    );
                     if let Some(path) = self.vault.vault_path() {
                         // Pass `None` to force a disk reload (even if the vault file does not
                         // exist yet) so any optimistic local update rolls back cleanly.
@@ -1350,7 +1358,11 @@ impl ZiplynApp {
             }
             _ => {
                 if let Some(err) = self.vault.apply_event(ev) {
-                    self.push_toast(ToastKind::Error, err, None);
+                    self.push_toast(
+                        ToastKind::Error,
+                        self.lang.tr("Password vault error"),
+                        Some(err),
+                    );
                 }
             }
         }
@@ -1447,11 +1459,8 @@ impl ZiplynApp {
     }
 
     fn worker_unavailable_msg(&self) -> &'static str {
-        if self.lang == Lang::ZhCn {
-            "密码本后台线程不可用"
-        } else {
-            "Password vault worker unavailable"
-        }
+        self.lang
+            .pick("密码本后台线程不可用", "Password vault worker unavailable")
     }
 
     pub(crate) fn vault_add_saved_async(
@@ -1468,17 +1477,14 @@ impl ZiplynApp {
         };
         if self
             .vault_worker
-            .add_saved(path, secret.clone(), label.clone(), record_hit)
+            .add_saved(self.lang, path, secret.clone(), label.clone(), record_hit)
         {
             self.vault.apply_local_add_saved(&secret, label, record_hit);
         } else {
             self.push_toast(
                 ToastKind::Error,
-                if self.lang == Lang::ZhCn {
-                    "密码本后台线程不可用"
-                } else {
-                    "Password vault worker unavailable"
-                },
+                self.lang
+                    .pick("密码本后台线程不可用", "Password vault worker unavailable"),
                 None,
             );
         }
@@ -1517,11 +1523,8 @@ impl ZiplynApp {
         } else {
             self.push_toast(
                 ToastKind::Error,
-                if self.lang == Lang::ZhCn {
-                    "密码本后台线程不可用"
-                } else {
-                    "Password vault worker unavailable"
-                },
+                self.lang
+                    .pick("密码本后台线程不可用", "Password vault worker unavailable"),
                 None,
             );
         }
@@ -1794,11 +1797,12 @@ impl ZiplynApp {
                 format!("Tried {tried_count} candidate password(s); none unlocked this archive.")
             }
             (true, false, true) => "解压密码不正确，请重新输入。".to_string(),
-            (true, false, false) => "Incorrect password.".to_string(),
+            (true, false, false) => self.lang.tr("Incorrect password.").to_string(),
             (false, false, true) => "此压缩包已加密，请输入解压密码。".to_string(),
-            (false, false, false) => {
-                "This archive is encrypted — a password is required.".to_string()
-            }
+            (false, false, false) => self
+                .lang
+                .tr("This archive is encrypted — a password is required.")
+                .to_string(),
         };
         zeroize_clear(&mut self.password_input);
         self.password_label_input.clear();
@@ -2213,6 +2217,7 @@ impl ZiplynApp {
         let preview_session = std::sync::Arc::clone(&arc.preview_session);
         self.inline_preview_cancel = Some(std::sync::Arc::clone(&cancel));
         self.inline_preview_in_flight = true;
+        let lang = self.lang;
         let tx = self.inline_preview_tx.clone();
         let waker = self.runner.waker.clone();
         std::thread::spawn(move || {
@@ -2229,6 +2234,7 @@ impl ZiplynApp {
                     let mut hit: Option<(PreviewData, Zeroizing<String>)> = None;
                     for cand in clip_cands {
                         match crate::preview::load_preview_cancellable(
+                            lang,
                             &archive,
                             &raw_entry,
                             Some(cand.as_str().to_string()),
@@ -2265,12 +2271,15 @@ impl ZiplynApp {
                                 InlinePreviewOutcome::PasswordRequired
                             }
                             ziplark_core::Error::BadPassword => InlinePreviewOutcome::BadPassword,
-                            err => InlinePreviewOutcome::Error(err.to_string()),
+                            err => {
+                                InlinePreviewOutcome::Error(TaskError::from_core(err).message(lang))
+                            }
                         },
                     }
                 }
             } else {
                 let result = crate::preview::load_preview_cancellable(
+                    lang,
                     &archive,
                     &raw_entry,
                     password,
@@ -2290,7 +2299,9 @@ impl ZiplynApp {
                         InlinePreviewOutcome::PasswordRequired
                     }
                     Err(ziplark_core::Error::BadPassword) => InlinePreviewOutcome::BadPassword,
-                    Err(err) => InlinePreviewOutcome::Error(err.to_string()),
+                    Err(err) => {
+                        InlinePreviewOutcome::Error(TaskError::from_core(err).message(lang))
+                    }
                 }
             };
             let _ = tx.send((seq, outcome));
@@ -2391,11 +2402,7 @@ impl ZiplynApp {
                             self.inline_preview = None;
                         }
                         InlinePreviewOrigin::Open => {
-                            let title = if self.lang == Lang::ZhCn {
-                                "无法预览文件"
-                            } else {
-                                "Cannot preview file"
-                            };
+                            let title = self.lang.tr("Cannot preview file");
                             self.push_toast(ToastKind::Error, title, Some(msg));
                         }
                         InlinePreviewOrigin::Step {
@@ -2594,7 +2601,7 @@ impl ZiplynApp {
         self.active_task =
             Some(
                 self.runner
-                    .spawn_open_nested(parent_path, entry, password, encoding),
+                    .spawn_open_nested(self.lang, parent_path, entry, password, encoding),
             );
     }
 
@@ -2775,7 +2782,7 @@ impl ZiplynApp {
         self.prepare_password_plan(password.as_deref());
         self.active_task = Some(
             self.runner
-                .spawn_open_file(path, entry, size, password, encoding),
+                .spawn_open_file(self.lang, path, entry, size, password, encoding),
         );
     }
 
@@ -2904,6 +2911,7 @@ impl ZiplynApp {
             None
         };
         let req = CreateRequest {
+            lang: self.lang,
             separate: self.create.separate,
             conflict: self.create.conflict,
             output,
@@ -3055,9 +3063,9 @@ impl ZiplynApp {
                 (Lang::ZhCn, true) => {
                     format!("发现 Ziplyn {version}，可前往 Microsoft Store 更新")
                 }
-                (Lang::En, true) => format!("Ziplyn {version} is available in Microsoft Store"),
+                (_, true) => format!("Ziplyn {version} is available in Microsoft Store"),
                 (Lang::ZhCn, false) => format!("发现 Ziplyn {version}，可在设置中下载更新"),
-                (Lang::En, false) => format!("Ziplyn {version} is available in Settings"),
+                (_, false) => format!("Ziplyn {version} is available in Settings"),
             };
             self.push_toast(ToastKind::Info, message, None);
         }
@@ -3148,7 +3156,7 @@ impl ZiplynApp {
                         TaskError::PasswordRequired
                     };
                     let _ = kind;
-                    self.push_toast(ToastKind::Error, err.message(), None);
+                    self.push_toast(ToastKind::Error, err.message(self.lang), None);
                 }
             }
             TaskEvent::Opened {
@@ -3263,8 +3271,12 @@ impl ZiplynApp {
                                 }
                             }
                         }
-                        self.runner
-                            .spawn_source_delete(ctx.source, vols, ctx.delete_mode);
+                        self.runner.spawn_source_delete(
+                            ctx.source,
+                            vols,
+                            ctx.delete_mode,
+                            self.lang,
+                        );
                     }
                 }
 
@@ -3275,7 +3287,22 @@ impl ZiplynApp {
                         let _ = reveal_in_file_manager(&dir);
                     });
                 }
-                let mut summary = if report.failed.is_empty() {
+                let mut summary = if !matches!(self.lang, Lang::En | Lang::ZhCn) {
+                    let mut text = format!(
+                        "{} · {} ({})",
+                        self.lang.tr("Files extracted"),
+                        report.files_written,
+                        fmt_bytes(report.bytes_written)
+                    );
+                    if !report.failed.is_empty() {
+                        text.push_str(&format!(
+                            " · {} {}",
+                            self.lang.tr("Failed"),
+                            report.failed.len()
+                        ));
+                    }
+                    text
+                } else if report.failed.is_empty() {
                     if zh {
                         format!(
                             "已解压 {} 个文件（{}）",
@@ -3341,12 +3368,10 @@ impl ZiplynApp {
                     Some(report.dest.display().to_string()),
                 );
                 self.pending_notice = Some(DesktopNotice {
-                    title: if zh {
-                        "解压完成"
-                    } else {
-                        "Extraction complete"
-                    }
-                    .to_string(),
+                    title: self
+                        .lang
+                        .pick("解压完成", "Extraction complete")
+                        .to_string(),
                     body: format!("{summary} → {}", report.dest.display()),
                     reveal_path: Some(report.dest),
                 });
@@ -3360,6 +3385,8 @@ impl ZiplynApp {
                         ToastKind::Success,
                         if zh {
                             format!("完整性校验通过 — 已校验 {} 个条目", report.entries_tested)
+                        } else if self.lang != Lang::En {
+                            format!("{} · {}", self.lang.tr("Verified"), report.entries_tested)
                         } else {
                             format!("Integrity OK — {} entries verified", report.entries_tested)
                         },
@@ -3372,6 +3399,14 @@ impl ZiplynApp {
                             format!(
                                 "{} 个损坏条目，共校验 {} 个",
                                 report.bad_entries.len(),
+                                report.entries_tested
+                            )
+                        } else if self.lang != Lang::En {
+                            format!(
+                                "{} · {} / {} · {}",
+                                self.lang.tr("Failed"),
+                                report.bad_entries.len(),
+                                self.lang.tr("Verified"),
                                 report.entries_tested
                             )
                         } else {
@@ -3416,22 +3451,10 @@ impl ZiplynApp {
                 self.create.result = Some(batch);
                 let batch = self.create.result.as_ref().unwrap();
                 if batch.completed.len() != 1 || !batch.success() {
-                    let zh = self.lang == Lang::ZhCn;
-                    let (ok, skipped, errors) = (
-                        batch.completed.len(),
-                        batch.skipped.len(),
-                        batch.errors.len(),
-                    );
-                    let prefix = match (zh, batch.cancelled) {
-                        (true, true) => "已取消 · ",
-                        (false, true) => "Cancelled · ",
-                        _ => "",
-                    };
-                    let summary = if zh {
-                        format!("{prefix}成功 {ok}，跳过 {skipped}，失败 {errors}")
-                    } else {
-                        format!("{prefix}{ok} created, {skipped} skipped, {errors} failed")
-                    };
+                    let mut summary = batch.summary(self.lang);
+                    if batch.cancelled {
+                        summary = format!("{} · {summary}", self.lang.pick("已取消", "Cancelled"));
+                    }
                     self.last_output_path =
                         batch.completed.last().map(|report| report.output.clone());
                     let kind = if !batch.errors.is_empty() {
@@ -3459,7 +3482,7 @@ impl ZiplynApp {
                     if zh {
                         format!("（{} 个分卷）", report.volumes.len())
                     } else {
-                        format!(" ({} volumes)", report.volumes.len())
+                        format!(" ({} {})", report.volumes.len(), self.lang.s("lbl_volumes"))
                     }
                 } else {
                     String::new()
@@ -3476,8 +3499,10 @@ impl ZiplynApp {
                     )
                 } else {
                     format!(
-                        "Created {name} — {} entries, {} ({ratio}%){vol_note}",
+                        "{} {name} — {} {}, {} ({ratio}%){vol_note}",
+                        self.lang.tr("Created"),
                         report.entries_added,
+                        self.lang.s("lbl_entries"),
                         fmt_bytes(report.bytes_out),
                     )
                 };
@@ -3487,12 +3512,10 @@ impl ZiplynApp {
                     Some(target.display().to_string()),
                 );
                 self.pending_notice = Some(DesktopNotice {
-                    title: if zh {
-                        "压缩包已创建"
-                    } else {
-                        "Archive created"
-                    }
-                    .to_string(),
+                    title: self
+                        .lang
+                        .pick("压缩包已创建", "Archive created")
+                        .to_string(),
                     body: msg,
                     reveal_path: Some(target),
                 });
@@ -3500,7 +3523,7 @@ impl ZiplynApp {
             TaskEvent::Modified { id, summary } => {
                 self.clear_active_task(id);
                 self.commit_pending_save_password();
-                self.push_toast(ToastKind::Success, summary, None);
+                self.push_toast(ToastKind::Success, summary.message(self.lang), None);
                 // Reload archive listing so tree reflects the mutation.
                 if let Some(arc) = &self.archive {
                     let path = arc.info.path.clone();
@@ -3538,12 +3561,10 @@ impl ZiplynApp {
                     Some(report.output.display().to_string()),
                 );
                 self.pending_notice = Some(DesktopNotice {
-                    title: if zh {
-                        "格式转换完成"
-                    } else {
-                        "Conversion complete"
-                    }
-                    .to_string(),
+                    title: self
+                        .lang
+                        .pick("格式转换完成", "Conversion complete")
+                        .to_string(),
                     body: msg,
                     reveal_path: Some(report.output),
                 });
@@ -3695,6 +3716,7 @@ impl ZiplynApp {
                 // Intentionally never modifies `self.archive.password` and never gated
                 // by `matched_task_id` / `pending_save_password`.
                 crate::task::apply_nested_password_accepted(
+                    self.lang,
                     &mut self.vault,
                     &self.vault_worker,
                     self.preferences.password_save_mode,
@@ -3747,11 +3769,8 @@ impl ZiplynApp {
                     Err(err) => {
                         self.push_toast(
                             ToastKind::Error,
-                            if zh {
-                                "删除原压缩包失败"
-                            } else {
-                                "Failed to delete original archive"
-                            },
+                            self.lang
+                                .pick("删除原压缩包失败", "Failed to delete original archive"),
                             Some(err),
                         );
                     }
@@ -3934,14 +3953,14 @@ impl ZiplynApp {
                     );
                     return;
                 }
-                self.push_toast(ToastKind::Error, error.message(), None);
+                self.push_toast(ToastKind::Error, error.message(self.lang), None);
             }
-            TaskError::AlreadyExists(msg) if kind == TaskKind::Extract => {
+            err @ TaskError::AlreadyExists(_) if kind == TaskKind::Extract => {
+                let msg = err.message(self.lang);
                 if let Some(mut req) = self.last_extract_req.clone() {
                     if !req.overwrite {
                         req.overwrite = true;
-                        self.overwrite_prompt_msg =
-                            msg.trim_end_matches(" (use overwrite)").to_string();
+                        self.overwrite_prompt_msg = msg;
                         self.overwrite_retry = Some(req);
                         self.need_open_overwrite_dialog = true;
                         return;
@@ -3949,7 +3968,10 @@ impl ZiplynApp {
                 }
                 self.push_toast(ToastKind::Error, msg, None);
             }
-            TaskError::Salvageable(msg) if kind == TaskKind::Extract => {
+            err @ (TaskError::Corrupt(_) | TaskError::MissingVolume(_))
+                if kind == TaskKind::Extract =>
+            {
+                let msg = err.message(self.lang);
                 if let Some(mut req) = self.last_extract_req.clone() {
                     if !req.keep_broken {
                         req.keep_broken = true;
@@ -3963,7 +3985,7 @@ impl ZiplynApp {
                 self.push_toast(ToastKind::Error, msg, None);
             }
             other => {
-                self.push_toast(ToastKind::Error, other.message(), None);
+                self.push_toast(ToastKind::Error, other.message(self.lang), None);
             }
         }
     }
@@ -4091,11 +4113,13 @@ impl ZiplynApp {
                     entry: entry.clone(),
                     encoding: encoding.clone(),
                 });
-                self.active_task =
-                    Some(
-                        self.runner
-                            .spawn_open_nested(parent_path, entry, Some(pw), encoding),
-                    );
+                self.active_task = Some(self.runner.spawn_open_nested(
+                    self.lang,
+                    parent_path,
+                    entry,
+                    Some(pw),
+                    encoding,
+                ));
             }
             PasswordRetry::Extract(mut req) => {
                 req.password = Some(pw.clone());
@@ -4185,11 +4209,14 @@ impl ZiplynApp {
                     entry: entry.clone(),
                     encoding: encoding.clone(),
                 });
-                self.active_task =
-                    Some(
-                        self.runner
-                            .spawn_open_file(path, entry, size, Some(pw), encoding),
-                    );
+                self.active_task = Some(self.runner.spawn_open_file(
+                    self.lang,
+                    path,
+                    entry,
+                    size,
+                    Some(pw),
+                    encoding,
+                ));
             }
             PasswordRetry::InlinePreview { entry, .. } => {
                 self.request_inline_preview_open(entry);
@@ -4366,8 +4393,12 @@ impl ZiplynApp {
                 FileDialogOutcome::Unavailable => {
                     self.push_toast(
                         ToastKind::Error,
-                        "System file dialog unavailable",
-                        Some("Drag and drop an archive onto the window.".to_string()),
+                        self.lang.tr("System file dialog unavailable"),
+                        Some(
+                            self.lang
+                                .tr("Drag and drop an archive onto the window.")
+                                .to_string(),
+                        ),
                     );
                 }
                 FileDialogOutcome::Cancelled | _ => {}
@@ -4566,8 +4597,8 @@ impl App for ZiplynApp {
     fn ui(&mut self, ui: &mut Ui<'_>) {
         ui.set_zoom(self.preferences.density.zoom());
         ui.set_locale(match self.lang {
-            Lang::En => cpui::Locale::en(),
-            Lang::ZhCn => cpui::Locale::zh_cn(),
+            l if l != Lang::ZhCn && l != Lang::ZhTw => cpui::Locale::en(),
+            _ => cpui::Locale::zh_cn(),
         });
         self.process_task_events();
         self.poll_inline_preview();
@@ -5049,7 +5080,7 @@ mod tests {
         let mut a1 = make_app();
         a1.handle_task_event(TaskEvent::Modified {
             id: 1,
-            summary: "ok".into(),
+            summary: crate::task::Modification::Added(1),
         });
         assert_eq!(a1.vault.session_len(), 1);
         assert!(a1.pending_save_password.is_none());
@@ -5648,6 +5679,8 @@ mod tests {
 
         let mut app = ZiplynApp::new(None);
         app.set_lang(Lang::En);
+        // This scenario requires zero candidates, regardless of the system clipboard.
+        app.preferences.auto_try_clipboard_password = false;
         app.set_persistent_vault(PasswordVault::new_initializing());
         app.open_archive_path(arc);
         for _ in 0..400 {
@@ -5736,6 +5769,8 @@ mod tests {
         };
 
         let trigger_pending = |app: &mut ZiplynApp| {
+            // This scenario requires zero candidates, regardless of the system clipboard.
+            app.preferences.auto_try_clipboard_password = false;
             app.set_persistent_vault(PasswordVault::new_initializing());
             app.open_archive_path(arc.clone());
             for _ in 0..400 {

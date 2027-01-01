@@ -70,7 +70,12 @@ fn check_cancel(cancel: &AtomicBool) -> Result<()> {
     }
 }
 
-fn decode_image(bytes: &[u8], format: ImageFormat, cancel: &AtomicBool) -> Result<PreviewKind> {
+fn decode_image(
+    lang: crate::i18n::Lang,
+    bytes: &[u8],
+    format: ImageFormat,
+    cancel: &AtomicBool,
+) -> Result<PreviewKind> {
     let mut reader = ImageReader::with_format(std::io::Cursor::new(bytes), format);
     let mut limits = Limits::default();
     limits.max_image_width = Some(MAX_SIDE);
@@ -82,7 +87,7 @@ fn decode_image(bytes: &[u8], format: ImageFormat, cancel: &AtomicBool) -> Resul
     let (width, height) = decoder.dimensions();
     let pixels = u64::from(width) * u64::from(height);
     if width == 0 || height == 0 || pixels > MAX_PIXELS {
-        return Err(Error::other("Image exceeds preview dimensions"));
+        return Err(Error::other(lang.tr("Image exceeds preview dimensions")));
     }
     let decoded_bytes = decoder.total_bytes();
     let rgba8_bytes = pixels.saturating_mul(4);
@@ -93,7 +98,7 @@ fn decode_image(bytes: &[u8], format: ImageFormat, cancel: &AtomicBool) -> Resul
     };
     if decoded_bytes > MAX_DECODE_BYTES || peak_bytes > MAX_DECODE_BYTES {
         return Err(Error::other(
-            "Image exceeds the 128 MiB decoded memory limit",
+            lang.tr("Image exceeds the 128 MiB decoded memory limit"),
         ));
     }
     check_cancel(cancel)?;
@@ -102,7 +107,7 @@ fn decode_image(bytes: &[u8], format: ImageFormat, cancel: &AtomicBool) -> Resul
     let rgba = decoded.into_rgba8().into_raw();
     check_cancel(cancel)?;
     let bitmap = Bitmap::from_rgba(width, height, rgba)
-        .ok_or_else(|| Error::other("Invalid image dimensions"))?;
+        .ok_or_else(|| Error::other(lang.tr("Invalid image dimensions")))?;
     Ok(PreviewKind::Image {
         bitmap,
         width,
@@ -132,6 +137,7 @@ pub fn load_preview(
     encoding: Option<String>,
 ) -> Result<PreviewData> {
     load_preview_cancellable(
+        crate::i18n::Lang::En,
         archive,
         entry,
         password,
@@ -142,7 +148,9 @@ pub fn load_preview(
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn load_preview_cancellable(
+    lang: crate::i18n::Lang,
     archive: &Path,
     entry: &str,
     password: Option<String>,
@@ -176,9 +184,11 @@ pub(crate) fn load_preview_cancellable(
     check_cancel(cancel)?;
     let kind = if let Some(fmt) = img_fmt {
         if content.truncated {
-            return Err(Error::other("Image exceeds the 4 MiB preview limit"));
+            return Err(Error::other(
+                lang.tr("Image exceeds the 4 MiB preview limit"),
+            ));
         }
-        decode_image(&content.bytes, fmt, cancel)?
+        decode_image(lang, &content.bytes, fmt, cancel)?
     } else if !content.bytes.contains(&0) && std::str::from_utf8(&content.bytes).is_ok() {
         PreviewKind::Text(String::from_utf8_lossy(&content.bytes).into_owned())
     } else {
@@ -235,6 +245,7 @@ pub struct NestedTempDir {
 impl NestedTempDir {
     /// Extract `entry` from `archive` into a fresh temporary directory.
     pub fn extract_entry(
+        lang: crate::i18n::Lang,
         archive: &Path,
         entry: &str,
         password: Option<String>,
@@ -249,7 +260,7 @@ impl NestedTempDir {
             builder.permissions(std::fs::Permissions::from_mode(0o700));
         }
         let dir = builder.tempdir()?;
-        Self::extract_in(dir, archive, entry, password, encoding, progress)
+        Self::extract_in(lang, dir, archive, entry, password, encoding, progress)
     }
 
     pub(crate) fn retain(self) {
@@ -257,6 +268,7 @@ impl NestedTempDir {
     }
 
     pub(crate) fn extract_in(
+        lang: crate::i18n::Lang,
         dir: tempfile::TempDir,
         archive: &Path,
         entry: &str,
@@ -270,7 +282,7 @@ impl NestedTempDir {
             || rel.starts_with('/')
             || rel.split('/').any(|part| part == "..")
         {
-            return Err(Error::other("Invalid archive entry path"));
+            return Err(Error::other(lang.tr("Invalid archive entry path")));
         }
         let opts = ExtractOptions {
             password: password.filter(|p| !p.is_empty()),
@@ -284,10 +296,14 @@ impl NestedTempDir {
             limits: ExtractLimits::default(),
         };
         let report = core_extract(archive, &opts, progress)?;
+        let failed = || {
+            Error::other(format!(
+                "{} · {entry}",
+                lang.tr("Could not extract a single file")
+            ))
+        };
         if report.files_written != 1 {
-            return Err(Error::other(format!(
-                "Could not extract a single file: {entry}"
-            )));
+            return Err(failed());
         }
         let exact_path = dir.path().join(rel.trim_start_matches("./"));
         let extracted_file = if exact_path.symlink_metadata().is_ok() {
@@ -299,21 +315,15 @@ impl NestedTempDir {
             loop {
                 let mut children = std::fs::read_dir(&cur)?;
                 let Some(child) = children.next() else {
-                    return Err(Error::other(format!(
-                        "Could not extract a single file: {entry}"
-                    )));
+                    return Err(failed());
                 };
                 if children.next().is_some() {
-                    return Err(Error::other(format!(
-                        "Could not extract a single file: {entry}"
-                    )));
+                    return Err(failed());
                 }
                 cur = child?.path();
                 let meta = cur.symlink_metadata()?;
                 if meta.is_symlink() {
-                    return Err(Error::other(format!(
-                        "Could not extract a single file: {entry}"
-                    )));
+                    return Err(failed());
                 }
                 if meta.is_file() {
                     break cur;
@@ -326,9 +336,7 @@ impl NestedTempDir {
                 .starts_with(dir.path().canonicalize()?)
             || extracted_file.symlink_metadata()?.is_symlink()
         {
-            return Err(Error::other(format!(
-                "Could not extract a single file: {entry}"
-            )));
+            return Err(failed());
         }
 
         Ok(Self {
@@ -737,20 +745,20 @@ mod tests {
             let mut data = Cursor::new(Vec::new());
             rgb.write_to(&mut data, fmt).unwrap();
             assert!(matches!(
-                decode_image(data.get_ref(), fmt, &cancel).unwrap(),
+                decode_image(crate::i18n::Lang::En, data.get_ref(), fmt, &cancel).unwrap(),
                 PreviewKind::Image {
                     width: 7,
                     height: 3,
                     ..
                 }
             ));
-            assert!(decode_image(&[], fmt, &cancel).is_err());
+            assert!(decode_image(crate::i18n::Lang::En, &[], fmt, &cancel).is_err());
             if fmt == ImageFormat::Bmp {
                 let buf = data.get_mut();
                 for (w, h) in [(4097_i32, 4096_i32), (16385, 1)] {
                     buf[18..22].copy_from_slice(&w.to_le_bytes());
                     buf[22..26].copy_from_slice(&h.to_le_bytes());
-                    assert!(decode_image(buf, fmt, &cancel).is_err());
+                    assert!(decode_image(crate::i18n::Lang::En, buf, fmt, &cancel).is_err());
                 }
             }
         }
@@ -758,15 +766,21 @@ mod tests {
         let img16 = image::ImageBuffer::<image::Rgba<u16>, Vec<u16>>::new(4096, 4096);
         let mut png16 = Cursor::new(Vec::new());
         img16.write_to(&mut png16, ImageFormat::Png).unwrap();
-        let err = decode_image(png16.get_ref(), ImageFormat::Png, &cancel)
-            .unwrap_err()
-            .to_string();
+        let err = decode_image(
+            crate::i18n::Lang::En,
+            png16.get_ref(),
+            ImageFormat::Png,
+            &cancel,
+        )
+        .unwrap_err()
+        .to_string();
         assert!(err.contains("128 MiB"), "unexpected error: {err}");
         assert!(is_nested_archive_path("payload/installer.iso"));
         assert!(!is_image_entry("a.gif"));
         assert!(!is_image_entry("a.png.exe"));
         assert!(matches!(
             load_preview_cancellable(
+                crate::i18n::Lang::En,
                 Path::new("missing"),
                 "x.jpg",
                 None,
@@ -799,7 +813,9 @@ mod tests {
             writer.write_all(name.as_bytes()).unwrap();
         }
         writer.finish().unwrap();
-        let extract = |name| NestedTempDir::extract_entry(&zip, name, None, None, None);
+        let extract = |name| {
+            NestedTempDir::extract_entry(crate::i18n::Lang::En, &zip, name, None, None, None)
+        };
         let first = extract(entry).unwrap();
         let second = extract(entry).unwrap();
         assert_ne!(first.temp_dir(), second.temp_dir());
@@ -841,8 +857,15 @@ mod tests {
         }
 
         let temp_path = {
-            let session =
-                NestedTempDir::extract_entry(&outer, "nested/inner.zip", None, None, None).unwrap();
+            let session = NestedTempDir::extract_entry(
+                crate::i18n::Lang::En,
+                &outer,
+                "nested/inner.zip",
+                None,
+                None,
+                None,
+            )
+            .unwrap();
             assert!(session.file_path().is_file());
             session.temp_dir().to_path_buf()
         };

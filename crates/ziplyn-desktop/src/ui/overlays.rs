@@ -956,6 +956,14 @@ fn render_settings_sheet(app: &mut ZiplynApp, ui: &mut Ui<'_>) {
         (LangPreference::System, app.t("opt_sys")),
         (LangPreference::En, "English"),
         (LangPreference::ZhCn, "简体中文"),
+        (LangPreference::Ja, "日本語"),
+        (LangPreference::Ko, "한국어"),
+        (LangPreference::De, "Deutsch"),
+        (LangPreference::Fr, "Français"),
+        (LangPreference::Es, "Español"),
+        (LangPreference::PtBr, "Português (Brasil)"),
+        (LangPreference::Ru, "Русский"),
+        (LangPreference::ZhTw, "繁體中文"),
     ];
 
     let mut want_install_shell = false;
@@ -968,7 +976,7 @@ fn render_settings_sheet(app: &mut ZiplynApp, ui: &mut Ui<'_>) {
         .title(lbl_settings)
         .size(500)
         .children(|ui| {
-            let text = |cn, en| if zh { cn } else { en };
+            let lang=app.lang; let text = |cn, en| lang.pick(cn,en);
             let tabs = [
                 text("常规与外观", "General"),
                 text("解压", "Extraction"),
@@ -2280,13 +2288,7 @@ fn render_vault_encryption_settings(app: &mut ZiplynApp, ui: &mut Ui<'_>) {
         }
         VaultBackendStatus::Locked => app.t("vault_mode_master_locked").to_string(),
         VaultBackendStatus::Available(p) => p.label(zh).to_string(),
-        VaultBackendStatus::Unavailable(reason) => {
-            if zh {
-                format!("系统密钥不可用（{reason}）")
-            } else {
-                format!("OS key store unavailable ({reason})")
-            }
-        }
+        VaultBackendStatus::Unavailable(_) => app.lang.tr("OS key store unavailable").to_owned(),
     };
 
     let mut open_mode: Option<MasterPasswordDialogMode> = None;
@@ -2298,6 +2300,9 @@ fn render_vault_encryption_settings(app: &mut ZiplynApp, ui: &mut Ui<'_>) {
             ui.spacer();
             ui.badge(&status_text);
         });
+        if let VaultBackendStatus::Unavailable(reason) = app.vault.backend_status() {
+            ui.text(reason).muted().text_sm();
+        }
         ui.text(lbl_desc).muted().text_sm();
         if !app.vault.is_initializing() && has_path {
             ui.row().w_fill().gap(8).items_center().children(|ui| {
@@ -2632,14 +2637,7 @@ fn render_vault_dialog(app: &mut ZiplynApp, ui: &mut Ui<'_>) {
         }
         VaultBackendStatus::Locked => (false, app.t("vault_mode_master_locked").to_string()),
         VaultBackendStatus::Available(p) => (true, p.label(zh).to_string()),
-        VaultBackendStatus::Unavailable(reason) => (
-            false,
-            if zh {
-                format!("仅会话有效：{reason}")
-            } else {
-                format!("Session only: {reason}")
-            },
-        ),
+        VaultBackendStatus::Unavailable(_) => (false, app.lang.tr("Session only").to_owned()),
     };
     let load_error = app.vault.load_error().map(str::to_string);
     let has_vault_file = app.vault.vault_path().is_some_and(|p| p.exists());
@@ -2704,10 +2702,15 @@ fn render_vault_dialog(app: &mut ZiplynApp, ui: &mut Ui<'_>) {
                 }
             });
 
+            if let VaultBackendStatus::Unavailable(reason) = app.vault.backend_status() {
+                ui.text(reason).muted().text_sm();
+            }
             if let Some(err) = &load_error {
                 let danger = ui.theme().danger;
                 ui.column().w_fill().gap(6).children(|ui| {
-                    ui.text(err).text_sm().text_color(danger);
+                    ui.text(app.lang.tr("Password vault error"))
+                        .text_color(danger);
+                    ui.text(err).text_sm().muted();
                     if ui.button(lbl_reset_corrupt).outline().small().clicked() {
                         want_reset_corrupt = true;
                     }
@@ -3530,9 +3533,9 @@ fn render_external_request(app: &mut ZiplynApp, ui: &mut Ui<'_>) {
     let mut cancel = false;
     let title = match (risk, zh) {
         (true, true) => "打开有风险的文件？",
-        (true, false) => "Open a potentially unsafe file?",
+        (true, false) => app.lang.tr("Open a potentially unsafe file?"),
         (false, true) => "打开临时副本",
-        (false, false) => "Open temporary copy",
+        (false, false) => app.lang.tr("Open temporary copy"),
     };
     ui.dialog(DLG_EXTERNAL).title(title).children(|ui| {
         ui.column().w(400).gap(12).children(|ui| {
@@ -3546,20 +3549,20 @@ fn render_external_request(app: &mut ZiplynApp, ui: &mut Ui<'_>) {
             });
             if risk {
                 let ext = crate::platform::document_extension(entry);
-                let label = if zh {format!("真实扩展名：.{ext}")} else {format!("Actual extension: .{ext}")};
+                let label = if zh {format!("真实扩展名：.{ext}")} else {format!("{}: .{ext}",app.lang.tr("Actual extension"))};
                 ui.text(&label).font_semibold();
-                ui.text(if zh {"打开此文件可能运行程序或修改系统。仅在信任文件来源时继续。"} else {"Opening this file may run a program or change your system. Continue only if you trust its source."}).w_fill();
+                ui.text(app.lang.pick("打开此文件可能运行程序或修改系统。仅在信任文件来源时继续。", "Opening this file may run a program or change your system. Continue only if you trust its source.")).w_fill();
             }
-            ui.text(if zh {"修改不会写回压缩包，请另存到其他位置。"} else {"Changes will not be saved to the archive. Use Save As to keep a copy elsewhere."}).w_fill();
+            ui.text(app.lang.pick("修改不会写回压缩包，请另存到其他位置。", "Changes will not be saved to the archive. Use Save As to keep a copy elsewhere.")).w_fill();
             ui.row().w_fill().gap(8).children(|ui| {
                 ui.spacer();
                 let back = ui.button(app.t("btn_cancel")).outline().response();
                 ui.focus_on_open(&back);
                 cancel = back.clicked() || ui.key_pressed(cpui::Key::Escape);
                 accepted = if risk {
-                    ui.button(if zh {"仍然打开"} else {"Open anyway"}).danger().clicked()
+                    ui.button(app.lang.pick("仍然打开", "Open anyway")).danger().clicked()
                 } else {
-                    ui.button(if zh {"打开"} else {"Open"}).primary().clicked()
+                    ui.button(app.lang.pick("打开", "Open")).primary().clicked()
                 };
             });
         });
@@ -3811,17 +3814,12 @@ fn render_alert_dialogs(app: &mut ZiplynApp, ui: &mut Ui<'_>) {
     let zh = app.lang == Lang::ZhCn;
 
     // 1. Overwrite confirmation
-    let overwrite_msg = if zh {
-        format!(
-            "{}\n\n是否覆盖目标文件夹中已存在的文件？",
-            app.overwrite_prompt_msg
-        )
-    } else {
-        format!(
-            "{}\n\nReplace existing files in this destination folder?",
-            app.overwrite_prompt_msg
-        )
-    };
+    let overwrite_msg = format!(
+        "{}\n\n{}",
+        app.overwrite_prompt_msg,
+        app.lang
+            .tr("Replace existing files in this destination folder?")
+    );
     if ui
         .alert_dialog(DLG_OVERWRITE, ov_title)
         .description(overwrite_msg)
@@ -3837,17 +3835,12 @@ fn render_alert_dialogs(app: &mut ZiplynApp, ui: &mut Ui<'_>) {
     }
 
     // 2. Salvage damaged archive confirmation
-    let salvage_msg = if zh {
-        format!(
-            "{}\n\n是否提取可读文件并列出其余条目？",
-            app.salvage_prompt_msg
-        )
-    } else {
-        format!(
-            "{}\n\nExtract the files that are readable and list the rest?",
-            app.salvage_prompt_msg
-        )
-    };
+    let salvage_msg = format!(
+        "{}\n\n{}",
+        app.salvage_prompt_msg,
+        app.lang
+            .tr("Extract the files that are readable and list the rest?")
+    );
     if ui
         .alert_dialog(DLG_SALVAGE, sv_title)
         .description(salvage_msg)
@@ -4429,7 +4422,7 @@ mod association_tests {
     }
 
     #[test]
-    fn settings_general_language_dropdown_switches_all_three_options_and_persists() {
+    fn settings_general_language_dropdown_switches_all_options_and_persists() {
         use crate::i18n::LangPreference;
         use crate::preferences::Preferences;
 
@@ -4440,8 +4433,8 @@ mod association_tests {
         impl cpui::App for GeneralSettingsHost {
             fn ui(&mut self, ui: &mut Ui<'_>) {
                 ui.set_locale(match self.app.lang {
-                    Lang::En => cpui::Locale::en(),
-                    Lang::ZhCn => cpui::Locale::zh_cn(),
+                    l if l != Lang::ZhCn && l != Lang::ZhTw => cpui::Locale::en(),
+                    _ => cpui::Locale::zh_cn(),
                 });
                 if !self.opened {
                     self.opened = true;
@@ -4467,8 +4460,8 @@ mod association_tests {
                 let options = h.all(Role::ListBoxOption);
                 assert_eq!(
                     options.len(),
-                    3,
-                    "language dropdown must expose System / English / 简体中文"
+                    11,
+                    "language dropdown must expose System and all ten languages"
                 );
                 let opt = options
                     .into_iter()
@@ -4529,6 +4522,22 @@ mod association_tests {
         assert_eq!(h.app.app.lang(), Lang::En);
         assert!(h.find(Role::Label, "Language").is_some());
         persist_and_check(&h.app.app, "en");
+        let mut current = "English";
+        for (name, code, label) in [
+            ("日本語", "ja", "言語"),
+            ("한국어", "ko", "언어"),
+            ("Deutsch", "de", "Sprache"),
+            ("Français", "fr", "Langue"),
+            ("Español", "es", "Idioma"),
+            ("Português (Brasil)", "pt-BR", "Idioma"),
+            ("Русский", "ru", "Язык"),
+            ("繁體中文", "zh-TW", "介面語言"),
+        ] {
+            pick_lang_option(&mut h, current, name);
+            assert!(h.find(Role::Label, label).is_some(), "{name}");
+            persist_and_check(&h.app.app, code);
+            current = name;
+        }
     }
 
     #[test]
@@ -4642,9 +4651,15 @@ mod association_tests {
 
         // 2. Nested session: default dest uses outermost non-nested archive parent (never temp dir),
         // or empty when no non-nested parent exists; disables trash checkbox and forces delete_after = None.
-        let nested_with_outer =
-            crate::preview::NestedTempDir::extract_entry(&outer, "inner.zip", None, None, None)
-                .unwrap();
+        let nested_with_outer = crate::preview::NestedTempDir::extract_entry(
+            crate::i18n::Lang::En,
+            &outer,
+            "inner.zip",
+            None,
+            None,
+            None,
+        )
+        .unwrap();
         let nested_inner_path = nested_with_outer.file_path().to_path_buf();
         let mut nested_outer_app = ZiplynApp::default();
         nested_outer_app.set_lang(Lang::ZhCn);
@@ -4690,9 +4705,15 @@ mod association_tests {
             nested_inner_path.parent().unwrap()
         );
 
-        let nested_orphan =
-            crate::preview::NestedTempDir::extract_entry(&outer, "inner.zip", None, None, None)
-                .unwrap();
+        let nested_orphan = crate::preview::NestedTempDir::extract_entry(
+            crate::i18n::Lang::En,
+            &outer,
+            "inner.zip",
+            None,
+            None,
+            None,
+        )
+        .unwrap();
         let orphan_path = nested_orphan.file_path().to_path_buf();
         let mut orphan_app = ZiplynApp::default();
         orphan_app.set_lang(Lang::ZhCn);
@@ -4716,9 +4737,15 @@ mod association_tests {
         h_orphan.frame();
         assert!(h_orphan.app.app.extract_dialog.dest.is_empty());
 
-        let nested =
-            crate::preview::NestedTempDir::extract_entry(&outer, "inner.zip", None, None, None)
-                .unwrap();
+        let nested = crate::preview::NestedTempDir::extract_entry(
+            crate::i18n::Lang::En,
+            &outer,
+            "inner.zip",
+            None,
+            None,
+            None,
+        )
+        .unwrap();
         let mut nested_app = ZiplynApp::default();
         nested_app.set_lang(Lang::ZhCn);
         nested_app.extract_dialog.dest = out_dir.to_string_lossy().into_owned();

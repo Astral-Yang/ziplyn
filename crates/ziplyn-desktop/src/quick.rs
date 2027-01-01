@@ -124,19 +124,13 @@ pub fn run_with_delete(
         .map(PathBuf::from)
         .or_else(|| std::env::current_dir().ok())
         .unwrap_or_default();
-    let title = match (&mode, lang) {
-        (Mode::ExtractHere, Lang::En) => "Extract here (Smart)",
-        (Mode::Direct, Lang::En) => "Extract here",
-        (Mode::Direct, Lang::ZhCn) => "解压到此处",
-        (Mode::NamedFolder, Lang::En) => "Extract to archive folder",
-        (Mode::NamedFolder, Lang::ZhCn) => "解压到同名文件夹",
-        (Mode::Desktop, Lang::En) => "Extract to desktop",
-        (Mode::Desktop, Lang::ZhCn) => "解压到桌面",
-        (Mode::Chosen { .. } | Mode::ExtractTo { .. }, Lang::En) => "Extract to…",
-        (Mode::ExtractHere, Lang::ZhCn) => "智能解压",
-        (Mode::Chosen { .. } | Mode::ExtractTo { .. }, Lang::ZhCn) => "解压到…",
-        (Mode::Compress { .. }, Lang::En) => "Compression",
-        (Mode::Compress { .. }, Lang::ZhCn) => "压缩进度",
+    let title = match &mode {
+        Mode::ExtractHere => lang.pick("智能解压", "Extract here (Smart)"),
+        Mode::Direct => lang.pick("解压到此处", "Extract here"),
+        Mode::NamedFolder => lang.pick("解压到同名文件夹", "Extract to archive folder"),
+        Mode::Desktop => lang.pick("解压到桌面", "Extract to desktop"),
+        Mode::Chosen { .. } | Mode::ExtractTo { .. } => lang.pick("解压到…", "Extract to…"),
+        Mode::Compress { .. } => lang.pick("压缩进度", "Compression"),
     };
     let opts = window_options(format!("{title} — Ziplyn"))
         .min_size(470, 350)
@@ -273,6 +267,7 @@ fn collect_new_regular_files(path: &Path, out: &mut Vec<PathBuf>) {
 
 #[allow(clippy::too_many_arguments)]
 fn extract_explicit(
+    lang: Lang,
     archive: &Path,
     target: &Path,
     named: bool,
@@ -298,7 +293,7 @@ fn extract_explicit(
     let mut report = core::extract(archive, &opts, Some(progress))?;
     let entries = std::fs::read_dir(&out)?.collect::<std::io::Result<Vec<_>>>()?;
     if entries.is_empty() {
-        return Err(Error::other("No extractable content"));
+        return Err(Error::other(lang.tr("No extractable content")));
     }
     let (published_dest, produced_files) = if named {
         let stem = core::smart_stem(archive);
@@ -355,8 +350,9 @@ fn extract_explicit(
             let path = target.join(entry.file_name());
             if path.symlink_metadata().is_ok() {
                 return Err(Error::other(format!(
-                    "{} already exists. Choose another destination.",
-                    path.display()
+                    "{} · {}",
+                    path.display(),
+                    lang.tr("Already exists. Choose another destination.")
                 )));
             }
         }
@@ -420,11 +416,13 @@ fn execute(
     cancel: &AtomicBool,
     progress: core::ProgressFn<'_>,
 ) -> core::Result<PathBuf> {
-    execute_with_password(paths, mode, None, false, cancel, progress, None).map(|r| r.dest)
+    execute_with_password(Lang::En, paths, mode, None, false, cancel, progress, None)
+        .map(|r| r.dest)
 }
 
 #[allow(clippy::too_many_arguments)]
 fn execute_with_password(
+    lang: Lang,
     paths: &[PathBuf],
     mode: &Mode,
     password: Option<String>,
@@ -435,7 +433,7 @@ fn execute_with_password(
 ) -> core::Result<core::ExtractReport> {
     let first = paths
         .first()
-        .ok_or_else(|| Error::other("No input selected"))?;
+        .ok_or_else(|| Error::other(lang.tr("No input selected")))?;
     let source_parent = first
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
@@ -448,6 +446,7 @@ fn execute_with_password(
         }
         Mode::Direct | Mode::NamedFolder => {
             return extract_explicit(
+                lang,
                 first,
                 source_parent,
                 matches!(mode, Mode::NamedFolder),
@@ -460,6 +459,7 @@ fn execute_with_password(
         }
         Mode::Chosen { dest, named } => {
             return extract_explicit(
+                lang,
                 first,
                 dest,
                 *named,
@@ -671,6 +671,7 @@ impl Quick {
                 PathBuf::new()
             };
             let req = crate::task::CreateRequest {
+                lang: self.lang,
                 separate,
                 conflict: crate::compression::Conflict::Number,
                 output,
@@ -737,6 +738,7 @@ impl Quick {
                         waker.clone(),
                     );
                     execute_with_password(
+                        nested_cfg.lang,
                         &paths,
                         &mode,
                         pw,
@@ -746,7 +748,16 @@ impl Quick {
                         Some(&mut resolver),
                     )
                 } else {
-                    execute_with_password(&paths, &mode, pw, false, &cancel, &mut on_progress, None)
+                    execute_with_password(
+                        nested_cfg.lang,
+                        &paths,
+                        &mode,
+                        pw,
+                        false,
+                        &cancel,
+                        &mut on_progress,
+                        None,
+                    )
                 }
             });
             let event = match outcome {
@@ -763,9 +774,11 @@ impl Quick {
                     ) {
                         if let Some(src) = paths.first() {
                             let (_primary, vols) = core::volumes::archive_volume_files(src);
-                            if let Err(err) =
-                                crate::platform::delete_files_after_extract(&vols, delete_mode)
-                            {
+                            if let Err(err) = crate::platform::delete_files_after_extract(
+                                &vols,
+                                delete_mode,
+                                nested_cfg.lang,
+                            ) {
                                 source_delete_warning = Some(format!(
                                     "{} · {}",
                                     src.file_name().unwrap_or_default().to_string_lossy(),
@@ -824,6 +837,7 @@ impl Quick {
                         .apply_local_add_saved(&pw, label.clone(), !already_counted_task);
                     if let Some(path) = self.vault.vault_path() {
                         let _ = self.vault_worker.add_saved(
+                            self.lang,
                             path.to_path_buf(),
                             pw,
                             label,
@@ -916,6 +930,7 @@ impl Quick {
                                     self.vault.apply_local_add_saved(&secret.0, None, true);
                                     if let Some(path) = self.vault.vault_path() {
                                         let _ = self.vault_worker.add_saved(
+                                            self.lang,
                                             path.to_path_buf(),
                                             secret.0,
                                             None,
@@ -976,11 +991,12 @@ impl Quick {
                             )
                         }
                         (true, false, true) => "解压密码不正确，请重新输入。".into(),
-                        (true, false, false) => "Incorrect password.".into(),
+                        (true, false, false) => self.lang.tr("Incorrect password.").into(),
                         (false, false, true) => "此压缩包已加密，请输入解压密码。".into(),
-                        (false, false, false) => {
-                            "This archive is encrypted — a password is required.".into()
-                        }
+                        (false, false, false) => self
+                            .lang
+                            .tr("This archive is encrypted — a password is required.")
+                            .into(),
                     }
                 };
                 return;
@@ -1026,7 +1042,7 @@ impl Quick {
                     format!("{ok} created, {skip} skipped, {failed} failed")
                 };
                 self.finished = Some(if batch.cancelled {
-                    format!("{} · {summary}", if zh { "已取消" } else { "Cancelled" })
+                    format!("{} · {summary}", self.lang.pick("已取消", "Cancelled"))
                 } else {
                     summary
                 });
@@ -1082,6 +1098,7 @@ impl Quick {
                 ..
             } => {
                 crate::task::apply_nested_password_accepted(
+                    self.lang,
                     &mut self.vault,
                     &self.vault_worker,
                     self.options.settings.password_save_mode,
@@ -1118,23 +1135,14 @@ impl Quick {
                 self.output = Some(output);
                 if self.index + 1 >= self.paths.len() {
                     self.options.success = self.failures.is_empty() && !was_cancelling;
-                    self.finished = Some(
-                        if zh {
-                            "已完成 · 100%"
-                        } else {
-                            "Completed · 100%"
-                        }
-                        .into(),
-                    );
+                    self.finished =
+                        Some(self.lang.pick("已完成 · 100%", "Completed · 100%").into());
                 } else if was_cancelling {
                     cancelled = true;
                     self.finished = Some(
-                        if zh {
-                            "已停止后续任务"
-                        } else {
-                            "Remaining jobs cancelled"
-                        }
-                        .into(),
+                        self.lang
+                            .pick("已停止后续任务", "Remaining jobs cancelled")
+                            .into(),
                     );
                 } else {
                     self.index += 1;
@@ -1158,15 +1166,12 @@ impl Quick {
                     self.cleanup_warnings
                         .push(format!("{} · {warning}", name.to_string_lossy()));
                     self.finished = Some(
-                        if zh {
-                            "已取消（部分文件未清理）"
-                        } else {
-                            "Cancelled (cleanup incomplete)"
-                        }
-                        .into(),
+                        self.lang
+                            .pick("已取消（部分文件未清理）", "Cancelled (cleanup incomplete)")
+                            .into(),
                     );
                 } else {
-                    self.finished = Some(if zh { "已取消" } else { "Cancelled" }.into());
+                    self.finished = Some(self.lang.pick("已取消", "Cancelled").into());
                 }
             }
             TaskEvent::Failed { error, .. } => {
@@ -1177,12 +1182,15 @@ impl Quick {
                     .get(self.index)
                     .and_then(|p| p.file_name())
                     .unwrap_or_default();
-                self.failures
-                    .push(format!("{} · {}", name.to_string_lossy(), error.message()));
+                self.failures.push(format!(
+                    "{} · {}",
+                    name.to_string_lossy(),
+                    error.message(self.lang)
+                ));
                 if self.index + 1 >= self.paths.len()
                     || self.active.as_ref().is_some_and(|t| t.cancelling)
                 {
-                    self.finished = Some(if zh { "失败" } else { "Failed" }.into());
+                    self.finished = Some(self.lang.pick("失败", "Failed").into());
                 } else {
                     self.index += 1;
                 }
@@ -1192,7 +1200,7 @@ impl Quick {
         if !cancelled && self.finished.is_some() && !self.failures.is_empty() {
             self.finished = Some(format!(
                 "{} · {}",
-                if zh { "失败" } else { "Failed" },
+                self.lang.pick("失败", "Failed"),
                 self.failures.len()
             ));
             self.output = None;
@@ -1243,13 +1251,15 @@ impl Quick {
             crate::vault::VaultEvent::Updated { cleared, .. } => {
                 let cleared = *cleared;
                 if let Some(err) = self.vault.apply_event(ev) {
-                    self.cleanup_warnings.push(err);
+                    self.cleanup_warnings
+                        .push(format!("{} · {err}", self.lang.tr("Password vault error")));
                 }
                 self.prune_picker_state(cleared);
             }
             crate::vault::VaultEvent::Reloaded { .. } => {
                 if let Some(err) = self.vault.apply_event(ev) {
-                    self.cleanup_warnings.push(err);
+                    self.cleanup_warnings
+                        .push(format!("{} · {err}", self.lang.tr("Password vault error")));
                 }
                 self.prune_picker_state(false);
             }
@@ -1263,10 +1273,10 @@ impl Quick {
                     if zh {
                         "主密码不正确。".to_string()
                     } else {
-                        "Incorrect master password.".to_string()
+                        self.lang.tr("Incorrect master password.").to_string()
                     }
                 } else {
-                    message.clone()
+                    format!("{} · {message}", self.lang.tr("Password vault error"))
                 };
                 self.pw_state.vault_unlock_busy = false;
                 self.pw_state.vault_unlock_error = Some(localized);
@@ -1276,7 +1286,8 @@ impl Quick {
                 load_error: None, ..
             } => {
                 if let Some(err) = self.vault.apply_event(ev) {
-                    self.cleanup_warnings.push(err);
+                    self.cleanup_warnings
+                        .push(format!("{} · {err}", self.lang.tr("Password vault error")));
                     if let Some(path) = self.vault.vault_path() {
                         self.vault_worker
                             .reload_if_changed(path.to_path_buf(), None);
@@ -1285,7 +1296,8 @@ impl Quick {
             }
             _ => {
                 if let Some(err) = self.vault.apply_event(ev) {
-                    self.cleanup_warnings.push(err);
+                    self.cleanup_warnings
+                        .push(format!("{} · {err}", self.lang.tr("Password vault error")));
                 }
             }
         }
@@ -1381,8 +1393,8 @@ impl App for Quick {
         ui.set_zoom(self.options.settings.density.zoom());
         let zh = self.lang == Lang::ZhCn;
         ui.set_locale(match self.lang {
-            Lang::En => cpui::Locale::en(),
-            Lang::ZhCn => cpui::Locale::zh_cn(),
+            l if l != Lang::ZhCn && l != Lang::ZhTw => cpui::Locale::en(),
+            _ => cpui::Locale::zh_cn(),
         });
 
         if let Some(outcome) = ui.file_dialog_outcome(FILE_DLG_EXTRACT_TO) {
@@ -1434,35 +1446,23 @@ impl App for Quick {
                 .unwrap_or_default()
                 .to_string_lossy();
             if self.options.confirm_rx.is_some() {
-                ui.text(if zh {
-                    "正在检查目标目录…"
-                } else {
-                    "Checking destination…"
-                });
+                ui.text(self.lang.pick("正在检查目标目录…", "Checking destination…"));
             } else if self.mode.waiting_for_dest() && self.finished.is_none() {
                 ui.text(short_path(&name, 48)).muted().text_sm();
                 ui.row().w_fill().gap(8).children(|ui| {
                     ui.text_input(&mut self.options.input).w_fill();
                     want_pick_folder = ui
-                        .button(if zh { "浏览…" } else { "Browse…" })
+                        .button(self.lang.pick("浏览…", "Browse…"))
                         .outline()
                         .clicked();
                 });
                 ui.checkbox(
                     &mut self.options.settings.create_archive_folder,
-                    if zh {
-                        "创建压缩包同名文件夹"
-                    } else {
-                        "Create archive folder"
-                    },
+                    self.lang.pick("创建压缩包同名文件夹", "Create archive folder"),
                 );
                 ui.checkbox(
                     &mut self.options.settings.open_after_extract,
-                    if zh {
-                        "解压完成后打开文件夹"
-                    } else {
-                        "Open folder after extraction"
-                    },
+                    self.lang.pick("解压完成后打开文件夹", "Open folder after extraction"),
                 );
                 let mut preview = PathBuf::from(&self.options.input);
                 if self.options.settings.create_archive_folder {
@@ -1499,7 +1499,7 @@ impl App for Quick {
                 ui.spacer();
                 ui.row().gap(8).children(|ui| {
                     confirm = ui
-                        .button(if zh { "解压" } else { "Extract" })
+                        .button(self.lang.pick("解压", "Extract"))
                         .primary()
                         .clicked();
                     if ui.button(self.lang.s("btn_cancel")).outline().clicked() {
@@ -1702,11 +1702,7 @@ impl App for Quick {
                         && ui
                             .button(if self.pw_state.pending_nested_reply.is_some() {
                                 self.lang.s("btn_skip_nested")
-                            } else if zh {
-                                "跳过此包"
-                            } else {
-                                "Skip"
-                            })
+                            } else { self.lang.pick("跳过此包", "Skip") })
                             .outline()
                             .small()
                             .clicked()
@@ -1787,11 +1783,7 @@ impl App for Quick {
                     let before = self.options.settings.auto_close_progress;
                     ui.checkbox(
                         &mut self.options.settings.auto_close_progress,
-                        if zh {
-                            "成功后自动关闭进度窗口"
-                        } else {
-                            "Close progress window on success"
-                        },
+                        self.lang.pick("成功后自动关闭进度窗口", "Close progress window on success"),
                     );
                     preferences_changed = before != self.options.settings.auto_close_progress;
                     if t.cancelling {
@@ -1862,11 +1854,7 @@ impl App for Quick {
                     }
                 });
             } else {
-                ui.text(if zh {
-                    "正在准备…"
-                } else {
-                    "Preparing…"
-                })
+                ui.text(self.lang.pick("正在准备…", "Preparing…"))
                 .muted()
                 .text_sm();
             }
@@ -1891,12 +1879,9 @@ impl App for Quick {
                 if !self.vault_worker.unlock_master_password(path, pw) {
                     self.pw_state.vault_unlock_busy = false;
                     self.pw_state.vault_unlock_error = Some(
-                        if zh {
-                            "密码本后台线程不可用"
-                        } else {
-                            "Password vault worker unavailable"
-                        }
-                        .to_string(),
+                        self.lang
+                            .pick("密码本后台线程不可用", "Password vault worker unavailable")
+                            .to_string(),
                     );
                 }
             }
@@ -2065,7 +2050,7 @@ impl App for Quick {
                     self.pw_state.batch_once_pw = None;
                     self.finished = Some(format!(
                         "{} · {}",
-                        if zh { "失败" } else { "Failed" },
+                        self.lang.pick("失败", "Failed"),
                         self.failures.len()
                     ));
                     self.output = None;
@@ -2092,7 +2077,7 @@ impl App for Quick {
                 self.pw_state.batch_once_pw = None;
                 self.pw_state.matched_task_id = None;
                 self.dialog_cancelled = true;
-                self.finished = Some(if zh { "已取消" } else { "Cancelled" }.into());
+                self.finished = Some(self.lang.pick("已取消", "Cancelled").into());
             }
         }
         if confirm {
@@ -3431,6 +3416,7 @@ mod tests {
 
         let cancel = AtomicBool::new(false);
         let rep = execute_with_password(
+            Lang::En,
             &[outer_zip],
             &Mode::Direct,
             None,

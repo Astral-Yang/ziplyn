@@ -349,7 +349,10 @@ fn move_stage_into_dest(
                     report.failed.push(msg);
                     return Ok(());
                 }
-                return Err(Error::other(msg));
+                return Err(Error::AlreadyExists {
+                    path: dst.to_owned(),
+                    hint: false,
+                });
             }
             if let Ok(existing_md) = fs::symlink_metadata(dst) {
                 if existing_md.is_dir() && !is_symlink_or_reparse(&existing_md) {
@@ -375,7 +378,10 @@ fn preflight_stage_conflicts(src: &Path, dst: &Path) -> Result<()> {
     if meta.is_dir() && !is_symlink_or_reparse(&meta) {
         if let Ok(dst_md) = fs::symlink_metadata(dst) {
             if !dst_md.is_dir() || is_symlink_or_reparse(&dst_md) {
-                return Err(Error::other(format!("{} already exists", dst.display())));
+                return Err(Error::AlreadyExists {
+                    path: dst.to_owned(),
+                    hint: false,
+                });
             }
             let mut entries: Vec<_> = fs::read_dir(src)?.collect::<std::io::Result<Vec<_>>>()?;
             entries.sort_by_key(|e| e.file_name());
@@ -386,7 +392,10 @@ fn preflight_stage_conflicts(src: &Path, dst: &Path) -> Result<()> {
         return Ok(());
     }
     if fs::symlink_metadata(dst).is_ok() {
-        return Err(Error::other(format!("{} already exists", dst.display())));
+        return Err(Error::AlreadyExists {
+            path: dst.to_owned(),
+            hint: false,
+        });
     }
     Ok(())
 }

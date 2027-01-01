@@ -1,7 +1,8 @@
-//! Minimal bilingual UI copy table (English / Simplified Chinese) with
-//! zero runtime allocation overhead.
-
-use ziplark_core::locale::{self, SystemLocale};
+//! Desktop translations and language preferences.
+mod catalog;
+#[cfg(windows)]
+use ziplark_core::locale;
+use ziplark_core::locale::SystemLocale;
 
 /// Supported desktop UI languages.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
@@ -9,6 +10,14 @@ pub enum Lang {
     #[default]
     En,
     ZhCn,
+    Ja,
+    Ko,
+    De,
+    Fr,
+    Es,
+    PtBr,
+    Ru,
+    ZhTw,
 }
 
 impl From<SystemLocale> for Lang {
@@ -30,6 +39,14 @@ pub enum LangPreference {
     System,
     En,
     ZhCn,
+    Ja,
+    Ko,
+    De,
+    Fr,
+    Es,
+    PtBr,
+    Ru,
+    ZhTw,
 }
 
 impl LangPreference {
@@ -38,6 +55,14 @@ impl LangPreference {
         match self {
             Self::System => Lang::detect_system(),
             Self::En => Lang::En,
+            Self::Ja => Lang::Ja,
+            Self::Ko => Lang::Ko,
+            Self::De => Lang::De,
+            Self::Fr => Lang::Fr,
+            Self::Es => Lang::Es,
+            Self::PtBr => Lang::PtBr,
+            Self::Ru => Lang::Ru,
+            Self::ZhTw => Lang::ZhTw,
             Self::ZhCn => Lang::ZhCn,
         }
     }
@@ -47,8 +72,8 @@ impl LangPreference {
     pub fn override_zh(self) -> Option<bool> {
         match self {
             Self::System => None,
-            Self::En => Some(false),
-            Self::ZhCn => Some(true),
+            Self::ZhCn | Self::ZhTw => Some(true),
+            _ => Some(false),
         }
     }
 
@@ -56,12 +81,28 @@ impl LangPreference {
         match self {
             Self::System => "system",
             Self::En => "en",
+            Self::Ja => "ja",
+            Self::Ko => "ko",
+            Self::De => "de",
+            Self::Fr => "fr",
+            Self::Es => "es",
+            Self::PtBr => "pt-BR",
+            Self::Ru => "ru",
+            Self::ZhTw => "zh-TW",
             Self::ZhCn => "zh-CN",
         }
     }
 
     pub fn from_pref_str(value: Option<&str>) -> Self {
         match value {
+            Some("ja") => Self::Ja,
+            Some("ko") => Self::Ko,
+            Some("de") => Self::De,
+            Some("fr") => Self::Fr,
+            Some("es") => Self::Es,
+            Some("pt-BR") => Self::PtBr,
+            Some("ru") => Self::Ru,
+            Some("zh-TW") => Self::ZhTw,
             Some("zh-CN") => Self::ZhCn,
             Some("en") => Self::En,
             _ => Self::System,
@@ -73,6 +114,14 @@ impl From<Lang> for LangPreference {
     fn from(lang: Lang) -> Self {
         match lang {
             Lang::En => Self::En,
+            Lang::Ja => Self::Ja,
+            Lang::Ko => Self::Ko,
+            Lang::De => Self::De,
+            Lang::Fr => Self::Fr,
+            Lang::Es => Self::Es,
+            Lang::PtBr => Self::PtBr,
+            Lang::Ru => Self::Ru,
+            Lang::ZhTw => Self::ZhTw,
             Lang::ZhCn => Self::ZhCn,
         }
     }
@@ -93,49 +142,104 @@ fn detect_macos_preferred_languages() -> Vec<String> {
 }
 
 impl Lang {
-    /// Pick a default UI language based on OS/environment locale (falls back to English).
-    pub fn detect_system() -> Self {
-        #[cfg(target_os = "windows")]
-        {
-            Lang::from(locale::detect_windows_locale())
-        }
-        #[cfg(target_os = "macos")]
-        {
-            let preferred = detect_macos_preferred_languages();
-            if !preferred.is_empty() {
-                locale::match_preferred_languages(&preferred)
-                    .map(Lang::from)
-                    .unwrap_or(Lang::En)
-            } else {
-                locale::from_posix_env(|key| std::env::var(key).ok())
-                    .map(Lang::from)
-                    .unwrap_or(Lang::En)
+    fn parse(tag: &str) -> Option<Self> {
+        let tag = tag
+            .trim()
+            .split(['.', '@'])
+            .next()?
+            .replace('_', "-")
+            .to_ascii_lowercase();
+        match tag.split('-').next()? {
+            "zh" if tag
+                .split('-')
+                .any(|s| matches!(s, "hant" | "tw" | "hk" | "mo")) =>
+            {
+                Some(Self::ZhTw)
             }
-        }
-        #[cfg(not(any(target_os = "windows", target_os = "macos")))]
-        {
-            locale::from_posix_env(|key| std::env::var(key).ok())
-                .map(Lang::from)
-                .unwrap_or(Lang::En)
+            "zh" => Some(Self::ZhCn),
+            "en" | "c" | "posix" => Some(Self::En),
+            "ja" => Some(Self::Ja),
+            "ko" => Some(Self::Ko),
+            "fr" => Some(Self::Fr),
+            "de" => Some(Self::De),
+            "es" => Some(Self::Es),
+            "pt" => Some(Self::PtBr),
+            "ru" => Some(Self::Ru),
+            _ => None,
         }
     }
-
+    pub fn detect_system() -> Self {
+        #[cfg(windows)]
+        {
+            let tags = locale::detect_windows_preferred_languages();
+            if tags.is_empty() {
+                return locale::detect_windows_locale().into();
+            }
+            tags.iter().find_map(|s| Self::parse(s)).unwrap_or_default()
+        }
+        #[cfg(not(windows))]
+        {
+            #[cfg(target_os = "macos")]
+            {
+                let tags = detect_macos_preferred_languages();
+                if !tags.is_empty() {
+                    return tags.iter().find_map(|s| Self::parse(s)).unwrap_or_default();
+                }
+            }
+            let env = |k: &str| std::env::var(k).ok().filter(|v| !v.trim().is_empty());
+            let effective = ["LC_ALL", "LC_MESSAGES", "LANG"]
+                .into_iter()
+                .find_map(env)
+                .unwrap_or_default();
+            if matches!(effective.split('.').next(), Some("C" | "POSIX")) {
+                return Self::En;
+            }
+            env("LANGUAGE")
+                .unwrap_or(effective)
+                .split(':')
+                .find_map(Self::parse)
+                .unwrap_or_default()
+        }
+    }
     pub fn s(self, key: &'static str) -> &'static str {
-        match self {
-            Lang::En => en(key),
-            Lang::ZhCn => zh_cn(key),
+        match (self, key) {
+            (Self::ZhCn, "btn_install") => "启用菜单",
+            (Self::ZhCn, "btn_uninstall") => "移除菜单",
+            (Self::ZhCn, "dlg_remove_confirm") => "删除",
+            (Self::ZhTw, "btn_install") => "啟用選單",
+            (Self::ZhTw, "btn_uninstall") => "移除選單",
+            (Self::ZhTw, "dlg_remove_confirm") => "刪除",
+            _ => self.tr(en(key)),
+        }
+    }
+    pub fn tr(self, en: &'static str) -> &'static str {
+        catalog::lookup(self, en).unwrap_or(en)
+    }
+    pub fn pick(self, cn: &'static str, en: &'static str) -> &'static str {
+        if self == Self::ZhCn {
+            cn
+        } else {
+            self.tr(en)
         }
     }
 }
 
-fn en(key: &'static str) -> &'static str {
-    match key {
+// Keep the key list and the translation coverage test in sync.
+macro_rules! strings {
+    ($($key:literal => $source:literal,)*) => {
+        fn en(key: &'static str) -> &'static str {
+            match key { $($key => $source,)* _ => key }
+        }
+        #[cfg(test)]
+        const SOURCES: &[&str] = &[$($source,)*];
+    };
+}
+
+strings! {
         "mode_browse" => "Browse",
         "mode_create" => "Create",
         "btn_open" => "Open…",
         "btn_new_window" => "New window",
-        "btn_stage_drag" => "Prepare drag",
-        "btn_drag_out" => "Drag out",
         "btn_extract" => "Extract…",
         "btn_extract_here" => "Extract here (Smart)",
         "btn_extract_sel" => "Extract selected…",
@@ -191,7 +295,6 @@ fn en(key: &'static str) -> &'static str {
         "lbl_appearance" => "Appearance",
         "lbl_language" => "Language",
         "lbl_shell" => "System Context Menu",
-        "lbl_safety" => "Safety Limits",
         "dlg_vault" => "Password Vault",
         "vault_desc" => "Session passwords stay in memory only; saved passwords are encrypted locally using your OS key store.",
         "vault_empty" => "No passwords stored yet.",
@@ -213,7 +316,6 @@ fn en(key: &'static str) -> &'static str {
         "vault_mode_desc" => "Defaults to OS key protection (DPAPI / Keychain / Secret Service). Switch to Master Password for auto-restoring drives or portable cross-PC use.",
         "vault_mode_master_unlocked" => "Master Password (unlocked)",
         "vault_mode_master_locked" => "Master Password (locked)",
-        "vault_mode_os_default" => "System key protection",
         "vault_enable_master" => "Enable Master Password…",
         "vault_enable_master_short" => "Master password…",
         "vault_change_master" => "Change Master Password…",
@@ -270,7 +372,6 @@ fn en(key: &'static str) -> &'static str {
         "pw_mode_session" => "Remember for this session",
         "pw_mode_permanent" => "Save permanently (encrypted)",
         "ph_pw_label" => "Optional label (e.g. Assets)",
-        "dlg_preview" => "Quick Preview",
         "panel_comment" => "Comment",
         "tip_toggle_comment" => "Archive comment",
         "dlg_grep" => "Search Inside Archive",
@@ -278,7 +379,6 @@ fn en(key: &'static str) -> &'static str {
         "dlg_hash" => "Checksums",
         "dlg_rename" => "Rename Entry",
         "dlg_password" => "Password Required",
-        "pw_remember_session" => "Remember for this session (memory only)",
         "status_ready" => "Ready",
         "status_files" => "files",
         "status_staged" => "staged",
@@ -305,7 +405,6 @@ fn en(key: &'static str) -> &'static str {
         "grep_hint" => "Enter a pattern to search text inside files without extracting.",
         "grep_empty" => "No matching lines found.",
         "diff_identical" => "Archives are identical",
-        "btn_add" => "Add",
         "vault_show_pw" => "Show password",
         "vault_hide_pw" => "Hide password",
         "vault_edit_label" => "Edit label",
@@ -315,10 +414,6 @@ fn en(key: &'static str) -> &'static str {
         "opt_sys" => "System",
         "opt_light" => "Light",
         "opt_dark" => "Dark",
-        "safety_total" => "Max extract size",
-        "safety_file" => "Max single file",
-        "safety_entries" => "Max entries",
-        "safety_note" => "Zip Slip, symlinks, Windows reparse points, and reserved device names are blocked in ziplark-core.",
         "dlg_overwrite_title" => "Some files already exist",
         "dlg_overwrite_confirm" => "Replace",
         "dlg_salvage_title" => "Archive is damaged or incomplete",
@@ -355,246 +450,60 @@ fn en(key: &'static str) -> &'static str {
         "fdlg_add_files" => "Add files to archive",
         "fdlg_add_folder" => "Add folder to archive",
         "fdlg_save_archive" => "Save archive as…",
-        _ => key,
-    }
-}
-
-fn zh_cn(key: &'static str) -> &'static str {
-    match key {
-        "mode_browse" => "浏览",
-        "mode_create" => "创建",
-        "btn_open" => "打开…",
-        "btn_new_window" => "新建窗口",
-        "btn_stage_drag" => "准备拖出",
-        "btn_drag_out" => "拖出文件",
-        "btn_extract" => "解压…",
-        "btn_extract_here" => "智能解压",
-        "btn_extract_sel" => "解压选中…",
-        "btn_actions" => "更多",
-        "btn_close" => "关闭",
-        "btn_cancel" => "取消",
-        "btn_stopping" => "正在停止…",
-        "btn_parent" => "返回上层",
-        "btn_verify" => "校验完整性",
-        "btn_grep" => "归档全文搜索…",
-        "btn_diff" => "对比其他压缩包…",
-        "btn_hash" => "文件校验和…",
-        "btn_convert" => "转换格式…",
-        "btn_add_files" => "添加文件…",
-        "btn_add_folder" => "添加文件夹…",
-        "btn_rename" => "重命名…",
-        "btn_remove" => "删除选中",
-        "btn_clear" => "清空",
-        "btn_copy" => "复制",
-        "btn_create_archive" => "创建压缩包…",
-        "btn_unlock" => "解锁",
-        "btn_reveal" => "打开目录",
-        "btn_install" => "启用菜单",
-        "btn_uninstall" => "移除菜单",
-        "empty_title" => "拖入压缩包即可打开",
-        "empty_subtitle" => "轻快简洁的压缩与归档体验",
-        "empty_cta" => "选择压缩包…",
-        "empty_create_cta" => "新建压缩包",
-        "sidebar_all" => "全部文件",
-        "sidebar_folders" => "目录导航",
-        "sidebar_summary" => "归档概览",
-        "filter_placeholder" => "过滤条目（如 *.rs, docs/）…",
-        "col_name" => "名称",
-        "col_modified" => "修改时间",
-        "col_size" => "大小",
-        "create_title" => "待打包文件与目录",
-        "create_drop_hint" => "拖放文件或文件夹到窗口即可添加",
-        "create_settings" => "压缩参数",
-        "lbl_format" => "归档格式",
-        "lbl_level" => "压缩等级",
-        "lbl_split" => "分卷切分",
-        "split_custom" => "自定义…",
-        "split_ph" => "例如 50、1.5、500M",
-        "split_err_empty" => "请输入分卷大小。",
-        "split_err_invalid" => "请输入有效数值（例如 50、1.5 或 500M）。",
-        "split_err_positive" => "分卷大小必须大于 0。",
-        "split_err_too_small" => "分卷大小不能小于 64 KB。",
-        "split_err_too_large" => "分卷大小超出支持范围。",
-        "lbl_password" => "加密密码 (ZIP / 7z)",
-        "lbl_repeat_pw" => "确认密码",
-        "pw_mismatch" => "两次输入的密码不一致。",
-        "dlg_settings" => "设置",
-        "lbl_appearance" => "外观主题",
-        "lbl_language" => "界面语言",
-        "lbl_shell" => "系统右键菜单",
-        "lbl_safety" => "安全资源上限",
-        "dlg_vault" => "密码本",
-        "vault_desc" => "会话密码仅存内存；永久密码通过系统密钥保护加密保存在本地文件中。",
-        "vault_empty" => "暂无密码。",
-        "vault_saved_title" => "已保存（本地加密）",
-        "vault_session_title" => "当前会话（内存）",
-        "vault_add_session" => "添加到会话",
-        "vault_add_saved" => "永久保存",
-        "vault_clear_session" => "清空会话",
-        "vault_clear_saved" => "清空已保存",
-        "vault_clear_saved_title" => "清空所有已保存密码？",
-        "vault_clear_saved_desc" => "此操作将永久删除本地加密密码本中的所有密码。",
-        "vault_locate_file" => "定位文件",
-        "vault_reset_corrupt" => "备份并重置",
-        "vault_pin" => "固定在顶部",
-        "vault_unpin" => "取消固定",
-        "vault_promote" => "永久保存",
-        "vault_clipboard_label" => "剪贴板",
-        "vault_mode_title" => "密码本加密方式",
-        "vault_mode_desc" => "默认使用系统密钥保护（DPAPI / 钥匙串 / Secret Service）。面向 C 盘自动还原或跨设备便携用户，可切换为主密码加密模式。",
-        "vault_mode_master_unlocked" => "主密码加密（已解锁）",
-        "vault_mode_master_locked" => "主密码加密（已锁定）",
-        "vault_mode_os_default" => "系统密钥保护",
-        "vault_enable_master" => "切换为主密码加密…",
-        "vault_enable_master_short" => "主密码…",
-        "vault_change_master" => "修改主密码…",
-        "vault_disable_master" => "切回系统密钥保护…",
-        "vault_lock" => "锁定",
-        "vault_unlock_btn" => "解锁密码本",
-        "vault_unlocking" => "正在解锁…",
-        "vault_working" => "正在处理…",
-        "vault_locked_desc" => "此密码本已启用主密码加密，请输入主密码以解锁已保存的密码。",
-        "vault_locked_hint" => "密码本已锁定，解锁后可填充或尝试已保存密码。",
-        "vault_forgot_reset" => "忘记主密码？重置…",
-        "vault_reset_title" => "重置密码本？",
-        "vault_reset_desc" => "当前密码本文件将自动备份为 passwords.vault.bak-… 并重建为空的默认密码本。没有主密码无法恢复原有密码。",
-        "vault_reset_confirm" => "备份并重置",
-        "vault_ph_master_current" => "当前主密码",
-        "vault_ph_master_new" => "新主密码（至少 4 位）",
-        "vault_ph_master_confirm" => "确认新主密码",
-        "vault_ph_master_unlock" => "输入主密码",
-        "vault_master_enable_title" => "启用主密码加密",
-        "vault_master_enable_desc" => "使用 PBKDF2-HMAC-SHA256（60 万次迭代）+ AES-256-CTR/HMAC-SHA256 重新加密密码本。主密码绝不落盘，忘记后只能重置。",
-        "vault_master_unlock_title" => "解锁密码本",
-        "vault_master_change_title" => "修改主密码",
-        "vault_master_change_desc" => "验证当前主密码并设置新主密码，系统将重新生成随机盐值并重新加密。",
-        "vault_master_disable_title" => "切回系统密钥保护",
-        "vault_master_disable_desc" => "验证当前主密码后，使用当前系统密钥保护重新加密密码本。",
-        "vault_master_enable_confirm" => "启用",
-        "vault_master_change_confirm" => "更新主密码",
-        "vault_master_disable_confirm" => "切回",
-        "vault_master_os_unavailable" => "当前环境不支持系统密钥保护，无法切回。",
-        "btn_manual_pw" => "手动输入",
-        "btn_try_saved" => "用已保存密码尝试",
-        "btn_try_clipboard" => "尝试剪贴板",
-        "pw_clipboard_empty" => "剪贴板为空或不包含有效的单行密码。",
-        "pw_clipboard_failed" => "剪贴板内容未能解锁此压缩包。",
-        "settings_auto_try_clipboard" => "遇到加密压缩包时自动尝试剪贴板内容",
-        "settings_auto_try_clipboard_desc" => "仅在确认压缩包加密后读取纯文本单行剪贴板内容，无密码压缩包不会读取剪贴板。",
-        "settings_password_save_mode" => "密码保存行为",
-        "settings_password_save_mode_desc" => "与密码弹窗内的选择实时联动并记忆上一次选择。",
-        "pw_pick_saved" => "或选择已保存的密码…",
-        "pw_using_saved" => "已从密码本选择，点击解锁直接尝试。",
-        "pw_mode_once" => "仅本次使用",
-        "pw_mode_session" => "记住到当前会话",
-        "pw_mode_permanent" => "永久保存（本地加密）",
-        "ph_pw_label" => "备注（可选，如素材库）",
-        "dlg_preview" => "快速预览",
-        "panel_comment" => "注释",
-        "tip_toggle_comment" => "归档注释",
-        "dlg_grep" => "归档全文搜索",
-        "dlg_diff" => "归档差异对比",
-        "dlg_hash" => "文件校验和清单",
-        "dlg_rename" => "重命名条目",
-        "dlg_password" => "需要密码",
-        "pw_remember_session" => "仅在本次会话记住（纯内存）",
-        "status_ready" => "就绪",
-        "status_files" => "个文件",
-        "status_staged" => "项待打包",
-        "lbl_selected" => "已选中",
-        "lbl_entries" => "个条目",
-        "lbl_on_disk" => "占用空间",
-        "lbl_volumes" => "个分卷",
-        "badge_encrypted" => "已加密",
-        "badge_solid" => "固实",
-        "badge_recovery" => "恢复记录",
-        "tip_toggle_sidebar" => "切换目录侧栏",
-        "tip_grep_now" => "搜索压缩包内文本内容",
-        "tip_drag_archive" => "拖到文件夹解压，点击回根目录",
-        "btn_extract_readable" => "提取可读文件…",
-        "btn_extract_file" => "单独提取…",
-        "ph_pw_optional" => "可选 AES-256 密码",
-        "ph_pw_repeat" => "再次输入密码",
-        "ph_pw_enter" => "输入解压密码",
-        "ph_vault_add" => "添加会话密码…",
-        "ph_grep" => "搜索压缩包内文本内容…",
-        "ph_rename" => "输入新路径",
-        "lbl_ignore_case" => "忽略大小写",
-        "btn_search" => "搜索",
-        "grep_hint" => "输入关键词，无需解压即可搜索归档内文本内容。",
-        "grep_empty" => "未找到匹配行。",
-        "diff_identical" => "两个归档内容完全一致",
-        "btn_add" => "添加",
-        "vault_show_pw" => "显示密码",
-        "vault_hide_pw" => "隐藏密码",
-        "vault_edit_label" => "修改备注",
-        "btn_save" => "保存",
-        "lbl_enabled" => "已启用",
-        "lbl_off" => "未启用",
-        "opt_sys" => "跟随系统",
-        "opt_light" => "浅色",
-        "opt_dark" => "深色",
-        "safety_total" => "单次解压上限",
-        "safety_file" => "单文件上限",
-        "safety_entries" => "最大条目数",
-        "safety_note" => {
-            "已在 ziplark-core 引擎层拦截 Zip Slip、符号链接逃逸、Windows 重解析点与保留设备名。"
-        }
-        "dlg_overwrite_title" => "目标文件已存在",
-        "dlg_overwrite_confirm" => "覆盖替换",
-        "dlg_salvage_title" => "压缩包损坏或不完整",
-        "dlg_salvage_confirm" => "提取可读文件",
-        "dlg_remove_title" => "删除选中条目？",
-        "dlg_remove_confirm" => "删除",
-        "dlg_add_dropped_title" => "将拖入文件添加到当前压缩包？",
-        "win_minimize" => "最小化",
-        "win_maximize" => "最大化",
-        "win_restore" => "还原",
-        "win_close" => "关闭窗口",
-        "btn_rename_confirm" => "重命名",
-        "tip_remove" => "移除",
-        "tip_expand_collapse" => "展开 / 折叠",
-        "tip_copy_files" => "复制选中项到剪贴板 (Ctrl+C)",
-        "empty_filter" => "没有匹配当前过滤条件的条目。",
-        "empty_folder" => "此文件夹为空。",
-        "toast_copied" => "已复制到剪贴板",
-        "toast_files_copied_one" => "已复制 1 项到剪贴板，可在文件管理器中粘贴",
-        "toast_files_copied_many" => "已复制 {n} 项到剪贴板，可在文件管理器中粘贴",
-        "toast_files_copy_failed" => "复制文件到剪贴板失败",
-        "toast_checksums_copied" => "校验和已复制到剪贴板",
-        "toast_drag_exported" => "已拖出导出文件",
-        "toast_drag_failed" => "拖出导出失败",
-        "toast_prefs_failed" => "无法保存偏好设置",
-        "settings_recursive_extract" => "自动递归解压嵌套压缩包",
-        "settings_recursive_extract_desc" => "自动解压新解出的纯归档文件（.zip、.7z、.rar、.tar.*，最多 5 层），成功后再删除内层包；不会拆开 .docx、.jar、.apk 等文档或安装包。",
-        "dlg_extract" => "解压选项",
-        "lbl_extract_dest" => "目标文件夹",
-        "btn_browse" => "浏览…",
-        "btn_start_extract" => "开始解压",
-        "extract_smart_opt" => "智能解压（避免文件散落）",
-        "extract_open_after_opt" => "解压完成后打开文件夹",
-        "extract_delete_trash_opt" => "解压完成后将原压缩包移至回收站",
-        "extract_delete_trash_nested_hint" => "嵌套临时会话不支持删除原压缩包。",
-        "extract_delete_trash_hint" => "仅在完整解压且无错误后移至回收站；本次勾选不会被记住。",
-        "btn_skip_nested" => "跳过此内层包",
-        "filter_archives" => "压缩包",
-        "fdlg_open_archive" => "打开压缩包",
-        "fdlg_extract_to" => "选择解压目标文件夹…",
-        "fdlg_extract_sel" => "选择选中条目的解压目录…",
-        "fdlg_extract_readable" => "选择可读文件的提取目录…",
-        "fdlg_extract_file" => "选择文件提取目录…",
-        "fdlg_diff_choose" => "选择要对比的压缩包",
-        "fdlg_convert_save" => "转换压缩包保存为…",
-        "fdlg_add_files" => "选择要添加的文件",
-        "fdlg_add_folder" => "选择要添加的文件夹",
-        "fdlg_save_archive" => "保存压缩包为…",
-        _ => key,
-    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn desktop_locales_round_trip_and_preserve_placeholders() {
+        for (tag, lang) in [
+            ("en-US", Lang::En),
+            ("zh-Hans", Lang::ZhCn),
+            ("zh-Hant-HK", Lang::ZhTw),
+            ("ja_JP.UTF-8", Lang::Ja),
+            ("ko-KR", Lang::Ko),
+            ("de-DE", Lang::De),
+            ("fr-FR", Lang::Fr),
+            ("es-MX", Lang::Es),
+            ("pt_BR", Lang::PtBr),
+            ("ru-RU", Lang::Ru),
+        ] {
+            assert_eq!(Lang::parse(tag), Some(lang));
+            let pref = LangPreference::from(lang);
+            assert_eq!(
+                LangPreference::from_pref_str(Some(pref.as_str())).resolve(),
+                lang
+            );
+            assert_ne!(lang.s("btn_open"), "btn_open");
+            assert_eq!(
+                lang.tr("Copied {n} items to clipboard — paste in your file manager")
+                    .matches("{n}")
+                    .count(),
+                1
+            );
+            assert_eq!(lang.s("unknown_key"), "unknown_key");
+            if lang != Lang::En {
+                for &source in SOURCES {
+                    let translated = catalog::lookup(lang, source)
+                        .unwrap_or_else(|| panic!("missing {lang:?}: {source}"));
+                    assert!(!translated.is_empty());
+                    assert_eq!(
+                        source.matches("{n}").count(),
+                        translated.matches("{n}").count()
+                    );
+                }
+                assert_ne!(lang.s("btn_open"), "Open…");
+                assert_ne!(lang.tr("Incorrect password."), "Incorrect password.");
+            }
+        }
+        assert_eq!(Lang::parse("zh_TW.UTF-8"), Some(Lang::ZhTw));
+        assert_eq!(Lang::parse("zh-HK"), Some(Lang::ZhTw));
+        assert_eq!(Lang::parse("xx"), None);
+        assert_eq!(Lang::ZhCn.s("dlg_remove_confirm"), "删除");
+        assert_eq!(Lang::ZhTw.s("btn_uninstall"), "移除選單");
+    }
 
     #[test]
     fn maps_shared_system_locale_and_preference_strings() {

@@ -613,10 +613,10 @@ pub fn prepare_leaf(path: &Path, overwrite: bool) -> Result<()> {
     match std::fs::symlink_metadata(path) {
         Ok(md) => {
             if !overwrite {
-                return Err(Error::other(format!(
-                    "{} already exists (use overwrite)",
-                    path.display()
-                )));
+                return Err(Error::AlreadyExists {
+                    path: path.to_owned(),
+                    hint: true,
+                });
             }
             if is_symlink_or_reparse(&md) {
                 std::fs::remove_file(path)?;
@@ -1849,7 +1849,19 @@ mod tests {
             ))
         })
         .unwrap_err();
-        assert!(err.to_string().contains("already exists"));
+        assert!(matches!(&err,Error::AlreadyExists{path,hint:true} if path==&link4));
+        assert_eq!(
+            err.to_string(),
+            format!("{} already exists (use overwrite)", link4.display())
+        );
+        assert_eq!(
+            Error::AlreadyExists {
+                path: link4.clone(),
+                hint: false
+            }
+            .to_string(),
+            format!("{} already exists", link4.display())
+        );
         assert_eq!(std::fs::read(&link4).unwrap(), b"original");
 
         // 5. Error 1314 with overwrite = true replaces existing file content.

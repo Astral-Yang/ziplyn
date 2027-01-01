@@ -1191,7 +1191,7 @@ mod tests {
         // while keeping LangPreference::System active on Window::MAIN.
         let simulated_lang = match Lang::detect_system() {
             Lang::En => Lang::ZhCn,
-            Lang::ZhCn => Lang::En,
+            _ => Lang::En,
         };
         desktop
             .window_app_mut(Window::MAIN)

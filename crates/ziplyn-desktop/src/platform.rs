@@ -728,6 +728,7 @@ pub fn can_delete_source_after_extract(
 pub fn delete_files_after_extract(
     paths: &[std::path::PathBuf],
     mode: crate::preferences::PostExtractDelete,
+    lang: crate::i18n::Lang,
 ) -> Result<(), String> {
     use crate::preferences::PostExtractDelete;
     match mode {
@@ -756,13 +757,13 @@ pub fn delete_files_after_extract(
             if existing.is_empty() {
                 return Ok(());
             }
-            move_to_trash(&existing)
+            move_to_trash(&existing, lang)
         }
     }
 }
 
 #[cfg(target_os = "windows")]
-fn move_to_trash(paths: &[std::path::PathBuf]) -> Result<(), String> {
+fn move_to_trash(paths: &[std::path::PathBuf], _lang: crate::i18n::Lang) -> Result<(), String> {
     use std::os::windows::ffi::OsStrExt;
     use windows_sys::Win32::UI::Shell::{
         SHFileOperationW, FOF_ALLOWUNDO, FOF_NOCONFIRMATION, FOF_NOERRORUI, FOF_SILENT, FO_DELETE,
@@ -804,13 +805,13 @@ fn move_to_trash(paths: &[std::path::PathBuf]) -> Result<(), String> {
         return Err(format!("SHFileOperationW failed with code {ret}"));
     }
     if op.fAnyOperationsAborted != 0 {
-        return Err("Move to Recycle Bin was aborted".to_string());
+        return Err(_lang.tr("Move to Recycle Bin was aborted").to_string());
     }
     Ok(())
 }
 
 #[cfg(target_os = "macos")]
-fn move_to_trash(paths: &[std::path::PathBuf]) -> Result<(), String> {
+fn move_to_trash(paths: &[std::path::PathBuf], _lang: crate::i18n::Lang) -> Result<(), String> {
     use objc2::rc::autoreleasepool;
     use objc2::runtime::AnyObject;
     use objc2::{class, msg_send};
@@ -898,7 +899,7 @@ fn run_command_status_bounded(
 }
 
 #[cfg(not(any(target_os = "windows", target_os = "macos")))]
-fn move_to_trash(paths: &[std::path::PathBuf]) -> Result<(), String> {
+fn move_to_trash(paths: &[std::path::PathBuf], _lang: crate::i18n::Lang) -> Result<(), String> {
     use std::ffi::OsStr;
 
     let mut errors = Vec::new();
@@ -1301,13 +1302,18 @@ mod tests {
         let single = dir.path().join("a.zip");
         std::fs::write(&single, b"1").unwrap();
 
-        super::delete_files_after_extract(std::slice::from_ref(&single), PostExtractDelete::None)
-            .unwrap();
+        super::delete_files_after_extract(
+            std::slice::from_ref(&single),
+            PostExtractDelete::None,
+            crate::i18n::Lang::En,
+        )
+        .unwrap();
         assert!(single.exists());
 
         super::delete_files_after_extract(
             std::slice::from_ref(&single),
             PostExtractDelete::Permanent,
+            crate::i18n::Lang::En,
         )
         .unwrap();
         assert!(!single.exists());
@@ -1318,7 +1324,12 @@ mod tests {
         std::fs::write(&v2, b"2").unwrap();
         let (_primary, vols) = ziplark_core::archive_volume_files(&v2);
         assert_eq!(vols.len(), 2);
-        super::delete_files_after_extract(&vols, PostExtractDelete::Permanent).unwrap();
+        super::delete_files_after_extract(
+            &vols,
+            PostExtractDelete::Permanent,
+            crate::i18n::Lang::En,
+        )
+        .unwrap();
         assert!(!v1.exists() && !v2.exists());
     }
 }

@@ -548,6 +548,7 @@ enum WorkerCmd {
         last_stamp: Option<FileStamp>,
     },
     AddSaved {
+        lang: crate::i18n::Lang,
         path: PathBuf,
         secret: Zeroizing<String>,
         label: Option<String>,
@@ -834,6 +835,7 @@ impl VaultWorker {
                         }
                     }
                     WorkerCmd::AddSaved {
+                        lang,
                         path,
                         secret,
                         label,
@@ -841,7 +843,7 @@ impl VaultWorker {
                     } => {
                         let res = (|| -> Result<SavedState, String> {
                             let clean_label = normalize_label(label);
-                            validate_password(&secret)?;
+                            validate_password_in(&secret, lang)?;
                             let now = unix_now();
                             let (payload, stamp) = mutate_locked_with_key(&path, &key_ref, |p| {
                                 if let Some(existing) =
@@ -858,7 +860,8 @@ impl VaultWorker {
                                 } else {
                                     if p.entries.len() >= MAX_SAVED_ENTRIES {
                                         return Err(format!(
-                                            "Maximum of {MAX_SAVED_ENTRIES} saved passwords reached."
+                                            "{} · {MAX_SAVED_ENTRIES}",
+                                            lang.tr("Saved password limit reached")
                                         ));
                                     }
                                     let id = p.next_id.max(1);
@@ -1170,12 +1173,14 @@ impl VaultWorker {
 
     pub fn add_saved(
         &self,
+        lang: crate::i18n::Lang,
         path: PathBuf,
         secret: Zeroizing<String>,
         label: Option<String>,
         record_hit: bool,
     ) -> bool {
         self.send(WorkerCmd::AddSaved {
+            lang,
             path,
             secret,
             label,
@@ -1956,12 +1961,16 @@ impl PasswordVault {
 }
 
 fn validate_password(pw: &str) -> Result<(), String> {
+    validate_password_in(pw, crate::i18n::Lang::En)
+}
+fn validate_password_in(pw: &str, lang: crate::i18n::Lang) -> Result<(), String> {
     if pw.is_empty() {
-        return Err("Password cannot be empty.".to_string());
+        return Err(lang.tr("Password cannot be empty.").to_string());
     }
     if pw.chars().count() > MAX_PASSWORD_CHARS {
         return Err(format!(
-            "Password exceeds maximum length of {MAX_PASSWORD_CHARS} characters."
+            "{} · {MAX_PASSWORD_CHARS}",
+            lang.tr("Maximum password length exceeded")
         ));
     }
     Ok(())
@@ -4283,6 +4292,7 @@ mod tests {
         };
 
         assert!(worker.add_saved(
+            crate::i18n::Lang::En,
             path.clone(),
             Zeroizing::new("pw-alpha".to_string()),
             Some("Init".into()),

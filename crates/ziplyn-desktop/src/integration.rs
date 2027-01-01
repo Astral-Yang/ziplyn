@@ -110,7 +110,7 @@ fn sync_shell_menu_lang_locked(pref: LangPreference, lang: Lang) {
         if let Some((prefs, target)) =
             crate::menu::plan_lang_sync(existing, installed, pref.override_zh())
         {
-            let _ = prefs.save(target, lang == Lang::ZhCn, packaged);
+            let _ = prefs.save(target, matches!(lang, Lang::ZhCn | Lang::ZhTw), packaged);
         }
     }
     #[cfg(any(target_os = "macos", target_os = "linux"))]
@@ -119,7 +119,7 @@ fn sync_shell_menu_lang_locked(pref: LangPreference, lang: Lang) {
         if !(cfg!(target_os = "macos") && crate::platform::is_sandboxed())
             && shell::status().is_ok_and(|s| s.installed)
         {
-            let _ = shell::install_localized(lang == Lang::ZhCn);
+            let _ = shell::install_localized(matches!(lang, Lang::ZhCn | Lang::ZhTw));
         }
     }
     #[cfg(not(any(windows, target_os = "macos", target_os = "linux")))]
@@ -349,7 +349,7 @@ impl Integration {
                     #[cfg(windows)]
                     Action::ApplyMenu(prefs) => {
                         let _menu_guard = lock_shell_menu();
-                        let zh = lang == Lang::ZhCn;
+                        let zh = matches!(lang, Lang::ZhCn | Lang::ZhTw);
                         let lang_override = lang_pref.override_zh();
                         let prev = (!result.packaged)
                             .then(|| crate::menu::MenuPreferences::read(false).ok())
@@ -382,7 +382,7 @@ impl Integration {
                     }
                     Action::Install => {
                         let _menu_guard = lock_shell_menu();
-                        let res = shell::install_localized(lang == Lang::ZhCn);
+                        let res = shell::install_localized(matches!(lang, Lang::ZhCn | Lang::ZhTw));
                         #[cfg(windows)]
                         if res.is_ok() {
                             if let Ok(existing) =
@@ -393,7 +393,11 @@ impl Integration {
                                     true,
                                     lang_pref.override_zh(),
                                 ) {
-                                    let _ = prefs.save(target, lang == Lang::ZhCn, result.packaged);
+                                    let _ = prefs.save(
+                                        target,
+                                        matches!(lang, Lang::ZhCn | Lang::ZhTw),
+                                        result.packaged,
+                                    );
                                 }
                             }
                         }

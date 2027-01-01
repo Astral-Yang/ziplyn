@@ -41,6 +41,9 @@ pub enum Error {
     #[error("this multi-volume archive is incomplete — {} is missing", .0.display())]
     MissingVolume(PathBuf),
 
+    #[error("{} already exists{}", path.display(), if *.hint { " (use overwrite)" } else { "" })]
+    AlreadyExists { path: PathBuf, hint: bool },
+
     #[error("{0}")]
     Other(String),
 }

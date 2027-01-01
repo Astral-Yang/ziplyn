@@ -383,39 +383,25 @@ impl TaskKind {
     }
 
     pub fn label(self, lang: crate::i18n::Lang) -> &'static str {
-        match (self, lang) {
-            (TaskKind::Open, crate::i18n::Lang::En) => "Opening archive…",
-            (TaskKind::OpenNested, crate::i18n::Lang::En) => "Opening nested archive…",
-            (TaskKind::Extract, crate::i18n::Lang::En) => "Extracting…",
-            (TaskKind::ExtractHere, crate::i18n::Lang::En) => "Extracting here…",
-            (TaskKind::Verify, crate::i18n::Lang::En) => "Verifying integrity…",
-            (TaskKind::Create, crate::i18n::Lang::En) => "Creating archive…",
-            (TaskKind::Add, crate::i18n::Lang::En) => "Adding files…",
-            (TaskKind::Remove, crate::i18n::Lang::En) => "Removing entries…",
-            (TaskKind::Rename, crate::i18n::Lang::En) => "Renaming entry…",
-            (TaskKind::Convert, crate::i18n::Lang::En) => "Converting archive…",
-            (TaskKind::Grep, crate::i18n::Lang::En) => "Searching contents…",
-            (TaskKind::Diff, crate::i18n::Lang::En) => "Comparing archives…",
-            (TaskKind::Hash, crate::i18n::Lang::En) => "Computing checksums…",
-            (TaskKind::OpenFile, crate::i18n::Lang::En) => "Opening file…",
-            (TaskKind::OpenFile, crate::i18n::Lang::ZhCn) => "正在打开文件…",
-            (TaskKind::StageDragOut, crate::i18n::Lang::En) => "Preparing files for drag-out…",
-            (TaskKind::CopyToClipboard, crate::i18n::Lang::En) => "Copying to clipboard…",
-            (TaskKind::Open, crate::i18n::Lang::ZhCn) => "正在打开压缩包…",
-            (TaskKind::OpenNested, crate::i18n::Lang::ZhCn) => "正在打开嵌套压缩包…",
-            (TaskKind::Extract, crate::i18n::Lang::ZhCn) => "正在解压…",
-            (TaskKind::ExtractHere, crate::i18n::Lang::ZhCn) => "正在智能解压…",
-            (TaskKind::Verify, crate::i18n::Lang::ZhCn) => "正在校验完整性…",
-            (TaskKind::Create, crate::i18n::Lang::ZhCn) => "正在创建压缩包…",
-            (TaskKind::Add, crate::i18n::Lang::ZhCn) => "正在添加文件…",
-            (TaskKind::Remove, crate::i18n::Lang::ZhCn) => "正在删除条目…",
-            (TaskKind::Rename, crate::i18n::Lang::ZhCn) => "正在重命名条目…",
-            (TaskKind::Convert, crate::i18n::Lang::ZhCn) => "正在转换格式…",
-            (TaskKind::Grep, crate::i18n::Lang::ZhCn) => "正在全文搜索…",
-            (TaskKind::Diff, crate::i18n::Lang::ZhCn) => "正在对比压缩包…",
-            (TaskKind::Hash, crate::i18n::Lang::ZhCn) => "正在计算校验和…",
-            (TaskKind::StageDragOut, crate::i18n::Lang::ZhCn) => "正在准备拖出文件…",
-            (TaskKind::CopyToClipboard, crate::i18n::Lang::ZhCn) => "正在复制到剪贴板…",
+        match self {
+            TaskKind::Open => lang.pick("正在打开压缩包…", "Opening archive…"),
+            TaskKind::OpenNested => lang.pick("正在打开嵌套压缩包…", "Opening nested archive…"),
+            TaskKind::Extract => lang.pick("正在解压…", "Extracting…"),
+            TaskKind::ExtractHere => lang.pick("正在智能解压…", "Extracting here…"),
+            TaskKind::Verify => lang.pick("正在校验完整性…", "Verifying integrity…"),
+            TaskKind::Create => lang.pick("正在创建压缩包…", "Creating archive…"),
+            TaskKind::Add => lang.pick("正在添加文件…", "Adding files…"),
+            TaskKind::Remove => lang.pick("正在删除条目…", "Removing entries…"),
+            TaskKind::Rename => lang.pick("正在重命名条目…", "Renaming entry…"),
+            TaskKind::Convert => lang.pick("正在转换格式…", "Converting archive…"),
+            TaskKind::Grep => lang.pick("正在全文搜索…", "Searching contents…"),
+            TaskKind::Diff => lang.pick("正在对比压缩包…", "Comparing archives…"),
+            TaskKind::Hash => lang.pick("正在计算校验和…", "Computing checksums…"),
+            TaskKind::OpenFile => lang.pick("正在打开文件…", "Opening file…"),
+            TaskKind::StageDragOut => {
+                lang.pick("正在准备拖出文件…", "Preparing files for drag-out…")
+            }
+            TaskKind::CopyToClipboard => lang.pick("正在复制到剪贴板…", "Copying to clipboard…"),
         }
     }
 }
@@ -425,46 +411,75 @@ impl TaskKind {
 pub enum TaskError {
     PasswordRequired,
     BadPassword,
-    AlreadyExists(String),
-    Salvageable(String),
+    AlreadyExists(PathBuf),
+    Corrupt(String),
+    MissingVolume(PathBuf),
     ResourceLimit(String),
+    Diagnostic(&'static str, String),
     Other(String),
 }
 
 impl TaskError {
     pub fn from_core(err: Error) -> Self {
         match err {
-            Error::PasswordRequired => TaskError::PasswordRequired,
-            Error::BadPassword => TaskError::BadPassword,
-            Error::ResourceLimit(msg) => TaskError::ResourceLimit(msg),
-            Error::Corrupt(msg) => {
-                TaskError::Salvageable(format!("Archive is corrupt or truncated: {msg}"))
-            }
-            Error::MissingVolume(path) => TaskError::Salvageable(format!(
-                "Multi-volume archive is incomplete — {} is missing",
-                path.display()
-            )),
-            other => {
-                let msg = other.to_string();
-                if msg.contains("already exists") {
-                    TaskError::AlreadyExists(msg)
-                } else {
-                    TaskError::Other(msg)
-                }
-            }
+            Error::PasswordRequired => Self::PasswordRequired,
+            Error::BadPassword => Self::BadPassword,
+            Error::ResourceLimit(msg) => Self::ResourceLimit(msg),
+            Error::Corrupt(msg) => Self::Corrupt(msg),
+            Error::MissingVolume(path) => Self::MissingVolume(path),
+            Error::AlreadyExists { path, .. } => Self::AlreadyExists(path),
+            Error::Io(e) => Self::Diagnostic("I/O error", e.to_string()),
+            Error::UnsupportedFormat(p) => Self::Diagnostic(
+                "Unsupported archive format",
+                p.map(|p| p.display().to_string()).unwrap_or_default(),
+            ),
+            Error::PathTraversal(p) => Self::Diagnostic("Unsafe extraction path", p),
+            Error::CreateUnsupported(f) => Self::Diagnostic("Cannot create this archive format", f),
+            Error::Cancelled => Self::Diagnostic("Cancelled", String::new()),
+            Error::CancelledWithCleanup(m) => Self::Diagnostic("Cancelled", m),
+            Error::Other(m) => Self::Other(m),
         }
     }
 
-    pub fn message(&self) -> String {
+    pub fn message(&self, lang: crate::i18n::Lang) -> String {
+        let detail = |title, m: &str| {
+            if m.is_empty() {
+                lang.tr(title).to_owned()
+            } else {
+                format!("{} · {m}", lang.tr(title))
+            }
+        };
         match self {
-            TaskError::PasswordRequired => {
-                "This archive is encrypted — a password is required.".to_string()
-            }
-            TaskError::BadPassword => "Incorrect password.".to_string(),
-            TaskError::ResourceLimit(m) => format!("Blocked by safety limit: {m}"),
-            TaskError::AlreadyExists(m) | TaskError::Salvageable(m) | TaskError::Other(m) => {
-                m.clone()
-            }
+            Self::PasswordRequired => lang
+                .tr("This archive is encrypted — a password is required.")
+                .into(),
+            Self::BadPassword => lang.tr("Incorrect password.").into(),
+            Self::ResourceLimit(m) => detail("Blocked by safety limit", m),
+            Self::AlreadyExists(p) => detail("Already exists", &p.display().to_string()),
+            Self::Corrupt(m) => detail("Archive is corrupt or truncated", m),
+            Self::MissingVolume(p) => detail("Missing volume", &p.display().to_string()),
+            Self::Diagnostic(title, m) => detail(title, m),
+            Self::Other(m) => detail("Operation failed", m),
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub enum Modification {
+    Added(u64),
+    Removed(u64, u64),
+    Renamed(String, String),
+}
+impl Modification {
+    pub fn message(&self, lang: crate::i18n::Lang) -> String {
+        match self {
+            Self::Added(n) => format!("{} · {n}", lang.tr("Entries added")),
+            Self::Removed(n, left) => format!(
+                "{} · {n}  /  {} · {left}",
+                lang.tr("Entries removed"),
+                lang.tr("Remaining")
+            ),
+            Self::Renamed(from, to) => format!("{} · {from} → {to}", lang.tr("Renamed")),
         }
     }
 }
@@ -580,6 +595,7 @@ impl NestedPasswordConfig {
 /// Request specification for creating an archive.
 #[derive(Debug, Clone)]
 pub struct CreateRequest {
+    pub lang: crate::i18n::Lang,
     pub separate: bool,
     pub conflict: crate::compression::Conflict,
     pub output: PathBuf,
@@ -650,7 +666,7 @@ pub enum TaskEvent {
     },
     Modified {
         id: u64,
-        summary: String,
+        summary: Modification,
     },
     Converted {
         id: u64,
@@ -799,11 +815,12 @@ impl TaskRunner {
         source: PathBuf,
         volumes: Vec<PathBuf>,
         mode: crate::preferences::PostExtractDelete,
+        lang: crate::i18n::Lang,
     ) {
         let tx = self.tx.clone();
         let waker = self.waker.clone();
         thread::spawn(move || {
-            let result = crate::platform::delete_files_after_extract(&volumes, mode);
+            let result = crate::platform::delete_files_after_extract(&volumes, mode, lang);
             send_and_wake(
                 &tx,
                 &waker,
@@ -953,6 +970,7 @@ impl TaskRunner {
     /// Extract a nested archive into an RAII temp directory, then list and index it.
     pub fn spawn_open_nested(
         &mut self,
+        lang: crate::i18n::Lang,
         parent_archive: PathBuf,
         entry_path: String,
         password: Option<String>,
@@ -969,6 +987,7 @@ impl TaskRunner {
             let outcome = run_with_candidates(id, plan, &cancel, &skip_auto, &tx, &waker, |pw| {
                 let mut on_progress = make_progress_cb(id, &cancel, &tx, &waker);
                 let session = NestedTempDir::extract_entry(
+                    lang,
                     &parent_archive,
                     &entry_path,
                     pw,
@@ -1277,15 +1296,7 @@ impl TaskRunner {
                     send_matched(&tx, &waker, id, matched);
                     TaskEvent::Modified {
                         id,
-                        summary: format!(
-                            "Added {} {} to archive",
-                            rep.entries_added,
-                            if rep.entries_added == 1 {
-                                "entry"
-                            } else {
-                                "entries"
-                            }
-                        ),
+                        summary: Modification::Added(rep.entries_added),
                     }
                 }
                 CandidateRunOutcome::PasswordExhausted {
@@ -1340,14 +1351,7 @@ impl TaskRunner {
                     send_matched(&tx, &waker, id, matched);
                     TaskEvent::Modified {
                         id,
-                        summary: format!(
-                            "Removed {entries_removed} {} ({entries_remaining} remaining)",
-                            if entries_removed == 1 {
-                                "entry"
-                            } else {
-                                "entries"
-                            }
-                        ),
+                        summary: Modification::Removed(entries_removed, entries_remaining),
                     }
                 }
                 CandidateRunOutcome::PasswordExhausted {
@@ -1394,7 +1398,7 @@ impl TaskRunner {
                     send_matched(&tx, &waker, id, matched);
                     TaskEvent::Modified {
                         id,
-                        summary: format!("Renamed '{from}' → '{to}'"),
+                        summary: Modification::Renamed(from, to),
                     }
                 }
                 CandidateRunOutcome::PasswordExhausted {
@@ -1697,6 +1701,7 @@ impl TaskRunner {
 
     pub(crate) fn spawn_open_file(
         &mut self,
+        lang: crate::i18n::Lang,
         archive: PathBuf,
         entry: String,
         size: u64,
@@ -1722,6 +1727,7 @@ impl TaskRunner {
                 let dir = crate::external::prepare(size);
                 dir.and_then(|dir| {
                     NestedTempDir::extract_in(
+                        lang,
                         dir,
                         &archive,
                         &entry,
@@ -1898,6 +1904,7 @@ impl TaskRunner {
 /// outer archive's password or `matched_task_id` / `pending_save_password` state.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn apply_nested_password_accepted(
+    lang: crate::i18n::Lang,
     vault: &mut crate::vault::PasswordVault,
     vault_worker: &crate::vault::VaultWorker,
     default_mode: crate::vault::PasswordSaveMode,
@@ -1954,7 +1961,7 @@ pub(crate) fn apply_nested_password_accepted(
             if vault.can_persist() {
                 vault.apply_local_add_saved(&secret, label.clone(), true);
                 if let Some(path) = vault.vault_path() {
-                    let _ = vault_worker.add_saved(path.to_path_buf(), secret, label, true);
+                    let _ = vault_worker.add_saved(lang, path.to_path_buf(), secret, label, true);
                 }
             } else {
                 vault.add_session(&secret);
@@ -2411,6 +2418,56 @@ pub(crate) fn send_and_wake(tx: &Sender<TaskEvent>, waker: &Option<Waker>, event
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn task_errors_preserve_paths_and_only_retry_typed_conflicts() {
+        use crate::i18n::Lang;
+        let path = PathBuf::from("已有 already exists.zip");
+        let conflict = TaskError::from_core(Error::AlreadyExists {
+            path: path.clone(),
+            hint: true,
+        });
+        assert!(matches!(conflict, TaskError::AlreadyExists(_)));
+        assert_eq!(
+            conflict.message(Lang::ZhCn),
+            "目标已存在 · 已有 already exists.zip"
+        );
+        assert!(matches!(
+            TaskError::from_core(Error::other("unrelated already exists")),
+            TaskError::Other(_)
+        ));
+        for (err, expected) in [
+            (
+                Error::MissingVolume(path),
+                "缺少分卷 · 已有 already exists.zip",
+            ),
+            (Error::BadPassword, "密码错误。"),
+            (
+                Error::ResourceLimit("100 MiB".into()),
+                "已触发安全限制 · 100 MiB",
+            ),
+            (Error::Corrupt("CRC".into()), "压缩包损坏或被截断 · CRC"),
+            (Error::UnsupportedFormat(None), "不支持或无法识别的压缩格式"),
+            (
+                Error::PathTraversal("../x".into()),
+                "已拦截不安全的解压路径 · ../x",
+            ),
+            (
+                Error::CreateUnsupported("RAR".into()),
+                "此格式只读或不支持创建 · RAR",
+            ),
+        ] {
+            assert_eq!(TaskError::from_core(err).message(Lang::ZhCn), expected);
+        }
+        assert_eq!(
+            Modification::Renamed("A".into(), "B".into()).message(Lang::ZhCn),
+            "已重命名 · A → B"
+        );
+        assert_eq!(
+            Modification::Removed(1, 3).message(Lang::Ja),
+            "削除した項目 · 1  /  残り · 3"
+        );
+    }
+
     use super::*;
     use std::fs;
     use std::io::Write;

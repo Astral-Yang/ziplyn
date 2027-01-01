@@ -17,7 +17,7 @@ pub fn render_create_progress(app: &mut ZiplynApp, ui: &mut Ui<'_>) {
         }
         return;
     }
-    let zh = app.lang == Lang::ZhCn;
+    let lang = app.lang;
     let cancel_label = app.t("btn_cancel");
     let close_label = app.t("btn_close");
     let danger = ui.theme().danger;
@@ -32,7 +32,7 @@ pub fn render_create_progress(app: &mut ZiplynApp, ui: &mut Ui<'_>) {
     }
     let mut decision = None;
     ui.dialog(PROGRESS_DIALOG)
-        .title(if zh { "压缩进度" } else { "Compression" })
+        .title(lang.pick("压缩进度", "Compression"))
         .children(|ui| {
             ui.column().w(420).gap(10).children(|ui| {
                 if let Some((index, total, output)) = &app.create.current_job {
@@ -71,44 +71,26 @@ pub fn render_create_progress(app: &mut ZiplynApp, ui: &mut Ui<'_>) {
                     }
                 }
                 if let Some((path, _)) = &app.create.pending_conflict {
-                    ui.text(if zh {
-                        "输出名称已存在"
-                    } else {
-                        "Output name already exists"
-                    });
+                    ui.text(lang.pick("输出名称已存在", "Output name already exists"));
                     ui.text(path.display().to_string()).muted().text_sm();
                     ui.row().gap(8).children(|ui| {
                         if ui
-                            .button(if zh { "追加序号" } else { "Add number" })
+                            .button(lang.pick("追加序号", "Add number"))
                             .primary()
                             .clicked()
                         {
                             decision = Some(Conflict::Number);
                         }
-                        if ui
-                            .button(if zh { "跳过" } else { "Skip" })
-                            .outline()
-                            .clicked()
-                        {
+                        if ui.button(lang.pick("跳过", "Skip")).outline().clicked() {
                             decision = Some(Conflict::Skip);
                         }
                     });
                 }
                 if let Some(batch) = &app.create.result {
-                    let (ok, skip, failed) = (
-                        batch.completed.len(),
-                        batch.skipped.len(),
-                        batch.errors.len(),
-                    );
                     if batch.cancelled {
-                        ui.text(if zh { "已取消" } else { "Cancelled" })
-                            .font_medium();
+                        ui.text(lang.pick("已取消", "Cancelled")).font_medium();
                     }
-                    ui.text(if zh {
-                        format!("成功 {ok}，跳过 {skip}，失败 {failed}")
-                    } else {
-                        format!("{ok} created, {skip} skipped, {failed} failed")
-                    });
+                    ui.text(batch.summary(lang));
                     ui.scroll().w_fill().h(148).gap(4).children(|ui| {
                         for message in &batch.errors {
                             ui.text(message).text_sm().text_color(danger);
@@ -116,7 +98,7 @@ pub fn render_create_progress(app: &mut ZiplynApp, ui: &mut Ui<'_>) {
                         for path in &batch.skipped {
                             ui.text(format!(
                                 "{}  {}",
-                                if zh { "跳过" } else { "Skipped" },
+                                lang.pick("跳过", "Skipped"),
                                 path.display()
                             ))
                             .text_sm()
@@ -129,11 +111,7 @@ pub fn render_create_progress(app: &mut ZiplynApp, ui: &mut Ui<'_>) {
                 }
                 ui.checkbox(
                     &mut app.preferences.auto_close_progress,
-                    if zh {
-                        "成功后自动关闭进度窗口"
-                    } else {
-                        "Close progress on success"
-                    },
+                    lang.pick("成功后自动关闭进度窗口", "Close progress on success"),
                 );
                 ui.row().w_fill().children(|ui| {
                     ui.spacer();
@@ -170,7 +148,8 @@ pub fn render_create_progress(app: &mut ZiplynApp, ui: &mut Ui<'_>) {
 pub fn render_create_workspace(app: &mut ZiplynApp, ui: &mut Ui<'_>) {
     let t = ui.theme();
     let busy = app.active_task.is_some();
-    let zh = app.lang == Lang::ZhCn;
+    let lang = app.lang;
+    let zh = lang == Lang::ZhCn;
 
     let lbl_title = app.t("create_title");
     let lbl_drop = app.t("create_drop_hint");
@@ -309,32 +288,23 @@ pub fn render_create_workspace(app: &mut ZiplynApp, ui: &mut Ui<'_>) {
 
                 ui.scroll().fill().gap(8).children(|ui| {
                     if app.create.inputs.len() > 1 || app.create.separate {
-                        let modes = if zh {
-                            [(false, "合并压缩"), (true, "分别压缩")]
-                        } else {
-                            [(false, "Single archive"), (true, "Separate archives")]
-                        };
+                        let modes = [
+                            (false, lang.tr("Single archive")),
+                            (true, lang.tr("Separate archives")),
+                        ];
                         ui.select(&mut app.create.separate, &modes);
                     }
                     if app.create.separate {
                         if let Some(dir) = &app.create.destination {
                             ui.text(dir.to_string_lossy()).text_sm().muted();
                         } else {
-                            ui.text(if zh {
-                                "保存到各自源目录"
-                            } else {
-                                "Next to each source"
-                            })
-                            .muted()
-                            .text_sm();
+                            ui.text(lang.pick("保存到各自源目录", "Next to each source"))
+                                .muted()
+                                .text_sm();
                         }
                         ui.row().w_fill().gap(6).children(|ui| {
                             if ui
-                                .button(if zh {
-                                    "统一输出目录…"
-                                } else {
-                                    "Output folder…"
-                                })
+                                .button(lang.pick("统一输出目录…", "Output folder…"))
                                 .outline()
                                 .small()
                                 .clicked()
@@ -346,7 +316,7 @@ pub fn render_create_workspace(app: &mut ZiplynApp, ui: &mut Ui<'_>) {
                             }
                             if app.create.destination.is_some()
                                 && ui
-                                    .button(if zh { "重置" } else { "Reset" })
+                                    .button(lang.pick("重置", "Reset"))
                                     .ghost()
                                     .small()
                                     .clicked()
@@ -355,19 +325,11 @@ pub fn render_create_workspace(app: &mut ZiplynApp, ui: &mut Ui<'_>) {
                             }
                         });
                     }
-                    let conflicts = if zh {
-                        [
-                            (Conflict::Number, "重名时自动追加序号"),
-                            (Conflict::Skip, "跳过重名"),
-                            (Conflict::Ask, "重名时询问"),
-                        ]
-                    } else {
-                        [
-                            (Conflict::Number, "Number duplicate names"),
-                            (Conflict::Skip, "Skip conflicts"),
-                            (Conflict::Ask, "Ask on conflict"),
-                        ]
-                    };
+                    let conflicts = [
+                        (Conflict::Number, lang.tr("Number duplicate names")),
+                        (Conflict::Skip, lang.tr("Skip conflicts")),
+                        (Conflict::Ask, lang.tr("Ask on conflict")),
+                    ];
                     ui.select(&mut app.create.conflict, &conflicts);
                     ui.column().w_fill().gap(4).children(|ui| {
                         ui.text(lbl_format).muted().text_sm();
@@ -451,7 +413,7 @@ pub fn render_create_workspace(app: &mut ZiplynApp, ui: &mut Ui<'_>) {
                             if zh {
                                 "未启用（压缩全部内容）".to_string()
                             } else {
-                                "None (include everything)".to_string()
+                                lang.tr("None (include everything)").to_string()
                             }
                         } else {
                             let mut parts: Vec<String> = Vec::new();
@@ -475,12 +437,12 @@ pub fn render_create_workspace(app: &mut ZiplynApp, ui: &mut Ui<'_>) {
                             parts.join(" · ")
                         };
                         ui.row().w_fill().items_center().children(|ui| {
-                            ui.text(if zh { "过滤规则" } else { "Exclude filter" })
+                            ui.text(lang.pick("过滤规则", "Exclude filter"))
                                 .muted()
                                 .text_sm();
                             ui.spacer();
                             if ui
-                                .button(if zh { "去设置" } else { "Configure" })
+                                .button(lang.pick("去设置", "Configure"))
                                 .ghost()
                                 .small()
                                 .disabled(busy)

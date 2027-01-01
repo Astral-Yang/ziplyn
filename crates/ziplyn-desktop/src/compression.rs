@@ -30,6 +30,21 @@ pub struct BatchReport {
 }
 
 impl BatchReport {
+    pub fn summary(&self, lang: crate::i18n::Lang) -> String {
+        use crate::i18n::Lang;
+        let (ok, skip, failed) = (self.completed.len(), self.skipped.len(), self.errors.len());
+        match lang {
+            Lang::ZhCn => format!("成功 {ok}，跳过 {skip}，失败 {failed}"),
+            Lang::En => format!("{ok} created, {skip} skipped, {failed} failed"),
+            _ => format!(
+                "{} {ok} · {} {skip} · {} {failed}",
+                lang.tr("Created"),
+                lang.tr("Skipped"),
+                lang.tr("Failed")
+            ),
+        }
+    }
+
     pub fn success(&self) -> bool {
         !self.cancelled
             && self.errors.is_empty()
@@ -97,6 +112,7 @@ fn volume_name(path: &Path, number: usize) -> PathBuf {
 }
 
 fn publish(
+    lang: crate::i18n::Lang,
     report: &mut CreateReport,
     wanted: &Path,
     mut policy: Conflict,
@@ -168,10 +184,12 @@ fn publish(
             return Ok(false);
         }
     }
-    Err(Error::other("No free output name"))
+    Err(Error::other(lang.tr("No free output name")))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn create_one(
+    lang: crate::i18n::Lang,
     inputs: &[PathBuf],
     output: &Path,
     options: &CreateOptions,
@@ -188,7 +206,9 @@ fn create_one(
             .symlink_metadata()
             .map_err(|error| Error::other(format!("{}: {error}", path.display())))?;
         if meta.is_dir() && actual_dir.starts_with(path.canonicalize()?) {
-            return Err(Error::other("Output directory is inside the source folder"));
+            return Err(Error::other(
+                lang.tr("Output directory is inside the source folder"),
+            ));
         }
     }
     let mut effective_conflict = conflict;
@@ -254,7 +274,14 @@ fn create_one(
         }
         Err(Error::Cancelled)
     };
-    let published = publish(&mut report, output, effective_conflict, cancel, &mut ask)?;
+    let published = publish(
+        lang,
+        &mut report,
+        output,
+        effective_conflict,
+        cancel,
+        &mut ask,
+    )?;
     Ok(published.then_some(report))
 }
 
@@ -265,7 +292,7 @@ pub(crate) fn execute(
     mut emit: impl FnMut(TaskEvent),
 ) -> Result<BatchReport> {
     if req.inputs.is_empty() {
-        return Err(Error::other("No compression inputs"));
+        return Err(Error::other(req.lang.tr("No input selected")));
     }
     let options = CreateOptions {
         format: req.format,
@@ -303,6 +330,7 @@ pub(crate) fn execute(
             output: output.clone(),
         });
         match create_one(
+            req.lang,
             inputs,
             &output,
             &options,
@@ -320,7 +348,11 @@ pub(crate) fn execute(
                 }
                 break;
             }
-            Err(err) => batch.errors.push(format!("{}: {err}", inputs[0].display())),
+            Err(err) => batch.errors.push(format!(
+                "{}: {}",
+                inputs[0].display(),
+                crate::task::TaskError::from_core(err).message(req.lang)
+            )),
         }
     }
     Ok(batch)
@@ -334,6 +366,7 @@ mod tests {
 
     fn request(inputs: Vec<PathBuf>, output: PathBuf) -> CreateRequest {
         CreateRequest {
+            lang: crate::i18n::Lang::En,
             inputs,
             output,
             separate: true,

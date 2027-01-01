@@ -325,7 +325,7 @@ fn render_inline_preview(app: &mut ZiplynApp, ui: &mut Ui<'_>) {
                     .justify_center()
                     .children(|ui| {
                         if ui
-                            .button(if zh { "适应窗口" } else { "Fit" })
+                            .button(app.lang.pick("适应窗口", "Fit"))
                             .ghost()
                             .small()
                             .clicked()
@@ -496,7 +496,7 @@ fn render_inline_preview(app: &mut ZiplynApp, ui: &mut Ui<'_>) {
                 }
                 if is_image {
                     if ui
-                        .button(if zh { "上一张" } else { "Previous" })
+                        .button(app.lang.pick("上一张", "Previous"))
                         .outline()
                         .small()
                         .clicked()
@@ -504,7 +504,7 @@ fn render_inline_preview(app: &mut ZiplynApp, ui: &mut Ui<'_>) {
                         step = Some(false);
                     }
                     if ui
-                        .button(if zh { "下一张" } else { "Next" })
+                        .button(app.lang.pick("下一张", "Next"))
                         .outline()
                         .small()
                         .clicked()
@@ -946,7 +946,7 @@ fn render_file_pane(app: &mut ZiplynApp, ui: &mut Ui<'_>) {
             let missing_name = missing
                 .file_name()
                 .and_then(|s| s.to_str())
-                .unwrap_or("next volume");
+                .unwrap_or(app.lang.tr("next volume"));
             ui.row()
                 .w_fill()
                 .px(12)
@@ -959,7 +959,7 @@ fn render_file_pane(app: &mut ZiplynApp, ui: &mut Ui<'_>) {
                     ui.text(if zh {
                         format!("分卷压缩包不完整：缺少 {missing_name}")
                     } else {
-                        format!("Incomplete volume set: missing {missing_name}")
+                        format!("{} · {missing_name}", app.lang.tr("Missing volume"))
                     })
                     .text_sm();
                     ui.spacer();
@@ -1014,11 +1014,7 @@ fn render_file_pane(app: &mut ZiplynApp, ui: &mut Ui<'_>) {
                     ui.spacer();
                     let extract_btn = ui
                         .button(if has_right_pane {
-                            if zh {
-                                "解压"
-                            } else {
-                                "Extract"
-                            }
+                            app.lang.pick("解压", "Extract")
                         } else {
                             lbl_extract_sel
                         })
