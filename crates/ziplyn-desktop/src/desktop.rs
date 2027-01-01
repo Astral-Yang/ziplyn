@@ -8,7 +8,7 @@
 //! - Keeps appearance, language, and in-memory session passwords synchronized across windows.
 
 use crate::app::{DesktopNotice, ToastKind, ZiplynApp};
-use crate::i18n::Lang;
+use crate::i18n::{Lang, LangPreference};
 use crate::platform::reveal_in_file_manager;
 use crate::preferences::{Preferences, Settings, Writer};
 use cpui::{App, AppControl, Appearance, Bitmap, Options, Ui, Window};
@@ -196,6 +196,7 @@ pub struct ZiplynDesktop {
     completions: Vec<(Window, crate::task::TaskEvent)>,
     refresh: Option<std::sync::mpsc::Receiver<std::io::Result<Preferences>>>,
     focused: Option<Window>,
+    shared_lang_pref: LangPreference,
     shared_lang: Lang,
     shared_vault_snapshot: crate::vault::VaultSnapshot,
 }
@@ -237,15 +238,16 @@ impl ZiplynDesktop {
             }
         };
         let Preferences {
-            lang,
+            lang: lang_pref,
             appearance,
             settings,
         } = Preferences::load();
         main_app.preferences = settings.clone();
-        main_app.set_lang(lang);
+        main_app.set_lang_pref(lang_pref);
         main_app.set_appearance(appearance);
         main_app.start_vault_init();
         let shared_appearance = main_app.appearance();
+        let shared_lang_pref = main_app.lang_pref();
         let shared_lang = main_app.lang();
         let shared_vault_snapshot = main_app.vault_snapshot();
 
@@ -269,6 +271,7 @@ impl ZiplynDesktop {
             completions: Vec::new(),
             refresh: None,
             focused: None,
+            shared_lang_pref,
             shared_lang,
             shared_vault_snapshot,
         }
@@ -304,7 +307,7 @@ impl ZiplynDesktop {
         let mut state = ZiplynApp::new(initial);
         state.preferences = self.shared_settings.clone();
         state.set_appearance(self.shared_appearance);
-        state.set_lang(self.shared_lang);
+        state.apply_lang(self.shared_lang_pref, self.shared_lang);
         self.restore_window_vault(&mut state);
         self.windows.insert(win, state);
         (
@@ -327,7 +330,7 @@ impl ZiplynDesktop {
                 let mut state = ZiplynApp::new(None);
                 state.preferences = self.shared_settings.clone();
                 state.set_appearance(self.shared_appearance);
-                state.set_lang(self.shared_lang);
+                state.apply_lang(self.shared_lang_pref, self.shared_lang);
                 self.restore_window_vault(&mut state);
                 self.windows.insert(Window::MAIN, state);
                 self.pending_open_windows.insert(Window::MAIN);
@@ -533,11 +536,12 @@ impl ZiplynDesktop {
             return;
         };
         let previous = Preferences {
-            lang: self.shared_lang,
+            lang: self.shared_lang_pref,
             appearance: self.shared_appearance,
             settings: self.shared_settings.clone(),
         };
         let app_changed = src.appearance() != self.shared_appearance;
+        let lang_pref_changed = src.lang_pref() != self.shared_lang_pref;
         let lang_changed = src.lang() != self.shared_lang;
         let settings_changed = src.preferences != self.shared_settings;
         self.shared_settings = src.preferences.clone();
@@ -547,33 +551,36 @@ impl ZiplynDesktop {
         if app_changed {
             self.shared_appearance = src.appearance();
         }
+        if lang_pref_changed {
+            self.shared_lang_pref = src.lang_pref();
+        }
         if lang_changed {
             self.shared_lang = src.lang();
+        }
+        #[cfg(not(test))]
+        {
             #[cfg(windows)]
-            {
-                let zh = self.shared_lang == Lang::ZhCn;
-                std::thread::spawn(move || {
-                    let packaged = ziplark_core::shell::windows::package_family().is_some();
-                    if let Ok((prefs, Some(old_zh))) = crate::menu::MenuPreferences::read(packaged)
-                    {
-                        if old_zh != zh {
-                            let _ = prefs.save(zh, packaged);
-                        }
-                    }
-                });
+            let sync_shell_lang = lang_pref_changed || lang_changed;
+            #[cfg(not(windows))]
+            let sync_shell_lang = lang_changed;
+            if sync_shell_lang {
+                crate::integration::schedule_shell_menu_lang_sync(
+                    self.shared_lang_pref,
+                    self.shared_lang,
+                );
             }
         }
         if vault_changed {
             self.shared_vault_snapshot = src_pws;
         }
 
-        if app_changed || lang_changed || settings_changed {
+        if app_changed || lang_pref_changed || settings_changed {
             let pending_read = self.refresh.take().is_some();
             let failed = self.writer.as_ref().is_some_and(|w| {
                 !w.send(
                     previous,
                     Preferences {
-                        lang: self.shared_lang,
+                        lang: self.shared_lang_pref,
                         appearance: self.shared_appearance,
                         settings: self.shared_settings.clone(),
                     },
@@ -590,7 +597,7 @@ impl ZiplynDesktop {
                     .push_toast(ToastKind::Error, msg, None);
             }
         }
-        if app_changed || lang_changed || settings_changed || vault_changed {
+        if app_changed || lang_pref_changed || lang_changed || settings_changed || vault_changed {
             for (&w, state) in &mut self.windows {
                 if w == source_win {
                     continue;
@@ -598,8 +605,8 @@ impl ZiplynDesktop {
                 if app_changed {
                     state.set_appearance(self.shared_appearance);
                 }
-                if lang_changed {
-                    state.set_lang(self.shared_lang);
+                if lang_pref_changed || lang_changed {
+                    state.apply_lang(self.shared_lang_pref, self.shared_lang);
                 }
                 if settings_changed {
                     state.apply_preferences_settings(self.shared_settings.clone());
@@ -657,7 +664,7 @@ impl App for ZiplynDesktop {
             let mut state = ZiplynApp::new(None);
             state.preferences = self.shared_settings.clone();
             state.set_appearance(self.shared_appearance);
-            state.set_lang(self.shared_lang);
+            state.apply_lang(self.shared_lang_pref, self.shared_lang);
             self.restore_window_vault(&mut state);
             self.windows.insert(Window::MAIN, state);
             self.pending_open_windows.insert(Window::MAIN);
@@ -1139,7 +1146,25 @@ mod tests {
         let (w2, _opts) = desktop.alloc_window(None);
         desktop.pending_open_windows.insert(w2);
         assert_eq!(desktop.window_count(), 2);
+        assert_eq!(
+            desktop.window_app(w2).unwrap().lang_pref(),
+            LangPreference::ZhCn
+        );
         assert_eq!(desktop.window_app(w2).unwrap().lang(), Lang::ZhCn);
+
+        desktop
+            .window_app_mut(Window::MAIN)
+            .unwrap()
+            .set_lang_pref(LangPreference::System);
+        desktop.sync_shared_state(Window::MAIN);
+        assert_eq!(
+            desktop.window_app(w2).unwrap().lang_pref(),
+            LangPreference::System
+        );
+        assert_eq!(
+            desktop.window_app(w2).unwrap().lang(),
+            Lang::detect_system()
+        );
 
         // Simulate a frame where OS still only reports Window::MAIN while w2 is opening:
         // pending_open_windows must protect w2 from being pruned into a blank window.
@@ -1151,6 +1176,46 @@ mod tests {
             .windows
             .retain(|w, _| open_set.contains(w) || desktop.pending_open_windows.contains(w));
         assert!(desktop.window_app(w2).is_some());
+    }
+
+    #[test]
+    fn multi_window_sync_preserves_system_lang_pref_without_freezing() {
+        let mut desktop = ZiplynDesktop::new(Vec::new(), None);
+        let (w2, _opts) = desktop.alloc_window(None);
+
+        // Simulate a resolved system language that differs from a later re-probe,
+        // while keeping LangPreference::System active on Window::MAIN.
+        let simulated_lang = match Lang::detect_system() {
+            Lang::En => Lang::ZhCn,
+            Lang::ZhCn => Lang::En,
+        };
+        desktop
+            .window_app_mut(Window::MAIN)
+            .unwrap()
+            .apply_lang(LangPreference::System, simulated_lang);
+        desktop.sync_shared_state(Window::MAIN);
+
+        assert_eq!(desktop.shared_lang_pref, LangPreference::System);
+        assert_eq!(desktop.shared_lang, simulated_lang);
+        assert_eq!(
+            desktop.window_app(w2).unwrap().lang_pref(),
+            LangPreference::System,
+            "sibling window must keep LangPreference::System instead of freezing a concrete language"
+        );
+        assert_eq!(desktop.window_app(w2).unwrap().lang(), simulated_lang);
+
+        // Newly allocated windows inherit both shared_lang_pref and shared_lang directly.
+        let (w3, _opts) = desktop.alloc_window(None);
+        assert_eq!(
+            desktop.window_app(w3).unwrap().lang_pref(),
+            LangPreference::System
+        );
+        assert_eq!(desktop.window_app(w3).unwrap().lang(), simulated_lang);
+
+        // A subsequent sync originating from a sibling window must not overwrite System.
+        desktop.sync_shared_state(w2);
+        assert_eq!(desktop.shared_lang_pref, LangPreference::System);
+        assert_eq!(desktop.shared_lang, simulated_lang);
     }
 
     #[test]

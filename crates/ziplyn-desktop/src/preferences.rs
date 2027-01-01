@@ -1,4 +1,4 @@
-use crate::i18n::Lang;
+use crate::i18n::{Lang, LangPreference};
 use crate::vault::PasswordSaveMode;
 use cpui::{Appearance, Waker};
 use std::{
@@ -206,7 +206,7 @@ impl Default for Settings {
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Preferences {
-    pub lang: Lang,
+    pub lang: LangPreference,
     pub appearance: Appearance,
     pub settings: Settings,
 }
@@ -215,6 +215,10 @@ fn path() -> io::Result<PathBuf> {
     Ok(crate::config_dir::config_dir()?.join("preferences.json"))
 }
 impl Preferences {
+    pub fn resolved_lang(&self) -> Lang {
+        self.lang.resolve()
+    }
+
     pub fn load() -> Self {
         Self::load_checked().unwrap_or_default()
     }
@@ -224,7 +228,7 @@ impl Preferences {
         Self::load_from(&file)
     }
 
-    fn load_from(file: &Path) -> io::Result<Self> {
+    pub(crate) fn load_from(file: &Path) -> io::Result<Self> {
         let _lock = crate::config_dir::acquire_shared_lock_for_read(file)?;
         match fs::read(file) {
             Ok(bytes) => Ok(Self::parse(&bytes)),
@@ -238,11 +242,7 @@ impl Preferences {
         let defaults = Settings::default();
         let settings = &json["settings"];
         Self {
-            lang: match json["language"].as_str() {
-                Some("zh-CN") => Lang::ZhCn,
-                Some("en") => Lang::En,
-                _ => Lang::detect_system(),
-            },
+            lang: LangPreference::from_pref_str(json["language"].as_str()),
             appearance: match json["appearance"].as_str() {
                 Some("dark") => Appearance::Dark,
                 Some("light") => Appearance::Light,
@@ -296,13 +296,13 @@ impl Preferences {
             },
         }
     }
-    fn save(&self, path: &Path) -> io::Result<()> {
+    pub(crate) fn save(&self, path: &Path) -> io::Result<()> {
         let dir = path.parent().unwrap();
         fs::create_dir_all(dir)?;
         let mut tmp = tempfile::NamedTempFile::new_in(dir)?;
         let data = serde_json::json!({
             "version": 2,
-            "language": if self.lang == Lang::ZhCn { "zh-CN" } else { "en" },
+            "language": self.lang.as_str(),
             "appearance": match self.appearance {
                 Appearance::Light => "light",
                 Appearance::Dark => "dark",
@@ -537,7 +537,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let file = dir.path().join("preferences.json");
         let prefs = Preferences {
-            lang: Lang::ZhCn,
+            lang: LangPreference::ZhCn,
             appearance: Appearance::Dark,
             settings: Settings {
                 double_click_smart_extract: true,
@@ -569,14 +569,29 @@ mod tests {
         assert_eq!(loaded, prefs);
 
         let recovered = Preferences::parse(b"{not valid json");
+        assert_eq!(recovered.lang, LangPreference::System);
         assert_eq!(recovered.appearance, Appearance::System);
         assert_eq!(recovered.settings, Settings::default());
+
+        // Saving unrelated settings preserves `"language": "system"` instead of
+        // freezing a detected concrete locale.
+        let system_file = dir.path().join("system_prefs.json");
+        let initial = Preferences::parse(b"{}");
+        assert_eq!(initial.lang, LangPreference::System);
+        let mut updated = initial.clone();
+        updated.settings.open_after_extract = false;
+        save_changes(&system_file, initial, updated.clone()).unwrap();
+        let raw = fs::read_to_string(&system_file).unwrap();
+        let parsed_json: serde_json::Value = serde_json::from_str(&raw).unwrap();
+        assert_eq!(parsed_json["language"], "system");
+        assert_eq!(Preferences::parse(raw.as_bytes()), updated);
     }
 
     #[test]
     fn upgrades_language_and_appearance_without_enabling_extraction() {
         let old = Preferences::parse(br#"{"version":1,"language":"en","appearance":"light"}"#);
-        assert_eq!(old.lang, Lang::En);
+        assert_eq!(old.lang, LangPreference::En);
+        assert_eq!(old.resolved_lang(), Lang::En);
         assert_eq!(old.appearance, Appearance::Light);
         assert!(!old.settings.double_click_smart_extract);
         assert!(old.settings.open_after_extract);

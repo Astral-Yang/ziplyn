@@ -184,6 +184,7 @@ class FileIcons(unittest.TestCase):
                     self.assertEqual(run.call_count, len(names))
             linux(out)
             info = plistlib.loads((out / "Info.plist").read_bytes())
+            self.assertEqual(info["CFBundleLocalizations"], ["en", "zh-Hans"])
             docs = info["CFBundleDocumentTypes"]
             icons = {d["CFBundleTypeExtensions"][0]: d["CFBundleTypeIconFile"] for d in docs}
             doc_utis = {d["CFBundleTypeExtensions"][0]: d["LSItemContentTypes"] for d in docs}

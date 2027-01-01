@@ -2,7 +2,7 @@
 use crate::{
     desktop::window_options,
     format::{fmt_bytes, short_path},
-    i18n::Lang,
+    i18n::{Lang, LangPreference},
     platform::reveal_in_file_manager,
     preferences::Preferences,
     task::{
@@ -85,9 +85,8 @@ pub fn parse_extract_to_args(
 
 pub fn run(mode: Mode, paths: Vec<PathBuf>) -> Result<(), cpui::Error> {
     let prefs = Preferences::load();
-    let Preferences {
-        lang, appearance, ..
-    } = prefs;
+    let lang = prefs.resolved_lang();
+    let appearance = prefs.appearance;
     let vault = PasswordVault::load_default_blocking();
     let vault_worker = VaultWorker::new();
     let initial = paths
@@ -585,7 +584,7 @@ impl Quick {
         if let Some(writer) = &self.options.writer {
             let before = Preferences {
                 settings: self.options.last_saved.clone(),
-                lang: self.lang,
+                lang: LangPreference::System,
                 appearance: cpui::Appearance::System,
             };
             let after = Preferences {

@@ -1,6 +1,8 @@
 //! Minimal bilingual UI copy table (English / Simplified Chinese) with
 //! zero runtime allocation overhead.
 
+use ziplark_core::locale::{self, SystemLocale};
+
 /// Supported desktop UI languages.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub enum Lang {
@@ -9,32 +11,113 @@ pub enum Lang {
     ZhCn,
 }
 
-impl Lang {
-    pub const OPTIONS: [(Lang, &'static str); 2] =
-        [(Lang::En, "English"), (Lang::ZhCn, "简体中文")];
+impl From<SystemLocale> for Lang {
+    fn from(locale: SystemLocale) -> Self {
+        match locale {
+            SystemLocale::En => Self::En,
+            SystemLocale::Zh => Self::ZhCn,
+        }
+    }
+}
 
+/// Persisted UI language preference (`preferences.json` `"language"` field).
+///
+/// Defaults to [`Self::System`] so Ziplyn follows the OS/environment language
+/// on startup instead of freezing a detected language when other settings are saved.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub enum LangPreference {
+    #[default]
+    System,
+    En,
+    ZhCn,
+}
+
+impl LangPreference {
+    /// Resolve this preference to a concrete UI language.
+    pub fn resolve(self) -> Lang {
+        match self {
+            Self::System => Lang::detect_system(),
+            Self::En => Lang::En,
+            Self::ZhCn => Lang::ZhCn,
+        }
+    }
+
+    /// Explicit Chinese/English override for OS shell integration (`None` = follow system).
+    #[cfg_attr(not(windows), allow(dead_code))]
+    pub fn override_zh(self) -> Option<bool> {
+        match self {
+            Self::System => None,
+            Self::En => Some(false),
+            Self::ZhCn => Some(true),
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::System => "system",
+            Self::En => "en",
+            Self::ZhCn => "zh-CN",
+        }
+    }
+
+    pub fn from_pref_str(value: Option<&str>) -> Self {
+        match value {
+            Some("zh-CN") => Self::ZhCn,
+            Some("en") => Self::En,
+            _ => Self::System,
+        }
+    }
+}
+
+impl From<Lang> for LangPreference {
+    fn from(lang: Lang) -> Self {
+        match lang {
+            Lang::En => Self::En,
+            Lang::ZhCn => Self::ZhCn,
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn detect_macos_preferred_languages() -> Vec<String> {
+    use objc2::rc::autoreleasepool;
+    use objc2_foundation::NSLocale;
+
+    autoreleasepool(|_| {
+        NSLocale::preferredLanguages()
+            .to_vec()
+            .into_iter()
+            .map(|lang| lang.to_string())
+            .collect()
+    })
+}
+
+impl Lang {
     /// Pick a default UI language based on OS/environment locale (falls back to English).
     pub fn detect_system() -> Self {
         #[cfg(target_os = "windows")]
         {
-            #[link(name = "kernel32")]
-            extern "system" {
-                fn GetUserDefaultUILanguage() -> u16;
-            }
-            // PRIMARYLANGID == LANG_CHINESE (0x04)
-            let lang_id = unsafe { GetUserDefaultUILanguage() };
-            if (lang_id & 0x3ff) == 4 {
-                return Lang::ZhCn;
+            Lang::from(locale::detect_windows_locale())
+        }
+        #[cfg(target_os = "macos")]
+        {
+            let preferred = detect_macos_preferred_languages();
+            if !preferred.is_empty() {
+                locale::match_preferred_languages(&preferred)
+                    .map(Lang::from)
+                    .unwrap_or(Lang::En)
+            } else {
+                locale::from_posix_env(|key| std::env::var(key).ok())
+                    .map(Lang::from)
+                    .unwrap_or(Lang::En)
             }
         }
-        for key in ["LC_ALL", "LC_MESSAGES", "LANG"] {
-            if let Ok(val) = std::env::var(key) {
-                if val.to_ascii_lowercase().starts_with("zh") {
-                    return Lang::ZhCn;
-                }
-            }
+        #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+        {
+            locale::from_posix_env(|key| std::env::var(key).ok())
+                .map(Lang::from)
+                .unwrap_or(Lang::En)
         }
-        Lang::En
     }
 
     pub fn s(self, key: &'static str) -> &'static str {
@@ -426,5 +509,43 @@ fn zh_cn(key: &'static str) -> &'static str {
         "fdlg_add_folder" => "选择要添加的文件夹",
         "fdlg_save_archive" => "保存压缩包为…",
         _ => key,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn maps_shared_system_locale_and_preference_strings() {
+        assert_eq!(Lang::from(SystemLocale::En), Lang::En);
+        assert_eq!(Lang::from(SystemLocale::Zh), Lang::ZhCn);
+        assert_eq!(LangPreference::default(), LangPreference::System);
+        assert_eq!(LangPreference::System.override_zh(), None);
+        assert_eq!(LangPreference::En.override_zh(), Some(false));
+        assert_eq!(LangPreference::ZhCn.override_zh(), Some(true));
+        assert_eq!(LangPreference::from_pref_str(None), LangPreference::System);
+        assert_eq!(
+            LangPreference::from_pref_str(Some("system")),
+            LangPreference::System
+        );
+        assert_eq!(
+            LangPreference::from_pref_str(Some("unknown")),
+            LangPreference::System
+        );
+        assert_eq!(
+            LangPreference::from_pref_str(Some("en")),
+            LangPreference::En
+        );
+        assert_eq!(
+            LangPreference::from_pref_str(Some("zh-CN")),
+            LangPreference::ZhCn
+        );
+        assert_eq!(LangPreference::System.as_str(), "system");
+        assert_eq!(LangPreference::En.as_str(), "en");
+        assert_eq!(LangPreference::ZhCn.as_str(), "zh-CN");
+        assert_eq!(LangPreference::En.resolve(), Lang::En);
+        assert_eq!(LangPreference::ZhCn.resolve(), Lang::ZhCn);
+        assert_eq!(LangPreference::System.resolve(), Lang::detect_system());
     }
 }

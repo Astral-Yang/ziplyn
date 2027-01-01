@@ -31,7 +31,7 @@ tempfile = "3"
 objc2 = "0.6"
 block2 = "0.6"
 objc2-app-kit = { version = "0.3.2", default-features = false, features = ["NSWorkspace", "NSWindow", "NSView", "NSResponder", "NSControl", "NSButton", "block2", "objc2-uniform-type-identifiers"] }
-objc2-foundation = { version = "0.3.2", default-features = false, features = ["std", "NSBundle", "NSError", "NSString", "NSURL", "NSArray", "NSPathUtilities"] }
+objc2-foundation = { version = "0.3.2", default-features = false, features = ["std", "NSBundle", "NSError", "NSLocale", "NSString", "NSURL", "NSArray", "NSPathUtilities"] }
 objc2-uniform-type-identifiers = { version = "0.3.2", default-features = false, features = ["UTType"] }
 
 [target.'cfg(windows)'.dependencies]

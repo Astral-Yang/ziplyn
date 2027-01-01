@@ -1,4 +1,4 @@
-use crate::i18n::Lang;
+use crate::i18n::{Lang, LangPreference};
 #[cfg(target_os = "linux")]
 use crate::linux_assoc as assoc;
 #[cfg(target_os = "macos")]
@@ -6,7 +6,140 @@ use crate::macos_assoc as assoc;
 #[cfg(any(windows, target_os = "macos", target_os = "linux"))]
 use std::collections::BTreeSet;
 use std::sync::mpsc::{self, Receiver};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock};
 use ziplark_core::shell::{self, ShellStatus};
+
+/// Shared process-wide mutex serializing all shell context-menu mutations
+/// (`Install`, `Remove`, `ApplyMenu`) and language-change refreshes so rapid
+/// toggles or concurrent Install/Remove calls can never interleave or TOCTOU.
+static SHELL_MENU_LOCK: Mutex<()> = Mutex::new(());
+
+fn lock_shell_menu() -> MutexGuard<'static, ()> {
+    SHELL_MENU_LOCK.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+struct CoalescingState<T> {
+    pending: Option<T>,
+    stopped: bool,
+}
+
+/// Single background worker that serializes updates under a shared mutex and
+/// coalesces bursts so only the latest target value is applied.
+struct CoalescingSync<T: Send + 'static> {
+    state: Arc<(Mutex<CoalescingState<T>>, Condvar)>,
+    worker: Option<std::thread::JoinHandle<()>>,
+}
+
+impl<T: Send + 'static> CoalescingSync<T> {
+    fn spawn<F>(gate: &'static Mutex<()>, run: F) -> Self
+    where
+        F: Fn(T) + Send + 'static,
+    {
+        let state = Arc::new((
+            Mutex::new(CoalescingState {
+                pending: None,
+                stopped: false,
+            }),
+            Condvar::new(),
+        ));
+        let worker_state = Arc::clone(&state);
+        let worker = std::thread::spawn(move || loop {
+            let mut item = {
+                let (lock, cvar) = &*worker_state;
+                let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+                while guard.pending.is_none() && !guard.stopped {
+                    guard = cvar.wait(guard).unwrap_or_else(|e| e.into_inner());
+                }
+                match guard.pending.take() {
+                    Some(v) => v,
+                    None => break,
+                }
+            };
+            // Hold the shared shell-menu mutex across status check + apply, and
+            // coalesce again right after acquiring it so rapid changes arriving
+            // while waiting on Install/Remove jump straight to the latest value.
+            let _gate_guard = gate.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(newer) = worker_state
+                .0
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .pending
+                .take()
+            {
+                item = newer;
+            }
+            run(item);
+        });
+        Self {
+            state,
+            worker: Some(worker),
+        }
+    }
+
+    fn enqueue(&self, item: T) {
+        let (lock, cvar) = &*self.state;
+        let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+        guard.pending = Some(item);
+        cvar.notify_one();
+    }
+}
+
+impl<T: Send + 'static> Drop for CoalescingSync<T> {
+    fn drop(&mut self) {
+        {
+            let (lock, cvar) = &*self.state;
+            let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+            guard.stopped = true;
+            cvar.notify_all();
+        }
+        if let Some(handle) = self.worker.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+#[cfg_attr(test, allow(dead_code))]
+fn sync_shell_menu_lang_locked(pref: LangPreference, lang: Lang) {
+    #[cfg(windows)]
+    {
+        let packaged = shell::windows::package_family().is_some();
+        let Ok(existing) = crate::menu::MenuPreferences::read_existing(packaged) else {
+            return;
+        };
+        let installed = shell::status().is_ok_and(|s| s.installed);
+        if let Some((prefs, target)) =
+            crate::menu::plan_lang_sync(existing, installed, pref.override_zh())
+        {
+            let _ = prefs.save(target, lang == Lang::ZhCn, packaged);
+        }
+    }
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    {
+        let _ = pref;
+        if !(cfg!(target_os = "macos") && crate::platform::is_sandboxed())
+            && shell::status().is_ok_and(|s| s.installed)
+        {
+            let _ = shell::install_localized(lang == Lang::ZhCn);
+        }
+    }
+    #[cfg(not(any(windows, target_os = "macos", target_os = "linux")))]
+    {
+        let _ = (pref, lang);
+    }
+}
+
+/// Queue a coalesced, serialized shell context-menu language sync on the shared
+/// shell-menu worker (never races with Settings `Install` / `Remove` / `ApplyMenu`).
+#[cfg_attr(test, allow(dead_code))]
+pub(crate) fn schedule_shell_menu_lang_sync(pref: LangPreference, lang: Lang) {
+    static WORKER: OnceLock<CoalescingSync<(LangPreference, Lang)>> = OnceLock::new();
+    let worker = WORKER.get_or_init(|| {
+        CoalescingSync::spawn(&SHELL_MENU_LOCK, |(p, l)| {
+            sync_shell_menu_lang_locked(p, l);
+        })
+    });
+    worker.enqueue((pref, lang));
+}
 
 #[derive(Clone)]
 pub(crate) enum Action {
@@ -160,7 +293,13 @@ impl Integration {
         &mut self.selected_exts
     }
 
-    pub fn start(&mut self, action: Action, lang: Lang, waker: Option<cpui::Waker>) {
+    pub fn start(
+        &mut self,
+        action: Action,
+        lang_pref: LangPreference,
+        lang: Lang,
+        waker: Option<cpui::Waker>,
+    ) {
         if self.pending.is_some() {
             #[cfg(windows)]
             match action {
@@ -209,7 +348,9 @@ impl Integration {
                     Action::Query => Ok(()),
                     #[cfg(windows)]
                     Action::ApplyMenu(prefs) => {
+                        let _menu_guard = lock_shell_menu();
                         let zh = lang == Lang::ZhCn;
+                        let lang_override = lang_pref.override_zh();
                         let prev = (!result.packaged)
                             .then(|| crate::menu::MenuPreferences::read(false).ok())
                             .flatten();
@@ -217,14 +358,14 @@ impl Integration {
                         let installed = !result.packaged
                             && !shell::windows::is_machine_install()
                             && shell::status().is_ok_and(|s| s.installed);
-                        let op = match prefs.save(zh, result.packaged) {
+                        let op = match prefs.save(lang_override, zh, result.packaged) {
                             Ok(()) if installed && prev_flat != prefs.flat => {
                                 match shell::windows::install_localized(zh) {
                                     Ok(()) => Ok(()),
                                     Err(err) => {
-                                        let (old_prefs, old_zh) =
-                                            prev.unwrap_or((Default::default(), Some(zh)));
-                                        let _ = old_prefs.save(old_zh.unwrap_or(zh), false);
+                                        let (old_prefs, old_lang) =
+                                            prev.unwrap_or((Default::default(), lang_override));
+                                        let _ = old_prefs.save(old_lang, zh, false);
                                         Err(err)
                                     }
                                 }
@@ -239,14 +380,31 @@ impl Integration {
                         }
                         op
                     }
-                    #[cfg(windows)]
-                    Action::Install => shell::windows::install_localized(lang == Lang::ZhCn),
-                    #[cfg(not(windows))]
                     Action::Install => {
-                        let _ = lang;
-                        shell::install()
+                        let _menu_guard = lock_shell_menu();
+                        let res = shell::install_localized(lang == Lang::ZhCn);
+                        #[cfg(windows)]
+                        if res.is_ok() {
+                            if let Ok(existing) =
+                                crate::menu::MenuPreferences::read_existing(result.packaged)
+                            {
+                                if let Some((prefs, target)) = crate::menu::plan_lang_sync(
+                                    existing,
+                                    true,
+                                    lang_pref.override_zh(),
+                                ) {
+                                    let _ = prefs.save(target, lang == Lang::ZhCn, result.packaged);
+                                }
+                            }
+                        }
+                        #[cfg(not(windows))]
+                        let _ = lang_pref;
+                        res
                     }
-                    Action::Remove => shell::uninstall(),
+                    Action::Remove => {
+                        let _menu_guard = lock_shell_menu();
+                        shell::uninstall()
+                    }
                     #[cfg(windows)]
                     Action::ApplyAssociations(exts) => {
                         match shell::windows::apply_associations(&exts) {
@@ -293,21 +451,27 @@ impl Integration {
                     result.assoc_failed = applying && op.is_err();
                 }
                 result.error = op.err().map(|e| e.to_string());
-                match shell::status() {
-                    Ok(s) => result.status = Some(s),
-                    Err(e) => {
-                        result.error.get_or_insert_with(|| e.to_string());
-                    }
-                }
-                #[cfg(windows)]
                 {
-                    result.diagnostics = shell::windows::menu_diagnostics();
-                    match crate::menu::MenuPreferences::load(result.packaged) {
-                        Ok(prefs) => result.menu = Some(prefs),
+                    let _menu_guard = lock_shell_menu();
+                    match shell::status() {
+                        Ok(s) => result.status = Some(s),
                         Err(e) => {
                             result.error.get_or_insert_with(|| e.to_string());
                         }
                     }
+                    #[cfg(windows)]
+                    {
+                        result.diagnostics = shell::windows::menu_diagnostics();
+                        match crate::menu::MenuPreferences::load(result.packaged) {
+                            Ok(prefs) => result.menu = Some(prefs),
+                            Err(e) => {
+                                result.error.get_or_insert_with(|| e.to_string());
+                            }
+                        }
+                    }
+                }
+                #[cfg(windows)]
+                {
                     match shell::windows::defaults() {
                         Ok(v) => result.defaults = v,
                         Err(e) => {
@@ -525,7 +689,7 @@ mod tests {
         assert!(state.dirty());
         let (tx, rx) = mpsc::channel();
         state.pending = Some((PendingOp::Other, rx));
-        state.start(Action::Query, Lang::En, None);
+        state.start(Action::Query, LangPreference::En, Lang::En, None);
         assert!(state.refresh_pending);
         tx.send(WorkerResult {
             defaults: vec![(".zip", Some(true))],
@@ -745,7 +909,7 @@ mod tests {
         assert!(state.is_saving_menu());
         assert!(!state.is_restarting_explorer());
 
-        state.start(Action::RestartExplorer, Lang::En, None);
+        state.start(Action::RestartExplorer, LangPreference::En, Lang::En, None);
         assert!(state.pending_restart_explorer);
         assert!(state.is_restarting_explorer());
 
@@ -801,7 +965,7 @@ mod tests {
     #[test]
     fn queries_actual_windows_handlers_without_changing_them() {
         let mut state = Integration::default();
-        state.start(Action::Query, Lang::En, None);
+        state.start(Action::Query, LangPreference::En, Lang::En, None);
         for _ in 0..500 {
             state.update();
             if state.pending.is_none() {
@@ -812,5 +976,63 @@ mod tests {
         assert!(state.error.is_none(), "{:?}", state.error);
         assert_eq!(state.defaults.len(), shell::windows::EXTENSIONS.len());
         println!("Windows defaults: {:?}", state.defaults);
+    }
+
+    #[test]
+    fn coalescing_shell_sync_serializes_with_remove_and_applies_latest_only() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::time::Duration;
+
+        static TEST_GATE: Mutex<()> = Mutex::new(());
+        let installed = Arc::new(AtomicBool::new(true));
+        let applied: Arc<Mutex<Vec<Lang>>> = Arc::new(Mutex::new(Vec::new()));
+        let (done_tx, done_rx) = mpsc::channel();
+
+        let installed_w = Arc::clone(&installed);
+        let applied_w = Arc::clone(&applied);
+        let worker = CoalescingSync::spawn(&TEST_GATE, move |lang: Lang| {
+            if installed_w.load(Ordering::SeqCst) {
+                applied_w.lock().unwrap().push(lang);
+            }
+            let _ = done_tx.send(lang);
+        });
+
+        // Hold the shared gate like an in-flight Install/Remove while rapid language toggles arrive.
+        {
+            let _guard = TEST_GATE.lock().unwrap();
+            worker.enqueue(Lang::ZhCn);
+            worker.enqueue(Lang::En);
+            worker.enqueue(Lang::ZhCn);
+            // Give the worker thread a chance to wake and block on TEST_GATE.
+            std::thread::sleep(Duration::from_millis(20));
+        }
+
+        // Only the latest coalesced target language (ZhCn) is executed once the gate releases.
+        assert_eq!(
+            done_rx.recv_timeout(Duration::from_secs(2)).unwrap(),
+            Lang::ZhCn
+        );
+        assert!(done_rx.try_recv().is_err());
+        assert_eq!(*applied.lock().unwrap(), vec![Lang::ZhCn]);
+
+        // Simulate Remove holding the shared gate while a language switch arrives:
+        // Remove finishes first (installed = false), then the queued sync observes
+        // installed == false and must NOT reinstall.
+        {
+            let _guard = TEST_GATE.lock().unwrap();
+            worker.enqueue(Lang::En);
+            std::thread::sleep(Duration::from_millis(20));
+            installed.store(false, Ordering::SeqCst);
+        }
+
+        assert_eq!(
+            done_rx.recv_timeout(Duration::from_secs(2)).unwrap(),
+            Lang::En
+        );
+        assert_eq!(
+            *applied.lock().unwrap(),
+            vec![Lang::ZhCn],
+            "language sync must not reinstall after Remove"
+        );
     }
 }

@@ -23,6 +23,7 @@ mod encoding;
 mod error;
 mod filter;
 mod formats;
+pub mod locale;
 mod matcher;
 mod model;
 mod recursive;

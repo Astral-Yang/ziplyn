@@ -2,7 +2,7 @@
 //! nested-archive RAII session stack for Ziplyn Desktop.
 
 use crate::format::fmt_bytes;
-use crate::i18n::Lang;
+use crate::i18n::{Lang, LangPreference};
 use crate::integration::Integration;
 use crate::platform::reveal_in_file_manager;
 use crate::preview::{NestedTempDir, PreviewData, StagedDragDir};
@@ -703,6 +703,7 @@ pub struct ZiplynApp {
     // Layout & Preferences
     pub(crate) preferences: crate::preferences::Settings,
     pub(crate) appearance: Appearance,
+    pub(crate) lang_pref: LangPreference,
     pub(crate) lang: Lang,
     pub(crate) sidebar_open: bool,
     pub(crate) sidebar_width: f32,
@@ -848,6 +849,7 @@ impl ZiplynApp {
             create: CreateState::default(),
             preferences: Default::default(),
             appearance: Appearance::System,
+            lang_pref: LangPreference::System,
             lang: Lang::detect_system(),
             sidebar_open: true,
             sidebar_width: 196.0,
@@ -1002,7 +1004,22 @@ impl ZiplynApp {
     }
 
     pub fn set_lang(&mut self, lang: Lang) {
+        self.lang_pref = LangPreference::from(lang);
         self.lang = lang;
+    }
+
+    pub fn set_lang_pref(&mut self, pref: LangPreference) {
+        self.lang_pref = pref;
+        self.lang = pref.resolve();
+    }
+
+    pub(crate) fn apply_lang(&mut self, pref: LangPreference, lang: Lang) {
+        self.lang_pref = pref;
+        self.lang = lang;
+    }
+
+    pub fn lang_pref(&self) -> LangPreference {
+        self.lang_pref
     }
 
     pub fn lang(&self) -> Lang {
@@ -2661,7 +2678,7 @@ impl ZiplynApp {
 
     pub(crate) fn integration_action(&mut self, action: crate::integration::Action) {
         self.integration
-            .start(action, self.lang, self.runner.waker.clone());
+            .start(action, self.lang_pref, self.lang, self.runner.waker.clone());
     }
 
     pub(crate) fn reveal_last_output(&mut self) {

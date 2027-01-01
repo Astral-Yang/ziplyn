@@ -3,7 +3,7 @@
 
 use crate::app::{ToastKind, ZiplynApp};
 use crate::format::fmt_bytes;
-use crate::i18n::Lang;
+use crate::i18n::{Lang, LangPreference};
 #[cfg(any(windows, target_os = "macos", target_os = "linux"))]
 use crate::ui::DLG_ASSOC_HINT;
 #[cfg(windows)]
@@ -915,6 +915,11 @@ fn render_settings_sheet(app: &mut ZiplynApp, ui: &mut Ui<'_>) {
         (Appearance::Light, app.t("opt_light")),
         (Appearance::Dark, app.t("opt_dark")),
     ];
+    let lang_opts = [
+        (LangPreference::System, app.t("opt_sys")),
+        (LangPreference::En, "English"),
+        (LangPreference::ZhCn, "简体中文"),
+    ];
 
     let mut want_install_shell = false;
     let mut want_uninstall_shell = false;
@@ -975,7 +980,9 @@ fn render_settings_sheet(app: &mut ZiplynApp, ui: &mut Ui<'_>) {
 
                             ui.column().w_fill().gap(8).children(|ui| {
                                 ui.text(lbl_language).font_medium().text_sm();
-                                ui.select(&mut app.lang, &Lang::OPTIONS);
+                                if ui.select(&mut app.lang_pref, &lang_opts).changed() {
+                                    app.lang = app.lang_pref.resolve();
+                                }
                             });
 
                             ui.column().w_fill().gap(8).children(|ui| {
@@ -3637,5 +3644,108 @@ mod association_tests {
         h.click(Role::Button, "取消");
         h.frame();
         assert!(!h.app.dialog_opened);
+    }
+
+    #[test]
+    fn settings_general_language_dropdown_switches_all_three_options_and_persists() {
+        use crate::i18n::LangPreference;
+        use crate::preferences::Preferences;
+
+        struct GeneralSettingsHost {
+            app: ZiplynApp,
+            opened: bool,
+        }
+        impl cpui::App for GeneralSettingsHost {
+            fn ui(&mut self, ui: &mut Ui<'_>) {
+                ui.set_locale(match self.app.lang {
+                    Lang::En => cpui::Locale::en(),
+                    Lang::ZhCn => cpui::Locale::zh_cn(),
+                });
+                if !self.opened {
+                    self.opened = true;
+                    ui.open_dialog(SHEET_SETTINGS);
+                }
+                render_overlays(&mut self.app, ui);
+            }
+        }
+
+        let pick_lang_option =
+            |h: &mut Harness<GeneralSettingsHost>, current_value: &str, target_option: &str| {
+                // General tab has 3 comboboxes: Appearance (0), Language (1), Interface density (2).
+                let boxes = h.all(Role::ComboBox);
+                assert!(
+                    boxes.len() >= 3,
+                    "expected 3 comboboxes in General settings"
+                );
+                let lang_box = &boxes[1];
+                assert_eq!(lang_box.node.value(), Some(current_value));
+                let b = lang_box.node.bounds().unwrap();
+                h.click_at((((b.x0 + b.x1) * 0.5) as f32, ((b.y0 + b.y1) * 0.5) as f32));
+                h.frame();
+                let options = h.all(Role::ListBoxOption);
+                assert_eq!(
+                    options.len(),
+                    3,
+                    "language dropdown must expose System / English / 简体中文"
+                );
+                let opt = options
+                    .into_iter()
+                    .find(|e| e.name() == Some(target_option))
+                    .unwrap_or_else(|| panic!("missing language option {target_option}"));
+                let ob = opt.node.bounds().unwrap();
+                h.click_at((
+                    ((ob.x0 + ob.x1) * 0.5) as f32,
+                    ((ob.y0 + ob.y1) * 0.5) as f32,
+                ));
+                h.frame();
+            };
+
+        let mut app = ZiplynApp::default();
+        app.set_lang(Lang::En);
+        app.integration.category = 0;
+        let mut h = Harness::with(
+            cpui_test::Setup::new().size(900, 760),
+            GeneralSettingsHost { app, opened: false },
+        );
+        h.frame();
+        assert!(h.find(Role::Label, "Language").is_some());
+
+        let dir = tempfile::tempdir().unwrap();
+        let pref_file = dir.path().join("preferences.json");
+        let persist_and_check = |app: &ZiplynApp, expected_json: &str| {
+            let prefs = Preferences {
+                lang: app.lang_pref(),
+                appearance: app.appearance(),
+                settings: app.preferences.clone(),
+            };
+            prefs.save(&pref_file).unwrap();
+            let raw = std::fs::read_to_string(&pref_file).unwrap();
+            let json: serde_json::Value = serde_json::from_str(&raw).unwrap();
+            assert_eq!(json["language"], expected_json);
+            let reloaded = Preferences::load_from(&pref_file).unwrap();
+            assert_eq!(reloaded.lang, app.lang_pref());
+            assert_eq!(reloaded.resolved_lang(), app.lang());
+        };
+
+        // Switch English -> 简体中文
+        pick_lang_option(&mut h, "English", "简体中文");
+        assert_eq!(h.app.app.lang_pref(), LangPreference::ZhCn);
+        assert_eq!(h.app.app.lang(), Lang::ZhCn);
+        assert!(h.find(Role::Label, "界面语言").is_some());
+        persist_and_check(&h.app.app, "zh-CN");
+
+        // Switch 简体中文 -> 跟随系统
+        pick_lang_option(&mut h, "简体中文", "跟随系统");
+        assert_eq!(h.app.app.lang_pref(), LangPreference::System);
+        assert_eq!(h.app.app.lang(), Lang::detect_system());
+        persist_and_check(&h.app.app, "system");
+
+        // Switch System/跟随系统 -> English
+        let sys_label = h.app.app.t("opt_sys");
+        pick_lang_option(&mut h, sys_label, "English");
+        assert_eq!(h.app.app.lang_pref(), LangPreference::En);
+        assert_eq!(h.app.app.lang(), Lang::En);
+        assert!(h.find(Role::Label, "Language").is_some());
+        persist_and_check(&h.app.app, "en");
     }
 }

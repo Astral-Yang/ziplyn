@@ -62,7 +62,9 @@ mod win_com {
         CLASS_E_CLASSNOTAVAILABLE, CLASS_E_NOAGGREGATION, E_INVALIDARG, E_NOTIMPL, E_OUTOFMEMORY,
         E_POINTER, HMODULE, MAX_PATH, S_FALSE, S_OK,
     };
-    use windows::Win32::Globalization::GetUserDefaultUILanguage;
+    use windows::Win32::Globalization::{
+        GetUserDefaultUILanguage, GetUserPreferredUILanguages, MUI_LANGUAGE_NAME,
+    };
     use windows::Win32::Graphics::Gdi::{
         CreateCompatibleDC, CreateDIBSection, DeleteDC, DeleteObject, SelectObject, BITMAPINFO,
         BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS, HBITMAP, HGDIOBJ,
@@ -98,6 +100,32 @@ mod win_com {
     static LIVE_OBJECTS: AtomicUsize = AtomicUsize::new(0);
 
     fn is_zh_cn() -> bool {
+        let mut num_langs = 0u32;
+        let mut buf_len = 0u32;
+        if unsafe {
+            GetUserPreferredUILanguages(MUI_LANGUAGE_NAME, &mut num_langs, None, &mut buf_len)
+        }
+        .is_ok()
+            && buf_len > 0
+        {
+            let mut buf = vec![0u16; buf_len as usize];
+            if unsafe {
+                GetUserPreferredUILanguages(
+                    MUI_LANGUAGE_NAME,
+                    &mut num_langs,
+                    Some(PWSTR(buf.as_mut_ptr())),
+                    &mut buf_len,
+                )
+            }
+            .is_ok()
+            {
+                let used = (buf_len as usize).min(buf.len());
+                let langs = crate::menu::parse_utf16_multi_sz(&buf[..used]);
+                if !langs.is_empty() {
+                    return crate::menu::match_preferred_zh(&langs).unwrap_or(false);
+                }
+            }
+        }
         (unsafe { GetUserDefaultUILanguage() } & 0x3ff) == 4
     }
 

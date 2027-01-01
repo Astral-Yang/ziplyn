@@ -183,6 +183,56 @@ impl MenuPreferences {
     }
 }
 
+/// Parse a Windows double-NUL-terminated UTF-16 multi-string (`GetUserPreferredUILanguages`)
+/// into BCP-47 language tags.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub fn parse_utf16_multi_sz(buf: &[u16]) -> Vec<String> {
+    let mut out = Vec::new();
+    for slice in buf.split(|&unit| unit == 0) {
+        if slice.is_empty() {
+            break;
+        }
+        out.push(String::from_utf16_lossy(slice));
+    }
+    out
+}
+
+/// Match an ordered preferred language list (`zh*` -> `Some(true)`, `en*` -> `Some(false)`,
+/// unmatched -> `None` so callers fall back to English).
+#[cfg_attr(not(windows), allow(dead_code))]
+pub fn match_preferred_zh(langs: &[String]) -> Option<bool> {
+    langs.iter().find_map(|tag| {
+        let primary = tag.trim().split(['-', '_', '.', '@']).next().unwrap_or("");
+        if primary.eq_ignore_ascii_case("zh") {
+            Some(true)
+        } else if primary.eq_ignore_ascii_case("en") {
+            Some(false)
+        } else {
+            None
+        }
+    })
+}
+
+/// Decide whether and what `(MenuPreferences, Option<bool>)` should be written to
+/// the Windows Registry when syncing the app's language preference (`None` = follow
+/// system, `Some(true)` = Chinese, `Some(false)` = English).
+///
+/// Keeps side effects minimal when the context menu is neither installed nor
+/// previously configured.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub fn plan_lang_sync(
+    existing: Option<(MenuPreferences, Option<bool>)>,
+    installed: bool,
+    target: Option<bool>,
+) -> Option<(MenuPreferences, Option<bool>)> {
+    match existing {
+        Some((prefs, old_lang)) if old_lang != target => Some((prefs, target)),
+        Some(_) => None,
+        None if installed && target.is_some() => Some((MenuPreferences::default(), target)),
+        None => None,
+    }
+}
+
 #[cfg(windows)]
 impl MenuPreferences {
     fn key(packaged: bool) -> &'static str {
@@ -192,27 +242,38 @@ impl MenuPreferences {
             r"Software\Ziplyn\Explorer"
         }
     }
-    pub fn read(packaged: bool) -> std::io::Result<(Self, Option<bool>)> {
+    /// Read stored `(MenuPreferences, lang_override)` only if the Registry value exists.
+    pub fn read_existing(packaged: bool) -> std::io::Result<Option<(Self, Option<bool>)>> {
         use winreg::{enums::HKEY_CURRENT_USER, RegKey};
         match RegKey::predef(HKEY_CURRENT_USER)
             .open_subkey(Self::key(packaged))
             .and_then(|key| key.get_value::<String, _>("MenuPreferences"))
         {
-            Ok(json) => Ok(serde_json::from_str(&json)?),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok((Self::default(), None)),
+            Ok(json) => Ok(Some(serde_json::from_str(&json)?)),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
             Err(e) => Err(e),
         }
+    }
+    pub fn read(packaged: bool) -> std::io::Result<(Self, Option<bool>)> {
+        Ok(Self::read_existing(packaged)?.unwrap_or_else(|| (Self::default(), None)))
     }
     pub fn load(packaged: bool) -> std::io::Result<Self> {
         Ok(Self::read(packaged)?.0)
     }
-    pub fn save(&self, zh: bool, packaged: bool) -> std::io::Result<()> {
+    /// Persist menu preferences with an optional explicit language override
+    /// (`None` = follow system language, `Some(true)` = Chinese, `Some(false)` = English).
+    pub fn save(
+        &self,
+        lang_override: Option<bool>,
+        err_zh: bool,
+        packaged: bool,
+    ) -> std::io::Result<()> {
         use std::io::{Error, ErrorKind};
         use winreg::{enums::HKEY_CURRENT_USER, RegKey};
         if self.flat && packaged {
             return Err(Error::new(
                 ErrorKind::Unsupported,
-                if zh {
+                if err_zh {
                     "Windows 11 新版菜单会自动合并同一应用的命令，MSIX 不支持平铺。"
                 } else {
                     "Windows 11 groups commands by app. Flat menus are unavailable for MSIX."
@@ -239,7 +300,7 @@ impl MenuPreferences {
             Err(e) if e.kind() == ErrorKind::NotFound => None,
             Err(e) => return Err(e),
         };
-        let json = serde_json::to_string(&(self, Some(zh)))?;
+        let json = serde_json::to_string(&(self, lang_override))?;
         key.set_value(name, &json)?;
         if key.get_value::<String, _>(name).as_ref().ok() != Some(&json) {
             if let Some(value) = old {
@@ -315,5 +376,61 @@ mod tests {
         let json = serde_json::to_string(&enabled).unwrap();
         let roundtrip: MenuPreferences = serde_json::from_str(&json).unwrap();
         assert!(roundtrip.preview_archive);
+    }
+
+    #[test]
+    fn preferred_language_matching_and_multi_sz_parsing() {
+        let buf: Vec<u16> = "zh-Hans-CN\0en-US\0\0ignored\0\0".encode_utf16().collect();
+        let langs = parse_utf16_multi_sz(&buf);
+        assert_eq!(langs, vec!["zh-Hans-CN", "en-US"]);
+        assert_eq!(match_preferred_zh(&langs), Some(true));
+        assert_eq!(
+            match_preferred_zh(&["en-US".into(), "zh-CN".into()]),
+            Some(false)
+        );
+        assert_eq!(match_preferred_zh(&["ja-JP".into(), "fr-FR".into()]), None);
+    }
+
+    #[test]
+    fn plan_lang_sync_handles_explicit_override_system_reset_and_uninstalled_noop() {
+        let custom = MenuPreferences {
+            flat: true,
+            ..Default::default()
+        };
+        // Uninstalled & no prior config: never writes Registry.
+        assert_eq!(plan_lang_sync(None, false, Some(true)), None);
+        assert_eq!(plan_lang_sync(None, false, Some(false)), None);
+        assert_eq!(plan_lang_sync(None, false, None), None);
+
+        // Installed & no prior config: explicit override writes Default + Some(zh); System is no-op.
+        assert_eq!(
+            plan_lang_sync(None, true, Some(true)),
+            Some((MenuPreferences::default(), Some(true)))
+        );
+        assert_eq!(
+            plan_lang_sync(None, true, Some(false)),
+            Some((MenuPreferences::default(), Some(false)))
+        );
+        assert_eq!(plan_lang_sync(None, true, None), None);
+
+        // Existing config: switching to System clears override back to None while preserving prefs.
+        assert_eq!(
+            plan_lang_sync(Some((custom.clone(), Some(true))), true, None),
+            Some((custom.clone(), None))
+        );
+        assert_eq!(
+            plan_lang_sync(Some((custom.clone(), Some(true))), false, None),
+            Some((custom.clone(), None))
+        );
+        // Existing config: switching explicit override updates it; same value is no-op.
+        assert_eq!(
+            plan_lang_sync(Some((custom.clone(), None)), true, Some(false)),
+            Some((custom.clone(), Some(false)))
+        );
+        assert_eq!(
+            plan_lang_sync(Some((custom.clone(), Some(false))), true, Some(false)),
+            None
+        );
+        assert_eq!(plan_lang_sync(Some((custom, None)), true, None), None);
     }
 }

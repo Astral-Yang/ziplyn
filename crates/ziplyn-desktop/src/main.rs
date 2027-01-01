@@ -154,7 +154,7 @@ fn prompt_defaults(extensions: &[&str]) {
     }
     let list = extensions.join(", ");
     let message = if matches!(
-        ziplyn_desktop::preferences::Preferences::load().lang,
+        ziplyn_desktop::preferences::Preferences::load().resolved_lang(),
         ziplyn_desktop::i18n::Lang::ZhCn
     ) {
         format!("Windows 的默认应用记录中仍有 Ziplyn：\n{list}\n\n如果文件图标或打开方式未恢复，可重新选择应用。现在打开“默认应用”设置吗？")

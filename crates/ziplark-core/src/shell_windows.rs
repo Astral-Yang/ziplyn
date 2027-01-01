@@ -353,9 +353,7 @@ pub fn install_localized(_zh: bool) -> Result<()> {
     Ok(result?)
 }
 pub fn install() -> Result<()> {
-    install_localized(
-        unsafe { windows_sys::Win32::Globalization::GetUserDefaultUILanguage() } & 0x3ff == 4,
-    )
+    install_localized(crate::locale::detect_windows_locale() == crate::locale::SystemLocale::Zh)
 }
 pub fn uninstall() -> Result<()> {
     if package_family().is_some() {
