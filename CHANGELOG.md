@@ -6,6 +6,8 @@ This project adheres to [Semantic Versioning](https://semver.org).
 ## [1.1.2] — 2027-01
 
 ### Added
+- **Eight New Desktop Languages** (`0c80383`) — Added Japanese, Korean, German, French, Spanish, Brazilian Portuguese, Russian, and Traditional Chinese. Ziplyn can follow the system language or remember your choice of ten languages in Settings. Some messages still fall back to English.
+- **Password Vault Per-Row Reveal, Picker Popover & Label Editing** (`531f153`): Added per-entry show/hide password toggles in the vault list, replaced the saved-password dropdown in password dialogs and quick extract with a popover picker that previews masked or revealed entries, and added inline editing of vault entry labels (normalized and synced across windows).
 - **Master Password Vault Mode & Revealable Password Inputs** (`ffb05e7`): Added an optional **Master Password** encryption mode for the password vault (`PBKDF2-HMAC-SHA256` with 600,000 iterations + `AES-256-CTR` / `HMAC-SHA256`, `ZPV1` protector `3`) suited for auto-restoring drives and portable cross-PC use while keeping OS key protection (Windows DPAPI / macOS Keychain / Linux Secret Service) as the default; includes Settings and Vault dialog management, multi-window key sync, quick-extract inline unlock, safe backup-on-reset, and native temporary password reveal toggles across all password inputs.
 - **Linux ARM64 (`aarch64-unknown-linux-gnu`) Support** (`99715a1`): Added `ubuntu-24.04-arm` CI checks and release packaging for Linux ARM64 (`.deb`, AppImage, and CLI/MCP tarball with ELF architecture and GLIBC ≤ 2.35 verification), updated the in-app updater to match Linux `aarch64` assets (`Ziplyn-<version>-aarch64.AppImage` and `ziplyn_<version>_arm64.deb`), and updated documentation.
 - **System Language Following & Localized Context Menus** (`6afc17c`): Added shared system locale detection (`ziplark-core::locale`) and defaulted preferences to `LangPreference::System` (persisted as `"system"` so saving unrelated settings does not freeze a detected locale); declared `CFBundleLocalizations` (`en`, `zh-Hans`) on macOS; added `shell::install_localized` for OS file-manager menus; and updated the Windows shell extension to check `GetUserPreferredUILanguages` (with `GetUserDefaultUILanguage` fallback) and sync explicit language overrides to the registry (`plan_lang_sync`).
@@ -26,6 +28,8 @@ This project adheres to [Semantic Versioning](https://semver.org).
 - **Third-Party Licenses & Formatting** (`12c4e29`, `1477866`): Updated `THIRD_PARTY_LICENSES.md` for `zip` 9.10.1 and removed stale entries, and applied `rustfmt` to the desktop crate.
 
 ### Fixed
+- **Desktop Task Messages and Overwrite Prompts** (`0c80383`) — Localized archive edit results and common password, safety limit, damaged archive, and missing volume errors. Overwrite prompts now use structured file conflicts, so unrelated errors containing `already exists` no longer trigger them. CLI and MCP error output is unchanged.
+- **File List Shifting on Row Selection** (`3ccc237`): The selection bar above the file list is now always rendered at a fixed height (showing the archive entry count and total size when nothing is selected), so checking or clicking a row no longer pushes the list down and double-clicks no longer land on the wrong row; the redundant "Drag selected rows to export" hint was removed.
 - **Duplicate Classic Context Menu on `.lnk` Shortcuts** ([#22](https://github.com/Astral-Yang/ziplyn/issues/22), `b0c0099`): Skipped `CMF_VERBSONLY` (preventing duplicate classic menu entries on `.lnk` shortcuts when `CShellLink` queries the target object) and unsupported `CMF_OPTIMIZEFORINVOKE` string-verb queries in `ClassicMenu`, with native regression tests.
 - **Custom Split Volume Unit Sync & `TB` Support** (`c214ca6`): Added `TB` (`T`/`TB`/`TiB`) to the custom split volume unit dropdown and kept the dropdown synchronized with inline unit suffixes when typing, pasting, submitting, or leaving focus.
 - **OS Clutter Exclusion Default** (`7b4b9b2`): Implemented `Default` for `CompressionFilterSettings` so `exclude_os_clutter` is enabled by default, and added `is_empty()` so the "no filters enabled" hint in the create workspace and settings sheet only appears when no rules are active.
@@ -38,6 +42,8 @@ This project adheres to [Semantic Versioning](https://semver.org).
 ### 中文说明
 
 #### 新增
+- **桌面端新增八种语言**（`0c80383`）— 新增日语、韩语、德语、法语、西班牙语、巴西葡萄牙语、俄语和繁体中文。桌面端可跟随系统语言，也可在设置中从十种语言中选择并保存偏好。部分提示仍会显示英文。
+- **密码本逐条显示、选择弹出框与备注编辑**（`531f153`）：密码本列表支持逐条显示/隐藏密码；密码对话框与快捷解压中的已保存密码下拉框改为弹出式选择器，可预览掩码或明文条目；并支持直接修改密码条目备注（自动规范化并多窗口同步）。
 - **主密码加密模式与密码框临时显示按钮**（`ffb05e7`）：为密码本新增可选的**主密码加密模式**（`PBKDF2-HMAC-SHA256` 600,000 次迭代 + `AES-256-CTR` / `HMAC-SHA256`，`ZPV1` protector `3`），适合硬盘自动还原或跨设备便携场景，同时保持系统密钥保护（Windows DPAPI / macOS 钥匙串 / Linux Secret Service）为默认模式；支持在设置页与密码本对话框中切换/修改/锁定/重置备份、多窗口密钥同步、快捷解压内联解锁，并为全部密码输入框添加了原生临时显示切换按钮。
 - **Linux ARM64（`aarch64-unknown-linux-gnu`）支持**（`99715a1`）：新增 `ubuntu-24.04-arm` CI 检查与 Linux ARM64 发布打包（`.deb`、AppImage 与 CLI/MCP 压缩包，含 ELF 架构与 GLIBC ≤ 2.35 校验），更新应用内更新器以匹配 Linux `aarch64` 安装包（`Ziplyn-<version>-aarch64.AppImage` 与 `ziplyn_<version>_arm64.deb`），并更新说明文档。
 - **跟随系统语言偏好与右键菜单本地化**（`6afc17c`）：新增共享的系统语言检测（`ziplark-core::locale`）并将默认配置设为 `LangPreference::System`（持久化为 `"system"`，避免保存其他设置时固化检测到的语言）；在 macOS `Info.plist` 中声明 `CFBundleLocalizations`（`en`、`zh-Hans`）；新增 `shell::install_localized` 支持系统文件管理器菜单本地化；并让 Windows 外壳扩展优先读取 `GetUserPreferredUILanguages`（回退至 `GetUserDefaultUILanguage`），同时通过 `plan_lang_sync` 将显式语言覆盖同步至注册表。
@@ -58,6 +64,8 @@ This project adheres to [Semantic Versioning](https://semver.org).
 - **第三方许可清单与代码格式整理**（`12c4e29`、`1477866`）：随 `zip` 9.10.1 等依赖更新 `THIRD_PARTY_LICENSES.md`，移除过期条目并执行 `rustfmt`。
 
 #### 修复
+- **任务提示与覆盖确认**（`0c80383`）— 补齐压缩包条目增删、重命名结果及密码错误、触发安全限制、压缩包损坏和缺少分卷等常见提示的翻译。覆盖确认改为按文件冲突类型触发，避免其他错误信息中出现 `already exists` 时误弹确认框。CLI 和 MCP 的错误输出保持不变。
+- **选中条目时文件列表下移**（`3ccc237`）：文件列表上方的选中栏改为始终以固定高度显示（未选中时显示归档条目总数与总大小），勾选或点击条目不再把列表往下推，双击也不会再误中其他行；同时移除了多余的“直接拖出选中项即可导出”提示。
 - **`.lnk` 快捷方式上经典右键菜单重复**（[#22](https://github.com/Astral-Yang/ziplyn/issues/22)，`b0c0099`）：在 `ClassicMenu` 中跳过 `CMF_VERBSONLY`（避免 `CShellLink` 查询目标对象时出现重复经典菜单项）以及不支持的 `CMF_OPTIMIZEFORINVOKE` 字符串动词查询，并补充原生回归测试。
 - **自定义分卷单位下拉框同步与 `TB` 支持**（`c214ca6`）：为自定义分卷单位下拉框添加 `TB`（`T`/`TB`/`TiB`），并在输入、粘贴、提交及失焦时与输入框内联单位后缀保持同步。
 - **默认启用系统杂项文件排除**（`7b4b9b2`）：为 `CompressionFilterSettings` 手动实现 `Default`，使 `exclude_os_clutter` 默认开启，并新增 `is_empty()` 以便仅在无任何规则启用时显示“未启用过滤规则”提示。
