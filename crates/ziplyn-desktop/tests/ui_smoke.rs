@@ -362,9 +362,7 @@ fn drag_out_staging_extracts_selected_entries_and_cleans_up_on_close() {
 
     harness.app.select_all_visible();
     harness.frame();
-    assert!(harness
-        .find(Role::Label, "Drag selected rows to export")
-        .is_some());
+    assert!(harness.find(Role::Label, "1 selected").is_some());
 
     harness.app.start_stage_drag_out();
     pump_until(&mut harness, |a| {

@@ -976,12 +976,33 @@ fn render_file_pane(app: &mut ZiplynApp, ui: &mut Ui<'_>) {
             ui.separator();
         }
 
-        // 3. Contextual selection bar (shown only when rows are checked)
-        if selected_count > 0 {
+        // 3. Selection bar: always rendered at a fixed height so checking a row never
+        // shifts the list below it (which also kept double-clicks landing on the wrong row).
+        let selection_bar_h = t.control_height_sm + 12.0;
+        if selected_count == 0 {
             ui.row()
                 .w_fill()
+                .h(selection_bar_h)
                 .px(10)
-                .py(6)
+                .gap(6)
+                .items_center()
+                .children(|ui| {
+                    let total = crate::format::fmt_bytes(archive_total_size);
+                    ui.text(if zh {
+                        format!("共 {archive_entry_count} 项 · {total}")
+                    } else {
+                        format!("{archive_entry_count} items · {total}")
+                    })
+                    .muted()
+                    .text_sm()
+                    .tabular_nums(true);
+                });
+            ui.separator();
+        } else {
+            ui.row()
+                .w_fill()
+                .h(selection_bar_h)
+                .px(10)
                 .gap(6)
                 .items_center()
                 .bg(t.background.mix(t.accent, 0.10))
@@ -1025,15 +1046,6 @@ fn render_file_pane(app: &mut ZiplynApp, ui: &mut Ui<'_>) {
                         if copy_btn.clicked() {
                             want_copy_sel = true;
                         }
-                    }
-                    if !has_right_pane {
-                        ui.text(if zh {
-                            "直接拖出选中项即可导出"
-                        } else {
-                            "Drag selected rows to export"
-                        })
-                        .muted()
-                        .text_sm();
                     }
                     if can_modify && selected_count == 1 {
                         let btn = ui
