@@ -2521,31 +2521,31 @@ mod tests {
 
     #[test]
     fn opens_and_extracts_zip_in_background_with_progress() {
-        let dir = std::env::temp_dir().join(format!("ziplyn-task-ok-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(&dir).unwrap();
-        let archive = dir.join("sample.zip");
-        let out_dir = dir.join("out");
+        let dir = tempfile::tempdir().unwrap();
+        let archive = dir.path().join("sample.zip");
+        let out_dir = dir.path().join("out");
         make_test_zip(&archive, 5, 1024);
 
         let mut runner = TaskRunner::new();
-        let _task = runner.spawn_open(archive.clone(), None, None);
-
-        let mut opened = false;
-        for _ in 0..200 {
-            for ev in runner.drain_events() {
-                if let TaskEvent::Opened { info, tree, .. } = ev {
+        let deadline = Instant::now() + Duration::from_secs(30);
+        let next_event = |runner: &TaskRunner, phase: &str| {
+            runner
+                .rx
+                .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+                .unwrap_or_else(|err| panic!("waiting for {phase}: {err}"))
+        };
+        let _open = runner.spawn_open(archive.clone(), None, None);
+        loop {
+            match next_event(&runner, "Opened") {
+                TaskEvent::Progress { .. } => continue,
+                TaskEvent::Opened { info, tree, .. } => {
                     assert_eq!(info.entries.len(), 5);
                     assert_eq!(tree.total_files(), 5);
-                    opened = true;
+                    break;
                 }
+                event => panic!("expected Opened, got {event:?}"),
             }
-            if opened {
-                break;
-            }
-            thread::sleep(Duration::from_millis(10));
         }
-        assert!(opened, "expected Opened event");
 
         let _task = runner.spawn_extract(ExtractRequest {
             archive,
@@ -2563,24 +2563,19 @@ mod tests {
         });
 
         let mut saw_progress = false;
-        let mut extracted_files = 0;
-        for _ in 0..200 {
-            for ev in runner.drain_events() {
-                match ev {
-                    TaskEvent::Progress { .. } => saw_progress = true,
-                    TaskEvent::Extracted { report, .. } => extracted_files = report.files_written,
-                    _ => {}
-                }
+        let report = loop {
+            match next_event(&runner, "Extracted") {
+                TaskEvent::Progress { .. } => saw_progress = true,
+                TaskEvent::Extracted { report, .. } => break report,
+                event => panic!("expected Extracted, got {event:?}"),
             }
-            if extracted_files > 0 {
-                break;
-            }
-            thread::sleep(Duration::from_millis(10));
-        }
+        };
         assert!(saw_progress, "expected at least one Progress event");
-        assert_eq!(extracted_files, 5);
-        assert!(out_dir.join("dir/item_0000.txt").exists());
-        let _ = fs::remove_dir_all(&dir);
+        assert_eq!(report.files_written, 5, "{report:?}");
+        for i in 0..5 {
+            let path = out_dir.join(format!("dir/item_{i:04}.txt"));
+            assert_eq!(fs::read(path).unwrap(), [b'A'; 1024]);
+        }
     }
 
     #[test]
