@@ -1054,10 +1054,10 @@ fn password_dialog_pick_saved_selects_fills_and_unlocks() {
     }
 
     let pick = h
-        .all(Role::ComboBox)
+        .all(Role::Label)
         .into_iter()
-        .find(|e| e.node.value().is_some_and(|v| v.contains("已保存")))
-        .expect("pick saved combobox");
+        .find(|e| e.name().is_some_and(|v| v.contains("已保存")))
+        .expect("pick saved label");
     let b = pick.node.bounds().unwrap();
     h.click_at((((b.x0 + b.x1) * 0.5) as f32, ((b.y0 + b.y1) * 0.5) as f32));
     for _ in 0..8 {
@@ -1065,7 +1065,7 @@ fn password_dialog_pick_saved_selects_fills_and_unlocks() {
         thread::sleep(Duration::from_millis(10));
     }
     let right_opt = h
-        .all(Role::ListBoxOption)
+        .all(Role::Label)
         .into_iter()
         .find(|e| e.name().is_some_and(|n| n.contains("RightEntry")))
         .expect("RightEntry option");
@@ -1076,12 +1076,12 @@ fn password_dialog_pick_saved_selects_fills_and_unlocks() {
     ));
     h.frame();
 
-    // Dropdown retains selection, masked input is filled, and Unlock becomes enabled.
+    // Picker retains selection, masked input is filled, and Unlock becomes enabled.
     assert!(h.find(Role::Button, "解锁").is_some());
     assert!(h
-        .all(Role::ComboBox)
+        .all(Role::Label)
         .into_iter()
-        .any(|e| e.node.value().is_some_and(|v| v.contains("RightEntry"))));
+        .any(|e| e.name().is_some_and(|v| v.contains("RightEntry"))));
     assert!(h
         .find(Role::Label, "已从密码本选择，点击解锁直接尝试。")
         .is_some());

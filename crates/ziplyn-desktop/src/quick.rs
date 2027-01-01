@@ -518,6 +518,7 @@ struct QuickPasswordState {
     label_input: String,
     save_mode: PasswordSaveMode,
     selected_saved_id: Option<u64>,
+    picker_revealed: std::collections::HashSet<u64>,
     skipped_auto: bool,
     /// Batch-local password when user selects `Once` on a multi-archive quick job.
     /// Cleared automatically when this quick batch completes, cancels, or drops.
@@ -956,6 +957,7 @@ impl Quick {
                 self.pw_state.label_input.clear();
                 self.pw_state.save_mode = self.options.settings.password_save_mode;
                 self.pw_state.selected_saved_id = None;
+                self.pw_state.picker_revealed.clear();
                 self.pw_state.skipped_auto = skipped;
                 self.pw_state.prompt_msg = if tried_clip_manual {
                     if tried_count == 0 && !bad_password {
@@ -1044,6 +1046,7 @@ impl Quick {
                     zeroize_clear(&mut self.pw_state.input);
                     self.pw_state.label_input.clear();
                     self.pw_state.selected_saved_id = None;
+                    self.pw_state.picker_revealed.clear();
                     self.pw_state.save_mode = self.options.settings.password_save_mode;
                     self.pw_state.skipped_auto = false;
                     self.pw_state.prompting = true;
@@ -1199,11 +1202,34 @@ impl Quick {
         }
         self.active = None;
     }
+    fn prune_picker_state(&mut self, clear_all: bool) {
+        if clear_all || self.vault.is_locked() {
+            self.pw_state.picker_revealed.clear();
+            if self.pw_state.selected_saved_id.take().is_some() {
+                zeroize_clear(&mut self.pw_state.input);
+            }
+            return;
+        }
+        let saved = self.vault.saved_entries();
+        self.pw_state
+            .picker_revealed
+            .retain(|id| saved.iter().any(|e| e.id == *id));
+        if self
+            .pw_state
+            .selected_saved_id
+            .is_some_and(|id| !saved.iter().any(|e| e.id == id))
+        {
+            self.pw_state.selected_saved_id = None;
+            zeroize_clear(&mut self.pw_state.input);
+        }
+    }
     fn handle_vault_event(&mut self, ev: crate::vault::VaultEvent) {
         match &ev {
-            crate::vault::VaultEvent::ModeChanged { op, .. } => {
+            crate::vault::VaultEvent::ModeChanged { op, cleared, .. } => {
                 let op = *op;
+                let cleared = *cleared;
                 let _ = self.vault.apply_event(ev);
+                self.prune_picker_state(cleared);
                 zeroize_clear(&mut self.pw_state.vault_unlock_input);
                 self.pw_state.vault_unlock_busy = false;
                 self.pw_state.vault_unlock_error = None;
@@ -1213,6 +1239,23 @@ impl Quick {
                 {
                     self.pw_state.skipped_auto = true;
                 }
+            }
+            crate::vault::VaultEvent::Updated { cleared, .. } => {
+                let cleared = *cleared;
+                if let Some(err) = self.vault.apply_event(ev) {
+                    self.cleanup_warnings.push(err);
+                }
+                self.prune_picker_state(cleared);
+            }
+            crate::vault::VaultEvent::Reloaded { .. } => {
+                if let Some(err) = self.vault.apply_event(ev) {
+                    self.cleanup_warnings.push(err);
+                }
+                self.prune_picker_state(false);
+            }
+            crate::vault::VaultEvent::Locked => {
+                let _ = self.vault.apply_event(ev);
+                self.prune_picker_state(true);
             }
             crate::vault::VaultEvent::MasterPasswordOpFailed { message, .. } => {
                 let zh = self.lang == Lang::ZhCn;
@@ -1486,11 +1529,6 @@ impl App for Quick {
                             self.pw_state.selected_saved_id = None;
                             zeroize_clear(&mut self.pw_state.input);
                         }
-                        let pick_saved_options = crate::vault::saved_picker_options(
-                            self.vault.saved_entries(),
-                            self.lang.s("pw_pick_saved"),
-                            zh,
-                        );
                         let pw_resp = ui
                             .text_input(&mut self.pw_state.input)
                             .password()
@@ -1511,14 +1549,19 @@ impl App for Quick {
                         if pw_resp.submitted() {
                             submit_pw = true;
                         }
-                        if !pick_saved_options.is_empty() {
+                        if !self.vault.saved_entries().is_empty() {
                             ui.key("quick-pw-pick-saved", |ui| {
-                                let mut selected = self.pw_state.selected_saved_id;
-                                let opts_ref: Vec<(Option<u64>, &str)> = pick_saved_options
-                                    .iter()
-                                    .map(|(k, v)| (*k, v.as_str()))
-                                    .collect();
-                                if ui.select(&mut selected, &opts_ref).w_fill().changed() {
+                                if let Some(selected) = crate::ui::render_saved_password_picker(
+                                    ui,
+                                    self.vault.saved_entries(),
+                                    self.pw_state.selected_saved_id,
+                                    &mut self.pw_state.picker_revealed,
+                                    self.lang.s("pw_pick_saved"),
+                                    self.lang.s("vault_show_pw"),
+                                    self.lang.s("vault_hide_pw"),
+                                    zh,
+                                    440.0,
+                                ) {
                                     self.pw_state.selected_saved_id = selected;
                                     zeroize_clear(&mut self.pw_state.input);
                                     if let Some(id) = selected {
@@ -1862,6 +1905,7 @@ impl App for Quick {
             self.pw_state.prompting = false;
             self.pw_state.skipped_auto = false;
             self.pw_state.selected_saved_id = None;
+            self.pw_state.picker_revealed.clear();
             zeroize_clear(&mut self.pw_state.input);
             self.pw_state.label_input.clear();
             if let Some((_, _, reply)) = self.pw_state.pending_nested_reply.take() {
@@ -1886,6 +1930,7 @@ impl App for Quick {
                 self.pw_state.prompting = false;
                 self.pw_state.skipped_auto = false;
                 self.pw_state.selected_saved_id = None;
+                self.pw_state.picker_revealed.clear();
                 zeroize_clear(&mut self.pw_state.input);
                 self.pw_state.label_input.clear();
                 let _ = reply.send(crate::task::NestedPasswordReply::TrySaved);
@@ -1895,6 +1940,7 @@ impl App for Quick {
                     self.pw_state.prompting = false;
                     self.pw_state.skipped_auto = false;
                     self.pw_state.selected_saved_id = None;
+                    self.pw_state.picker_revealed.clear();
                     self.pw_state.tried_clipboard_manual = false;
                     zeroize_clear(&mut self.pw_state.input);
                     self.pw_state.label_input.clear();
@@ -1911,6 +1957,7 @@ impl App for Quick {
                 }
             }
         } else if submit_pw && !self.pw_state.input.is_empty() {
+            self.pw_state.picker_revealed.clear();
             let selected_saved = self.pw_state.selected_saved_id.take().and_then(|id| {
                 self.vault
                     .saved_entries()
@@ -1994,6 +2041,7 @@ impl App for Quick {
             self.pw_state.vault_unlock_error = None;
             self.pw_state.label_input.clear();
             self.pw_state.selected_saved_id = None;
+            self.pw_state.picker_revealed.clear();
             if let Some((_, _, reply)) = self.pw_state.pending_nested_reply.take() {
                 let _ = reply.send(crate::task::NestedPasswordReply::Skip);
             } else {
@@ -2033,6 +2081,7 @@ impl App for Quick {
             self.pw_state.vault_unlock_error = None;
             self.pw_state.label_input.clear();
             self.pw_state.selected_saved_id = None;
+            self.pw_state.picker_revealed.clear();
             if let Some((_, _, reply)) = self.pw_state.pending_nested_reply.take() {
                 let _ = reply.send(crate::task::NestedPasswordReply::Cancel);
                 if let Some(t) = &mut self.active {
@@ -3044,11 +3093,11 @@ mod tests {
 
         let mut h = Harness::with(Setup::new().size(550, 400), q);
         h.frame();
-        // Saved password dropdown must be visible in Smart Extract.
+        // Saved password picker popover must be visible in Smart Extract.
         let pick = h
-            .all(Role::ComboBox)
+            .all(Role::Label)
             .into_iter()
-            .find(|e| e.node.value().is_some_and(|v| v.contains("已保存")))
+            .find(|e| e.name().is_some_and(|v| v.contains("已保存")))
             .expect("saved password picker in quick prompt");
         let b = pick.node.bounds().unwrap();
         h.click_at((((b.x0 + b.x1) * 0.5) as f32, ((b.y0 + b.y1) * 0.5) as f32));
@@ -3057,7 +3106,7 @@ mod tests {
             std::thread::sleep(std::time::Duration::from_millis(10));
         }
         let right_opt = h
-            .all(Role::ListBoxOption)
+            .all(Role::Label)
             .into_iter()
             .find(|e| e.name().is_some_and(|n| n.contains("Right")))
             .expect("Right option in quick dropdown");

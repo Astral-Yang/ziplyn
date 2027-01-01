@@ -56,6 +56,174 @@ pub const DLG_ASSOC_HINT: &str = "ziplyn-dlg-assoc-hint";
 #[cfg(windows)]
 pub const DLG_RESTART_EXPLORER: &str = "ziplyn-dlg-restart-explorer";
 
+/// Render the saved-password picker as a popover dropdown where every saved
+/// entry row has its own eye button to reveal or hide that password inline.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn render_saved_password_picker(
+    ui: &mut Ui<'_>,
+    entries: &[crate::vault::SavedPasswordEntry],
+    selected_id: Option<u64>,
+    revealed_ids: &mut std::collections::HashSet<u64>,
+    placeholder: &str,
+    tip_show: &str,
+    tip_hide: &str,
+    zh: bool,
+    fallback_width: f32,
+) -> Option<Option<u64>> {
+    if entries.is_empty() {
+        return None;
+    }
+    let t = ui.theme();
+    let trigger_label = selected_id
+        .and_then(|id| entries.iter().find(|e| e.id == id))
+        .map(|e| crate::vault::format_saved_picker_entry(e, zh, false))
+        .unwrap_or_else(|| placeholder.to_string());
+    let (_, trigger) = ui
+        .row()
+        .w_fill()
+        .h(t.control_height)
+        .px(10)
+        .gap(8)
+        .items_center()
+        .rounded(t.radius)
+        .bg(t.surface)
+        .border(1, t.border)
+        .hover(|s| s.border(1, t.border_strong))
+        .children_with_response(|ui| {
+            if selected_id.is_none() {
+                ui.text(trigger_label).text_sm().truncate().muted();
+            } else {
+                ui.text(trigger_label).text_sm().truncate();
+            }
+            ui.spacer();
+            ui.icon(IconName::ChevronDown)
+                .size(14)
+                .text_color(t.muted_foreground);
+        });
+    if trigger.hovered() {
+        ui.set_cursor(cpui::CursorIcon::Pointer);
+    }
+    let width = if trigger.rect().w > 40.0 {
+        trigger.rect().w
+    } else {
+        fallback_width
+    };
+    let row_h = t.row_height.max(28.0);
+    let clear_label = if zh {
+        "清除选择"
+    } else {
+        "Clear selection"
+    };
+    let mut chosen: Option<Option<u64>> = None;
+    let mut toggle_reveal: Option<u64> = None;
+
+    ui.popover(&trigger).w(width).children(|ui| {
+        ui.column().w_fill().gap(2).children(|ui| {
+            let mut render_rows = |ui: &mut Ui<'_>, pad_right: bool| {
+                ui.column()
+                    .w_fill()
+                    .gap(2)
+                    .pr(if pad_right { 4 } else { 0 })
+                    .children(|ui| {
+                        for e in entries {
+                            let revealed = revealed_ids.contains(&e.id);
+                            let label = crate::vault::format_saved_picker_entry(e, zh, revealed);
+                            let is_selected = selected_id == Some(e.id);
+                            ui.row().w_fill().gap(4).items_center().children(|ui| {
+                                let (_, row_resp) = ui
+                                    .row()
+                                    .w_fill()
+                                    .min_h(row_h)
+                                    .px(8)
+                                    .gap(6)
+                                    .items_center()
+                                    .rounded(t.radius_sm)
+                                    .bg(if is_selected { t.muted } else { t.surface })
+                                    .hover(|s| s.bg(t.muted))
+                                    .children_with_response(|ui| {
+                                        if is_selected {
+                                            ui.text(label).text_sm().truncate().font_medium();
+                                        } else {
+                                            ui.text(label).text_sm().truncate();
+                                        }
+                                        ui.spacer();
+                                        if is_selected {
+                                            ui.icon(IconName::Check).size(13).text_color(t.accent);
+                                        }
+                                    });
+                                if row_resp.hovered() {
+                                    ui.set_cursor(cpui::CursorIcon::Pointer);
+                                }
+                                if row_resp.clicked() {
+                                    chosen = Some(Some(e.id));
+                                    ui.close_popover();
+                                }
+                                if ui
+                                    .button(if revealed {
+                                        format!("Hide saved option {}", e.id)
+                                    } else {
+                                        format!("Show saved option {}", e.id)
+                                    })
+                                    .icon(if revealed {
+                                        IconName::EyeOff
+                                    } else {
+                                        IconName::Eye
+                                    })
+                                    .ghost()
+                                    .small()
+                                    .icon_only()
+                                    .tooltip(if revealed { tip_hide } else { tip_show })
+                                    .clicked()
+                                {
+                                    toggle_reveal = Some(e.id);
+                                }
+                            });
+                        }
+                    });
+            };
+            if entries.len() > 7 {
+                ui.scroll().w_fill().h(220.0).children(|ui| {
+                    render_rows(ui, true);
+                });
+            } else {
+                render_rows(ui, false);
+            }
+            if selected_id.is_some() {
+                ui.separator();
+                let (_, clear_resp) = ui
+                    .row()
+                    .w_fill()
+                    .min_h(row_h)
+                    .px(8)
+                    .items_center()
+                    .rounded(t.radius_sm)
+                    .bg(t.surface)
+                    .hover(|s| s.bg(t.muted))
+                    .children_with_response(|ui| {
+                        ui.text(clear_label).text_sm().muted();
+                        ui.spacer();
+                    });
+                if clear_resp.hovered() {
+                    ui.set_cursor(cpui::CursorIcon::Pointer);
+                }
+                if clear_resp.clicked() {
+                    chosen = Some(None);
+                    ui.close_popover();
+                }
+            }
+        });
+    });
+
+    if chosen.is_some() {
+        revealed_ids.clear();
+    } else if let Some(id) = toggle_reveal {
+        if !revealed_ids.remove(&id) {
+            revealed_ids.insert(id);
+        }
+    }
+    chosen
+}
+
 pub fn any_modal_open(ui: &Ui<'_>) -> bool {
     [
         SHEET_SETTINGS,

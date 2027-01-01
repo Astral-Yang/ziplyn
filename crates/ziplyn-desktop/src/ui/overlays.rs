@@ -2590,8 +2590,11 @@ fn render_vault_dialog(app: &mut ZiplynApp, ui: &mut Ui<'_>) {
     let lbl_clear_session = app.t("vault_clear_session");
     let lbl_clear_saved = app.t("vault_clear_saved");
     let lbl_close = app.t("btn_close");
-    let lbl_show = app.t("btn_show");
-    let lbl_hide = app.t("btn_hide");
+    let tip_show_pw = app.t("vault_show_pw");
+    let tip_hide_pw = app.t("vault_hide_pw");
+    let tip_edit_label = app.t("vault_edit_label");
+    let lbl_save = app.t("btn_save");
+    let lbl_cancel = app.t("btn_cancel");
     let lbl_locate = app.t("vault_locate_file");
     let lbl_reset_corrupt = app.t("vault_reset_corrupt");
     let lbl_lock = app.t("vault_lock");
@@ -2656,13 +2659,17 @@ fn render_vault_dialog(app: &mut ZiplynApp, ui: &mut Ui<'_>) {
     let mut promote_session_idx: Option<usize> = None;
     let mut toggle_saved: Option<(u64, bool)> = None;
     let mut toggle_pin_saved: Option<(u64, bool)> = None;
+    let mut toggle_reveal_saved: Option<(u64, bool)> = None;
+    let mut toggle_reveal_session: Option<(u64, bool)> = None;
+    let mut start_edit_label: Option<(u64, Option<String>)> = None;
+    let mut commit_edit_label: Option<(u64, String)> = None;
+    let mut cancel_edit_label = false;
     let mut remove_saved_id: Option<u64> = None;
     let mut clear_session = false;
     let mut want_clear_saved = false;
     let mut want_locate_file = false;
     let mut want_reset_corrupt = false;
     let mut want_close = false;
-    let dismissed = ui.dialog_dismissed(DLG_VAULT);
 
     ui.dialog(DLG_VAULT).title(lbl_title).children(|ui| {
         ui.column().w_fill().gap(12).children(|ui| {
@@ -2798,31 +2805,38 @@ fn render_vault_dialog(app: &mut ZiplynApp, ui: &mut Ui<'_>) {
             ui.scroll().w_fill().h(230).children(|ui| {
                 ui.column().w_fill().pr(10).gap(10).children(|ui| {
                     // Saved encrypted entries
-                    let saved_snapshot: Vec<(u64, String, Option<String>, bool, bool, u64)> = app
+                    struct SavedRow {
+                        id: u64,
+                        display: String,
+                        label: Option<String>,
+                        enabled: bool,
+                        pinned: bool,
+                        use_count: u64,
+                        revealed: bool,
+                    }
+                    let saved_snapshot: Vec<SavedRow> = app
                         .vault
                         .saved_entries()
                         .iter()
                         .map(|e| {
-                            let display = if app.vault_show_plain {
-                                const MAX_PLAIN_CHARS: usize = 24;
-                                let s = e.secret.as_str();
-                                if s.chars().count() > MAX_PLAIN_CHARS {
-                                    let prefix: String = s.chars().take(MAX_PLAIN_CHARS).collect();
-                                    format!("{prefix}…")
-                                } else {
-                                    s.to_string()
-                                }
+                            let revealed = app.vault_revealed_saved.contains(&e.id);
+                            let display = if revealed {
+                                crate::vault::truncate_display_chars(
+                                    e.secret.as_str(),
+                                    crate::vault::MAX_PLAIN_CHARS,
+                                )
                             } else {
                                 "•".repeat(e.secret.chars().count().clamp(6, 16))
                             };
-                            (
-                                e.id,
+                            SavedRow {
+                                id: e.id,
                                 display,
-                                e.label.clone(),
-                                e.enabled,
-                                e.pinned,
-                                e.use_count,
-                            )
+                                label: e.label.clone(),
+                                enabled: e.enabled,
+                                pinned: e.pinned,
+                                use_count: e.use_count,
+                                revealed,
+                            }
                         })
                         .collect();
 
@@ -2834,14 +2848,26 @@ fn render_vault_dialog(app: &mut ZiplynApp, ui: &mut Ui<'_>) {
                     if saved_snapshot.is_empty() {
                         ui.text(lbl_empty).muted().text_sm();
                     } else {
-                        for (id, display, label, enabled, pinned, use_count) in saved_snapshot {
+                        for SavedRow {
+                            id,
+                            display,
+                            label,
+                            enabled,
+                            pinned,
+                            use_count,
+                            revealed,
+                        } in saved_snapshot
+                        {
                             let mut checked = enabled;
                             ui.row().w_fill().gap(6).items_center().children(|ui| {
                                 if ui.checkbox(&mut checked, display).changed() {
                                     toggle_saved = Some((id, checked));
                                 }
-                                if let Some(lbl) = label {
-                                    ui.badge(lbl);
+                                if let Some(ref lbl) = label {
+                                    ui.badge(crate::vault::truncate_display_chars(
+                                        lbl,
+                                        crate::vault::MAX_DISPLAY_LABEL_CHARS,
+                                    ));
                                 }
                                 if use_count > 0 {
                                     ui.text(if zh {
@@ -2853,6 +2879,37 @@ fn render_vault_dialog(app: &mut ZiplynApp, ui: &mut Ui<'_>) {
                                     .text_sm();
                                 }
                                 ui.spacer();
+                                if can_persist
+                                    && ui
+                                        .button(format!("Edit label {id}"))
+                                        .icon(IconName::Edit)
+                                        .ghost()
+                                        .small()
+                                        .icon_only()
+                                        .tooltip(tip_edit_label)
+                                        .clicked()
+                                {
+                                    start_edit_label = Some((id, label));
+                                }
+                                if ui
+                                    .button(if revealed {
+                                        format!("Hide saved password {id}")
+                                    } else {
+                                        format!("Show saved password {id}")
+                                    })
+                                    .icon(if revealed {
+                                        IconName::EyeOff
+                                    } else {
+                                        IconName::Eye
+                                    })
+                                    .ghost()
+                                    .small()
+                                    .icon_only()
+                                    .tooltip(if revealed { tip_hide_pw } else { tip_show_pw })
+                                    .clicked()
+                                {
+                                    toggle_reveal_saved = Some((id, revealed));
+                                }
                                 let pin_btn = ui
                                     .button(if pinned {
                                         format!("Unpin saved password {id}")
@@ -2887,21 +2944,67 @@ fn render_vault_dialog(app: &mut ZiplynApp, ui: &mut Ui<'_>) {
                                     remove_saved_id = Some(id);
                                 }
                             });
+                            if can_persist {
+                                if let Some((edit_id, ref mut buf)) = app.vault_editing_label {
+                                    if edit_id == id {
+                                        ui.row().w_fill().pl(22).gap(4).items_center().children(
+                                            |ui| {
+                                                if ui
+                                                    .text_input(buf)
+                                                    .placeholder(ph_label)
+                                                    .w_fill()
+                                                    .submitted()
+                                                {
+                                                    commit_edit_label = Some((id, buf.clone()));
+                                                }
+                                                if ui
+                                                    .button(format!("Save label {id}"))
+                                                    .icon(IconName::Check)
+                                                    .ghost()
+                                                    .small()
+                                                    .icon_only()
+                                                    .tooltip(lbl_save)
+                                                    .clicked()
+                                                {
+                                                    commit_edit_label = Some((id, buf.clone()));
+                                                }
+                                                if ui
+                                                    .button(format!("Cancel label {id}"))
+                                                    .icon(IconName::Close)
+                                                    .ghost()
+                                                    .small()
+                                                    .icon_only()
+                                                    .tooltip(lbl_cancel)
+                                                    .clicked()
+                                                {
+                                                    cancel_edit_label = true;
+                                                }
+                                            },
+                                        );
+                                    }
+                                }
+                            }
                         }
                     }
 
                     ui.separator();
 
-                    // Session memory-only entries (never clone raw secrets into per-frame UI Vec)
-                    let session_items: Vec<String> = app
+                    // Session memory-only entries (only masked dots or a capped preview for explicitly revealed rows)
+                    let session_items: Vec<(u64, String, bool)> = app
                         .vault
-                        .session_iter()
-                        .map(|p| {
-                            if app.vault_show_plain {
-                                p.to_string()
+                        .session_entries()
+                        .iter()
+                        .map(|e| {
+                            let revealed = app.vault_revealed_session.contains(&e.seq);
+                            let display = if revealed {
+                                crate::vault::truncate_display_chars(
+                                    e.secret.as_str(),
+                                    crate::vault::MAX_PLAIN_CHARS,
+                                )
                             } else {
-                                "•".repeat(p.chars().count().clamp(6, 16))
-                            }
+                                "•".repeat(e.secret.chars().count().clamp(6, 16))
+                            };
+                            (e.seq, display, revealed)
                         })
                         .collect();
 
@@ -2913,10 +3016,30 @@ fn render_vault_dialog(app: &mut ZiplynApp, ui: &mut Ui<'_>) {
                     if session_items.is_empty() {
                         ui.text(lbl_empty).muted().text_sm();
                     } else {
-                        for (idx, display) in session_items.into_iter().enumerate() {
+                        for (idx, (seq, display, revealed)) in session_items.into_iter().enumerate()
+                        {
                             ui.row().w_fill().gap(6).items_center().children(|ui| {
                                 ui.text(display).mono().text_sm().truncate();
                                 ui.spacer();
+                                if ui
+                                    .button(if revealed {
+                                        format!("Hide session password #{seq}")
+                                    } else {
+                                        format!("Show session password #{seq}")
+                                    })
+                                    .icon(if revealed {
+                                        IconName::EyeOff
+                                    } else {
+                                        IconName::Eye
+                                    })
+                                    .ghost()
+                                    .small()
+                                    .icon_only()
+                                    .tooltip(if revealed { tip_hide_pw } else { tip_show_pw })
+                                    .clicked()
+                                {
+                                    toggle_reveal_session = Some((seq, revealed));
+                                }
                                 if can_persist
                                     && ui
                                         .button(format!("Save session password #{idx}"))
@@ -2948,18 +3071,6 @@ fn render_vault_dialog(app: &mut ZiplynApp, ui: &mut Ui<'_>) {
 
             ui.separator();
             ui.row().w_fill().gap(8).items_center().children(|ui| {
-                if ui
-                    .button(if app.vault_show_plain {
-                        lbl_hide
-                    } else {
-                        lbl_show
-                    })
-                    .ghost()
-                    .small()
-                    .clicked()
-                {
-                    app.vault_show_plain = !app.vault_show_plain;
-                }
                 if app.vault.session_len() > 0
                     && ui.button(lbl_clear_session).ghost().small().clicked()
                 {
@@ -2979,6 +3090,7 @@ fn render_vault_dialog(app: &mut ZiplynApp, ui: &mut Ui<'_>) {
         });
     });
 
+    let dismissed = ui.dialog_dismissed(DLG_VAULT);
     if unlock_inline && !app.master_pw_ui.current.is_empty() && !unlock_busy {
         let pw = zeroize::Zeroizing::new(std::mem::take(&mut app.master_pw_ui.current));
         app.vault_unlock_master_password_async(pw);
@@ -3009,13 +3121,66 @@ fn render_vault_dialog(app: &mut ZiplynApp, ui: &mut Ui<'_>) {
     if let Some((id, pinned)) = toggle_pin_saved {
         app.vault_set_saved_pinned_async(id, pinned);
     }
+    if let Some((id, was_revealed)) = toggle_reveal_saved {
+        if was_revealed {
+            app.vault_revealed_saved.remove(&id);
+        } else {
+            app.vault_revealed_saved.insert(id);
+        }
+    }
+    if let Some((seq, was_revealed)) = toggle_reveal_session {
+        if was_revealed {
+            app.vault_revealed_session.remove(&seq);
+        } else {
+            app.vault_revealed_session.insert(seq);
+        }
+    }
+    if let Some((id, current_label)) = start_edit_label {
+        let already_editing = app
+            .vault_editing_label
+            .as_ref()
+            .is_some_and(|(edit_id, _)| *edit_id == id);
+        if already_editing {
+            app.vault_editing_label = None;
+        } else {
+            app.vault_editing_label = Some((id, current_label.unwrap_or_default()));
+        }
+    }
+    if let Some((id, new_label)) = commit_edit_label {
+        app.vault_editing_label = None;
+        let normalized = crate::vault::normalize_label(Some(new_label));
+        let unchanged = app
+            .vault
+            .saved_entries()
+            .iter()
+            .find(|e| e.id == id)
+            .is_some_and(|e| e.label == normalized);
+        if !unchanged {
+            app.vault_set_saved_label_async(id, normalized);
+        }
+    }
+    if cancel_edit_label {
+        app.vault_editing_label = None;
+    }
     if let Some(id) = remove_saved_id {
+        app.vault_revealed_saved.remove(&id);
+        if app
+            .vault_editing_label
+            .as_ref()
+            .is_some_and(|(edit_id, _)| *edit_id == id)
+        {
+            app.vault_editing_label = None;
+        }
         app.vault_remove_saved_async(id);
     }
     if let Some(idx) = remove_session_idx {
+        if let Some(entry) = app.vault.session_entries().get(idx) {
+            app.vault_revealed_session.remove(&entry.seq);
+        }
         app.vault.remove_session(idx);
     }
     if clear_session {
+        app.vault_revealed_session.clear();
         app.vault.clear_session();
     }
     if want_clear_saved {
@@ -3032,7 +3197,9 @@ fn render_vault_dialog(app: &mut ZiplynApp, ui: &mut Ui<'_>) {
         app.vault_reset_corrupt_async();
     }
     if want_close || dismissed {
-        app.vault_show_plain = false;
+        app.vault_revealed_saved.clear();
+        app.vault_revealed_session.clear();
+        app.vault_editing_label = None;
         crate::vault::zeroize_clear(&mut app.vault_input);
         app.vault_label_input.clear();
         if app.master_pw_ui.mode.is_none() {
@@ -3074,8 +3241,8 @@ fn render_password_dialog(app: &mut ZiplynApp, ui: &mut Ui<'_>) {
         app.password_selected_saved_id = None;
         crate::vault::zeroize_clear(&mut app.password_input);
     }
-    let pick_saved_options =
-        crate::vault::saved_picker_options(app.vault.saved_entries(), lbl_pick_saved, zh);
+    let tip_show_pw = app.t("vault_show_pw");
+    let tip_hide_pw = app.t("vault_hide_pw");
 
     let is_nested = app.pending_nested_password.is_some();
     let vault_locked = app.vault.is_locked();
@@ -3122,14 +3289,19 @@ fn render_password_dialog(app: &mut ZiplynApp, ui: &mut Ui<'_>) {
             if pw_resp.submitted() {
                 submit_pw = true;
             }
-            if !pick_saved_options.is_empty() {
+            if !app.vault.saved_entries().is_empty() {
                 ui.key("pw-pick-saved", |ui| {
-                    let mut selected = app.password_selected_saved_id;
-                    let opts_ref: Vec<(Option<u64>, &str)> = pick_saved_options
-                        .iter()
-                        .map(|(k, v)| (*k, v.as_str()))
-                        .collect();
-                    if ui.select(&mut selected, &opts_ref).w_fill().changed() {
+                    if let Some(selected) = crate::ui::render_saved_password_picker(
+                        ui,
+                        app.vault.saved_entries(),
+                        app.password_selected_saved_id,
+                        &mut app.password_picker_revealed,
+                        lbl_pick_saved,
+                        tip_show_pw,
+                        tip_hide_pw,
+                        zh,
+                        410.0,
+                    ) {
                         app.password_selected_saved_id = selected;
                         crate::vault::zeroize_clear(&mut app.password_input);
                         if let Some(id) = selected {
@@ -3234,6 +3406,7 @@ fn render_password_dialog(app: &mut ZiplynApp, ui: &mut Ui<'_>) {
         crate::vault::zeroize_clear(&mut app.password_input);
         app.password_label_input.clear();
         app.password_selected_saved_id = None;
+        app.password_picker_revealed.clear();
         app.password_skipped_auto = false;
         if let Some((_, _, _, reply)) = app.pending_nested_password.take() {
             let _ = reply.send(crate::task::NestedPasswordReply::Skip);
@@ -3243,6 +3416,7 @@ fn render_password_dialog(app: &mut ZiplynApp, ui: &mut Ui<'_>) {
         crate::vault::zeroize_clear(&mut app.password_input);
         app.password_label_input.clear();
         app.password_selected_saved_id = None;
+        app.password_picker_revealed.clear();
         app.password_skipped_auto = false;
         if let Some((_, _, _, reply)) = app.pending_nested_password.take() {
             let _ = reply.send(crate::task::NestedPasswordReply::TryClipboard);
@@ -3254,6 +3428,7 @@ fn render_password_dialog(app: &mut ZiplynApp, ui: &mut Ui<'_>) {
         crate::vault::zeroize_clear(&mut app.password_input);
         app.password_label_input.clear();
         app.password_selected_saved_id = None;
+        app.password_picker_revealed.clear();
         app.password_skipped_auto = false;
         if let Some((_, _, _, reply)) = app.pending_nested_password.take() {
             let _ = reply.send(crate::task::NestedPasswordReply::TrySaved);
@@ -3261,6 +3436,7 @@ fn render_password_dialog(app: &mut ZiplynApp, ui: &mut Ui<'_>) {
             app.dispatch_password_retry_with_vault(retry);
         }
     } else if submit_pw && !app.password_input.is_empty() {
+        app.password_picker_revealed.clear();
         let selected_saved = app.password_selected_saved_id.take().filter(|&id| {
             app.vault
                 .saved_entries()
@@ -3318,6 +3494,7 @@ fn render_password_dialog(app: &mut ZiplynApp, ui: &mut Ui<'_>) {
         crate::vault::zeroize_clear(&mut app.password_input);
         app.password_label_input.clear();
         app.password_selected_saved_id = None;
+        app.password_picker_revealed.clear();
         if let Some((_, _, _, reply)) = app.pending_nested_password.take() {
             let _ = reply.send(crate::task::NestedPasswordReply::Cancel);
             if let Some(task) = app.active_task.as_mut() {
@@ -4809,5 +4986,286 @@ mod association_tests {
         assert!(!h.app.master_open);
         assert!(h.app.app.master_pw_ui.mode.is_none());
         assert!(h.app.app.master_pw_ui.current.is_empty());
+    }
+
+    #[test]
+    fn vault_dialog_per_row_eye_buttons_toggle_visibility() {
+        struct VaultHost {
+            app: ZiplynApp,
+            opened: bool,
+        }
+        impl cpui::App for VaultHost {
+            fn ui(&mut self, ui: &mut Ui<'_>) {
+                ui.set_locale(cpui::Locale::zh_cn());
+                if !self.opened {
+                    self.opened = true;
+                    ui.open_dialog(DLG_VAULT);
+                }
+                render_vault_dialog(&mut self.app, ui);
+            }
+        }
+
+        let mut app = ZiplynApp::default();
+        app.set_lang(Lang::ZhCn);
+        app.vault
+            .apply_local_add_saved("AlphaSecret!", Some("A".into()), false);
+        app.vault
+            .apply_local_add_saved("BetaSecret!", Some("B".into()), false);
+        app.vault.add_session("SessOnlyPw!");
+        let id_a = app
+            .vault
+            .saved_entries()
+            .iter()
+            .find(|e| e.label.as_deref() == Some("A"))
+            .unwrap()
+            .id;
+        let sess_seq = app.vault.session_entries()[0].seq;
+
+        let mut h = Harness::with(
+            cpui_test::Setup::new().size(760, 620),
+            VaultHost { app, opened: false },
+        );
+        h.frame();
+        // Global Show button has been removed.
+        assert!(h.find(Role::Button, "显示").is_none());
+        assert!(h.find(Role::Button, "隐藏").is_none());
+        // Initially all entries are masked.
+        assert!(h.find(Role::CheckBox, "AlphaSecret!").is_none());
+        assert!(h.find(Role::CheckBox, "BetaSecret!").is_none());
+        assert!(h.find(Role::Label, "SessOnlyPw!").is_none());
+
+        // Click per-row eye button on saved password A -> only A is revealed.
+        h.click(Role::Button, &format!("Show saved password {id_a}"));
+        h.frame();
+        assert!(h.find(Role::CheckBox, "AlphaSecret!").is_some());
+        assert!(h.find(Role::CheckBox, "BetaSecret!").is_none());
+        assert!(h.find(Role::Label, "SessOnlyPw!").is_none());
+
+        // Click again -> A is masked.
+        h.click(Role::Button, &format!("Hide saved password {id_a}"));
+        h.frame();
+        assert!(h.find(Role::CheckBox, "AlphaSecret!").is_none());
+
+        // Click per-row eye button on session password -> session revealed.
+        h.click(Role::Button, &format!("Show session password #{sess_seq}"));
+        h.frame();
+        assert!(h.find(Role::Label, "SessOnlyPw!").is_some());
+
+        // Closing vault dialog scrubs all reveal state.
+        h.click(Role::Button, "关闭");
+        h.frame();
+        assert!(h.app.app.vault_revealed_saved.is_empty());
+        assert!(h.app.app.vault_revealed_session.is_empty());
+    }
+
+    #[test]
+    fn password_picker_eye_button_toggles_saved_options_and_resets_on_cancel() {
+        use crate::vault::VaultBackendStatus;
+
+        struct Host {
+            app: ZiplynApp,
+            opened: bool,
+        }
+        impl cpui::App for Host {
+            fn ui(&mut self, ui: &mut Ui<'_>) {
+                ui.set_locale(cpui::Locale::zh_cn());
+                if !self.opened {
+                    self.opened = true;
+                    ui.open_dialog(DLG_PASSWORD);
+                }
+                render_password_dialog(&mut self.app, ui);
+            }
+        }
+
+        let mut app = ZiplynApp::default();
+        app.set_lang(Lang::ZhCn);
+        app.password_prompt_msg = "需要密码".into();
+        let _ = app
+            .vault
+            .apply_event(crate::vault::VaultEvent::Initialized {
+                backend: VaultBackendStatus::Unavailable("mem".into()),
+                os_protector: None,
+                path: None,
+                saved: None,
+                load_error: None,
+            });
+        app.vault
+            .apply_local_add_saved("AlphaPick99", Some("Alpha".into()), false);
+        app.vault
+            .apply_local_add_saved("BetaPick88", Some("Beta".into()), false);
+        let id_a = app
+            .vault
+            .saved_entries()
+            .iter()
+            .find(|e| e.label.as_deref() == Some("Alpha"))
+            .unwrap()
+            .id;
+
+        let mut h = Harness::with(
+            cpui_test::Setup::new().size(760, 620),
+            Host { app, opened: false },
+        );
+        h.frame();
+        // Open the saved-password picker popover via the left-aligned trigger.
+        let trigger = h
+            .all(Role::Label)
+            .into_iter()
+            .find(|e| e.name().unwrap_or_default().contains("或选择已保存的密码"))
+            .expect("picker trigger label");
+        let tb = trigger.node.bounds().unwrap();
+        h.click_at((
+            ((tb.x0 + tb.x1) * 0.5) as f32,
+            ((tb.y0 + tb.y1) * 0.5) as f32,
+        ));
+        h.frame();
+        h.frame();
+
+        // Each option row has its own eye button; initially both are masked and no duplicate placeholder row is shown.
+        assert_eq!(
+            h.all(Role::Label)
+                .into_iter()
+                .filter(|e| e.name().unwrap_or_default().contains("或选择已保存的密码"))
+                .count(),
+            1,
+            "dropdown should not duplicate the placeholder row when unselected"
+        );
+        let eye_a = h
+            .find(Role::Button, &format!("Show saved option {id_a}"))
+            .expect("eye button for alpha");
+        assert!(h
+            .all(Role::Label)
+            .into_iter()
+            .all(|e| !e.name().unwrap_or_default().contains("AlphaPick99")));
+        assert!(h
+            .all(Role::Label)
+            .into_iter()
+            .all(|e| !e.name().unwrap_or_default().contains("BetaPick88")));
+
+        // Reveal only Alpha inside the open popover without closing it.
+        let eb = eye_a.node.bounds().unwrap();
+        h.click_at((
+            ((eb.x0 + eb.x1) * 0.5) as f32,
+            ((eb.y0 + eb.y1) * 0.5) as f32,
+        ));
+        h.frame();
+        let alpha_lbl = h
+            .all(Role::Label)
+            .into_iter()
+            .find(|e| e.name().unwrap_or_default().contains("AlphaPick99"))
+            .expect("revealed alpha label");
+        assert!(h
+            .all(Role::Label)
+            .into_iter()
+            .all(|e| !e.name().unwrap_or_default().contains("BetaPick88")));
+        // Option label must be left-aligned (closer to left edge than eye button center).
+        let ab = alpha_lbl.node.bounds().unwrap();
+        assert!(
+            ab.x0 < tb.x0 + 40.0,
+            "expected left-aligned option label, trigger.x0={} label.x0={}",
+            tb.x0,
+            ab.x0
+        );
+
+        // Selecting Alpha fills password_input, clears revealed set, and keeps the collapsed trigger masked.
+        h.click_at((
+            ((ab.x0 + ab.x1) * 0.5) as f32,
+            ((ab.y0 + ab.y1) * 0.5) as f32,
+        ));
+        h.frame();
+        assert_eq!(h.app.app.password_input, "AlphaPick99");
+        assert!(h.app.app.password_picker_revealed.is_empty());
+        assert!(
+            h.all(Role::Label)
+                .into_iter()
+                .all(|e| !e.name().unwrap_or_default().contains("AlphaPick99")),
+            "collapsed picker trigger must stay masked after selecting a revealed entry"
+        );
+        assert!(h
+            .all(Role::Label)
+            .into_iter()
+            .any(|e| e.name().unwrap_or_default().contains("Alpha (")));
+
+        h.click(Role::Button, "取消");
+        h.frame();
+        assert!(h.app.app.password_picker_revealed.is_empty());
+    }
+
+    #[test]
+    fn vault_dialog_edits_and_clears_saved_entry_label() {
+        use crate::vault::{VaultBackendStatus, VaultProtector};
+
+        struct VaultHost {
+            app: ZiplynApp,
+            opened: bool,
+        }
+        impl cpui::App for VaultHost {
+            fn ui(&mut self, ui: &mut Ui<'_>) {
+                ui.set_locale(cpui::Locale::zh_cn());
+                if !self.opened {
+                    self.opened = true;
+                    ui.open_dialog(DLG_VAULT);
+                }
+                render_vault_dialog(&mut self.app, ui);
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = ZiplynApp::default();
+        app.set_lang(Lang::ZhCn);
+        let _ = app
+            .vault
+            .apply_event(crate::vault::VaultEvent::Initialized {
+                backend: VaultBackendStatus::Available(VaultProtector::MasterPassword),
+                os_protector: None,
+                path: Some(dir.path().join("passwords.vault")),
+                saved: None,
+                load_error: None,
+            });
+        app.vault
+            .apply_local_add_saved("MyPw123", Some("OldLabel".into()), false);
+        let id = app.vault.saved_entries()[0].id;
+
+        let mut h = Harness::with(
+            cpui_test::Setup::new().size(760, 620),
+            VaultHost { app, opened: false },
+        );
+        h.frame();
+        assert!(h.find(Role::Label, "OldLabel").is_some());
+
+        h.click(Role::Button, &format!("Edit label {id}"));
+        h.frame();
+        assert_eq!(
+            h.app.app.vault_editing_label,
+            Some((id, "OldLabel".to_string()))
+        );
+        // Clicking Edit label again on the active row toggles the editor closed instead of resetting draft.
+        h.app.app.vault_editing_label = Some((id, "Draft".to_string()));
+        h.frame();
+        h.click(Role::Button, &format!("Edit label {id}"));
+        h.frame();
+        assert!(h.app.app.vault_editing_label.is_none());
+
+        // Re-open, edit, and save.
+        h.click(Role::Button, &format!("Edit label {id}"));
+        h.frame();
+        h.app.app.vault_editing_label = Some((id, "NewLabel".to_string()));
+        h.frame();
+        h.click(Role::Button, &format!("Save label {id}"));
+        h.frame();
+        assert!(h.app.app.vault_editing_label.is_none());
+        assert_eq!(
+            h.app.app.vault.saved_entries()[0].label.as_deref(),
+            Some("NewLabel")
+        );
+        assert!(h.find(Role::Label, "NewLabel").is_some());
+
+        // Clearing label removes the badge.
+        h.click(Role::Button, &format!("Edit label {id}"));
+        h.frame();
+        h.app.app.vault_editing_label = Some((id, "   ".to_string()));
+        h.frame();
+        h.click(Role::Button, &format!("Save label {id}"));
+        h.frame();
+        assert!(h.app.app.vault.saved_entries()[0].label.is_none());
     }
 }

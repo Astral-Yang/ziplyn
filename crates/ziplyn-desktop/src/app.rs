@@ -783,7 +783,9 @@ pub struct ZiplynApp {
     pub(crate) vault_focused_prev: bool,
     pub(crate) vault_input: String,
     pub(crate) vault_label_input: String,
-    pub(crate) vault_show_plain: bool,
+    pub(crate) vault_revealed_saved: HashSet<u64>,
+    pub(crate) vault_revealed_session: HashSet<u64>,
+    pub(crate) vault_editing_label: Option<(u64, String)>,
     pub(crate) vault_tried_current: HashSet<String>,
     pub(crate) clipboard_tried_current: bool,
     pending_inline_clip_mode: InlineClipMode,
@@ -853,6 +855,7 @@ pub struct ZiplynApp {
     pub(crate) password_label_input: String,
     pub(crate) password_save_mode: PasswordSaveMode,
     pub(crate) password_selected_saved_id: Option<u64>,
+    pub(crate) password_picker_revealed: HashSet<u64>,
     pub(crate) password_last_tried_count: usize,
     pub(crate) password_skipped_auto: bool,
     pub(crate) need_open_password_dialog: bool,
@@ -933,7 +936,9 @@ impl ZiplynApp {
             vault_focused_prev: false,
             vault_input: String::new(),
             vault_label_input: String::new(),
-            vault_show_plain: false,
+            vault_revealed_saved: HashSet::new(),
+            vault_revealed_session: HashSet::new(),
+            vault_editing_label: None,
             vault_tried_current: HashSet::new(),
             clipboard_tried_current: false,
             pending_inline_clip_mode: InlineClipMode::None,
@@ -993,6 +998,7 @@ impl ZiplynApp {
             password_label_input: String::new(),
             password_save_mode: PasswordSaveMode::Session,
             password_selected_saved_id: None,
+            password_picker_revealed: HashSet::new(),
             password_last_tried_count: 0,
             password_skipped_auto: false,
             need_open_password_dialog: false,
@@ -1175,7 +1181,48 @@ impl ZiplynApp {
     }
 
     pub fn sync_vault_snapshot(&mut self, snap: &VaultSnapshot) {
+        let cleared = self.vault.saved_len() > 0 && snap.saved.is_empty();
         self.vault.sync_from_snapshot(snap);
+        self.prune_vault_ui_state(cleared || matches!(snap.backend, VaultBackendStatus::Locked));
+    }
+
+    pub(crate) fn prune_vault_ui_state(&mut self, clear_saved: bool) {
+        let locked = self.vault.is_locked();
+        if clear_saved || locked {
+            self.vault_revealed_saved.clear();
+            self.vault_editing_label = None;
+            self.password_picker_revealed.clear();
+            if self.password_selected_saved_id.take().is_some() {
+                zeroize_clear(&mut self.password_input);
+            }
+        } else {
+            let saved = self.vault.saved_entries();
+            self.vault_revealed_saved
+                .retain(|id| saved.iter().any(|e| e.id == *id));
+            self.password_picker_revealed
+                .retain(|id| saved.iter().any(|e| e.id == *id));
+            if self
+                .password_selected_saved_id
+                .is_some_and(|id| !saved.iter().any(|e| e.id == id))
+            {
+                self.password_selected_saved_id = None;
+                zeroize_clear(&mut self.password_input);
+            }
+            if self
+                .vault_editing_label
+                .as_ref()
+                .is_some_and(|(edit_id, _)| !saved.iter().any(|e| e.id == *edit_id))
+            {
+                self.vault_editing_label = None;
+            }
+        }
+        if locked {
+            self.vault_revealed_session.clear();
+        } else {
+            let session = self.vault.session_entries();
+            self.vault_revealed_session
+                .retain(|seq| session.iter().any(|e| e.seq == *seq));
+        }
     }
 
     pub fn shared_master_key(&self) -> SharedMasterKey {
@@ -1220,9 +1267,11 @@ impl ZiplynApp {
     pub(crate) fn handle_vault_event(&mut self, ev: crate::vault::VaultEvent) {
         let zh = self.lang == Lang::ZhCn;
         match &ev {
-            crate::vault::VaultEvent::ModeChanged { op, .. } => {
+            crate::vault::VaultEvent::ModeChanged { op, cleared, .. } => {
                 let op = *op;
+                let cleared = *cleared;
                 let _ = self.vault.apply_event(ev);
+                self.prune_vault_ui_state(cleared);
                 self.master_pw_ui.clear();
                 self.need_close_master_pw_dialog = true;
                 if op == MasterPasswordOp::Unlock
@@ -1245,10 +1294,22 @@ impl ZiplynApp {
                 };
                 self.push_toast(ToastKind::Success, msg, None);
             }
+            crate::vault::VaultEvent::Updated { cleared, .. } => {
+                let cleared = *cleared;
+                if let Some(err) = self.vault.apply_event(ev) {
+                    self.push_toast(ToastKind::Error, err, None);
+                }
+                self.prune_vault_ui_state(cleared);
+            }
+            crate::vault::VaultEvent::Reloaded { .. } => {
+                if let Some(err) = self.vault.apply_event(ev) {
+                    self.push_toast(ToastKind::Error, err, None);
+                }
+                self.prune_vault_ui_state(false);
+            }
             crate::vault::VaultEvent::Locked => {
                 let _ = self.vault.apply_event(ev);
-                self.vault_show_plain = false;
-                self.password_selected_saved_id = None;
+                self.prune_vault_ui_state(true);
                 self.master_pw_ui.clear();
                 let msg = if zh {
                     "密码本已锁定"
@@ -1444,7 +1505,35 @@ impl ZiplynApp {
         }
     }
 
+    pub(crate) fn vault_set_saved_label_async(&mut self, id: u64, label: Option<String>) {
+        if !self.vault.can_persist() {
+            return;
+        }
+        let Some(path) = self.vault.vault_path().map(PathBuf::from) else {
+            return;
+        };
+        if self.vault_worker.set_label(path, id, label.clone()) {
+            self.vault.apply_local_set_label(id, label);
+        } else {
+            self.push_toast(
+                ToastKind::Error,
+                if self.lang == Lang::ZhCn {
+                    "密码本后台线程不可用"
+                } else {
+                    "Password vault worker unavailable"
+                },
+                None,
+            );
+        }
+    }
+
     pub(crate) fn vault_clear_saved_async(&mut self) {
+        self.vault_revealed_saved.clear();
+        self.vault_editing_label = None;
+        self.password_picker_revealed.clear();
+        if self.password_selected_saved_id.take().is_some() {
+            zeroize_clear(&mut self.password_input);
+        }
         if let Some(path) = self.vault.vault_path().map(PathBuf::from) {
             self.vault.apply_local_clear_saved();
             let _ = self.vault_worker.clear_saved(path);
@@ -1715,6 +1804,7 @@ impl ZiplynApp {
         self.password_label_input.clear();
         self.password_save_mode = self.preferences.password_save_mode;
         self.password_selected_saved_id = None;
+        self.password_picker_revealed.clear();
         self.password_last_tried_count = tried_count;
         self.password_skipped_auto = skipped_auto;
         self.force_saved_for_current_retry = false;
@@ -3567,6 +3657,7 @@ impl ZiplynApp {
                     zeroize_clear(&mut self.password_input);
                     self.password_label_input.clear();
                     self.password_selected_saved_id = None;
+                    self.password_picker_revealed.clear();
                     self.password_save_mode = self.preferences.password_save_mode;
                     self.password_skipped_auto = false;
                     self.password_last_tried_count = tried_count;
@@ -6163,5 +6254,159 @@ mod tests {
             app.password_skipped_auto,
             "unlocking master vault during a password prompt must expose Try saved passwords"
         );
+    }
+
+    #[test]
+    fn vault_ui_state_pruned_and_cleared_on_sync_lock_and_reset() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("passwords.vault");
+
+        let mut app = ZiplynApp::new(None);
+        app.handle_vault_event(crate::vault::VaultEvent::Initialized {
+            backend: VaultBackendStatus::Available(crate::vault::VaultProtector::MasterPassword),
+            os_protector: None,
+            path: Some(path),
+            saved: None,
+            load_error: None,
+        });
+        app.vault
+            .apply_local_add_saved("pw-one", Some("One".into()), false);
+        app.vault
+            .apply_local_add_saved("pw-two", Some("Two".into()), false);
+        app.vault.add_session("sess-pw");
+        let id1 = app.vault.saved_entries()[0].id;
+        let id2 = app.vault.saved_entries()[1].id;
+        let sess_seq = app.vault.session_entries()[0].seq;
+
+        app.vault_revealed_saved.extend([id1, id2]);
+        app.password_picker_revealed.extend([id1, id2]);
+        app.vault_revealed_session.insert(sess_seq);
+        app.vault_editing_label = Some((id2, "draft".into()));
+        app.password_selected_saved_id = Some(id2);
+        app.password_input = "pw-two".into();
+
+        // Multi-window sync removing id2 prunes id2 state, wipes password_input for the removed
+        // selection, and preserves id1 and session state.
+        let mut snap = app.vault_snapshot();
+        snap.saved.retain(|e| e.id == id1);
+        app.sync_vault_snapshot(&snap);
+        assert!(app.vault_revealed_saved.contains(&id1));
+        assert!(!app.vault_revealed_saved.contains(&id2));
+        assert!(app.password_picker_revealed.contains(&id1));
+        assert!(!app.password_picker_revealed.contains(&id2));
+        assert!(app.vault_editing_label.is_none());
+        assert!(app.password_selected_saved_id.is_none());
+        assert!(app.password_input.is_empty());
+        assert!(app.vault_revealed_session.contains(&sess_seq));
+
+        // Locking wipes password_input when it came from a saved entry, and clears all UI state.
+        app.vault_editing_label = Some((id1, "draft".into()));
+        app.password_selected_saved_id = Some(id1);
+        app.password_input = "pw-one".into();
+        app.handle_vault_event(crate::vault::VaultEvent::Locked);
+        assert!(app.vault_revealed_saved.is_empty());
+        assert!(app.vault_revealed_session.is_empty());
+        assert!(app.vault_editing_label.is_none());
+        assert!(app.password_selected_saved_id.is_none());
+        assert!(app.password_input.is_empty());
+        assert!(app.password_picker_revealed.is_empty());
+
+        // Manual input (password_selected_saved_id == None) must NOT be wiped on lock or sync.
+        app.password_input = "typed-manually".into();
+        app.handle_vault_event(crate::vault::VaultEvent::Locked);
+        assert_eq!(app.password_input, "typed-manually");
+        let empty_snap = app.vault_snapshot();
+        app.sync_vault_snapshot(&empty_snap);
+        assert_eq!(app.password_input, "typed-manually");
+        app.password_input.clear();
+
+        // Reloaded as locked also keeps everything cleared even if UI state was populated.
+        app.vault_revealed_saved.insert(1);
+        app.vault_revealed_session.insert(sess_seq);
+        app.vault_editing_label = Some((1, "stale".into()));
+        app.password_picker_revealed.insert(1);
+        app.handle_vault_event(crate::vault::VaultEvent::Reloaded {
+            backend: VaultBackendStatus::Locked,
+            os_protector: None,
+            saved: crate::vault::SavedState {
+                next_id: 1,
+                entries: Vec::new(),
+                stamp: None,
+            },
+            load_error: None,
+        });
+        assert!(app.vault_revealed_saved.is_empty());
+        assert!(app.vault_revealed_session.is_empty());
+        assert!(app.vault_editing_label.is_none());
+        assert!(app.password_picker_revealed.is_empty());
+
+        // Unlock vault, then Updated with cleared=true clears saved UI state & selected password_input
+        // while preserving still-live session entry reveal state.
+        app.handle_vault_event(crate::vault::VaultEvent::Reloaded {
+            backend: VaultBackendStatus::Available(crate::vault::VaultProtector::MasterPassword),
+            os_protector: None,
+            saved: crate::vault::SavedState {
+                next_id: 1,
+                entries: Vec::new(),
+                stamp: None,
+            },
+            load_error: None,
+        });
+        app.vault_revealed_saved.insert(1);
+        app.vault_revealed_session.insert(sess_seq);
+        app.vault_editing_label = Some((1, "stale".into()));
+        app.password_picker_revealed.insert(1);
+        app.password_selected_saved_id = Some(1);
+        app.password_input = "stale-saved-pw".into();
+        app.handle_vault_event(crate::vault::VaultEvent::Updated {
+            saved: crate::vault::SavedState {
+                next_id: 1,
+                entries: Vec::new(),
+                stamp: None,
+            },
+            cleared: true,
+        });
+        assert!(app.vault_revealed_saved.is_empty());
+        assert!(
+            app.vault_revealed_session.contains(&sess_seq),
+            "clearing saved entries must not hide revealed session passwords"
+        );
+        assert!(app.vault_editing_label.is_none());
+        assert!(app.password_selected_saved_id.is_none());
+        assert!(app.password_input.is_empty());
+        assert!(app.password_picker_revealed.is_empty());
+
+        // ModeChanged(Reset, cleared=true) clears saved UI state and keeps session reveal intact.
+        app.vault_revealed_saved.insert(1);
+        app.vault_editing_label = Some((1, "stale".into()));
+        app.password_picker_revealed.insert(1);
+        app.handle_vault_event(crate::vault::VaultEvent::ModeChanged {
+            op: MasterPasswordOp::Reset,
+            backend: VaultBackendStatus::Available(crate::vault::VaultProtector::MasterPassword),
+            os_protector: None,
+            saved: crate::vault::SavedState {
+                next_id: 1,
+                entries: Vec::new(),
+                stamp: None,
+            },
+            cleared: true,
+        });
+        assert!(app.vault_revealed_saved.is_empty());
+        assert!(app.vault_editing_label.is_none());
+        assert!(app.password_picker_revealed.is_empty());
+        assert!(app.vault_revealed_session.contains(&sess_seq));
+
+        // open_password_prompt clears any stale picker reveal flags.
+        app.password_picker_revealed.insert(1);
+        app.open_password_prompt(
+            PasswordRetry::Open {
+                path: dir.path().join("enc.zip"),
+                encoding: None,
+            },
+            false,
+            0,
+            false,
+        );
+        assert!(app.password_picker_revealed.is_empty());
     }
 }

@@ -74,43 +74,49 @@ const SECRET_TOOL_TIMEOUT: Duration = Duration::from_secs(4);
 pub const MAX_SAVED_ENTRIES: usize = 200;
 pub const MAX_PASSWORD_CHARS: usize = 1024;
 pub const MAX_LABEL_CHARS: usize = 64;
+pub const MAX_PLAIN_CHARS: usize = 24;
+pub const MAX_DISPLAY_LABEL_CHARS: usize = 18;
 
-/// Build localized dropdown options for selecting a saved vault entry inside password prompts.
-pub fn saved_picker_options(
-    entries: &[SavedPasswordEntry],
-    placeholder: &str,
-    zh: bool,
-) -> Vec<(Option<u64>, String)> {
-    if entries.is_empty() {
-        return Vec::new();
+/// Truncate text for single-line UI display, appending `…` when clipped.
+pub fn truncate_display_chars(s: &str, max_chars: usize) -> String {
+    if s.chars().count() > max_chars {
+        let prefix: String = s.chars().take(max_chars).collect();
+        format!("{prefix}…")
+    } else {
+        s.to_string()
     }
-    let mut options = Vec::with_capacity(entries.len() + 1);
-    options.push((None, placeholder.to_string()));
-    for e in entries {
-        let dots = "•".repeat(e.secret.chars().count().clamp(6, 10));
-        let disabled_tag = if e.enabled {
-            ""
-        } else if zh {
-            " (已停用)"
+}
+
+/// Format a single saved vault entry for display inside password picker triggers/popovers.
+pub fn format_saved_picker_entry(e: &SavedPasswordEntry, zh: bool, show_plain: bool) -> String {
+    let preview = if show_plain {
+        truncate_display_chars(e.secret.as_str(), MAX_PLAIN_CHARS)
+    } else {
+        "•".repeat(e.secret.chars().count().clamp(6, 10))
+    };
+    let disabled_tag = if e.enabled {
+        ""
+    } else if zh {
+        " (已停用)"
+    } else {
+        " (disabled)"
+    };
+    let pin_tag = if e.pinned {
+        if zh {
+            " · 已固定"
         } else {
-            " (disabled)"
-        };
-        let pin_tag = if e.pinned {
-            if zh {
-                " · 已固定"
-            } else {
-                " · pinned"
-            }
-        } else {
-            ""
-        };
-        let text = match e.label.as_deref() {
-            Some(lbl) if !lbl.is_empty() => format!("{lbl} ({dots}){pin_tag}{disabled_tag}"),
-            _ => format!("#{} · {dots}{pin_tag}{disabled_tag}", e.id),
-        };
-        options.push((Some(e.id), text));
+            " · pinned"
+        }
+    } else {
+        ""
+    };
+    match e.label.as_deref() {
+        Some(lbl) if !lbl.is_empty() => {
+            let short_lbl = truncate_display_chars(lbl, MAX_DISPLAY_LABEL_CHARS);
+            format!("{short_lbl} ({preview}){pin_tag}{disabled_tag}")
+        }
+        _ => format!("#{} · {preview}{pin_tag}{disabled_tag}", e.id),
     }
-    options
 }
 
 /// Scrub a `String`'s heap buffer before clearing its length.
@@ -561,6 +567,11 @@ enum WorkerCmd {
         id: u64,
         pinned: bool,
     },
+    SetLabel {
+        path: PathBuf,
+        id: u64,
+        label: Option<String>,
+    },
     ClearSaved {
         path: PathBuf,
     },
@@ -931,6 +942,24 @@ impl VaultWorker {
                             }),
                         }
                     }
+                    WorkerCmd::SetLabel { path, id, label } => {
+                        let clean_label = normalize_label(label);
+                        match mutate_locked_with_key(&path, &key_ref, |p| {
+                            if let Some(e) = p.entries.iter_mut().find(|e| e.id == id) {
+                                e.label = clean_label.clone();
+                            }
+                            Ok(())
+                        }) {
+                            Ok((payload, stamp)) => send(VaultEvent::Updated {
+                                saved: SavedState::from_payload(payload, stamp),
+                                cleared: false,
+                            }),
+                            Err(message) => send(VaultEvent::Error {
+                                message,
+                                load_error: None,
+                            }),
+                        }
+                    }
                     WorkerCmd::ClearSaved { path } => {
                         match mutate_locked_with_key(&path, &key_ref, |p| {
                             p.entries.clear();
@@ -1164,6 +1193,10 @@ impl VaultWorker {
 
     pub fn set_pinned(&self, path: PathBuf, id: u64, pinned: bool) -> bool {
         self.send(WorkerCmd::SetPinned { path, id, pinned })
+    }
+
+    pub fn set_label(&self, path: PathBuf, id: u64, label: Option<String>) -> bool {
+        self.send(WorkerCmd::SetLabel { path, id, label })
     }
 
     pub fn clear_saved(&self, path: PathBuf) -> bool {
@@ -1660,6 +1693,13 @@ impl PasswordVault {
         sort_saved_entries(&mut self.saved);
     }
 
+    pub fn apply_local_set_label(&mut self, id: u64, label: Option<String>) {
+        let clean_label = normalize_label(label);
+        if let Some(e) = self.saved.iter_mut().find(|e| e.id == id) {
+            e.label = clean_label;
+        }
+    }
+
     pub fn apply_local_remove_saved(&mut self, id: u64) {
         self.saved.retain(|e| e.id != id);
         sort_saved_entries(&mut self.saved);
@@ -1983,7 +2023,7 @@ pub fn is_incorrect_master_password_error(msg: &str) -> bool {
     msg == ERR_INCORRECT_MASTER_PASSWORD
 }
 
-fn normalize_label(label: Option<String>) -> Option<String> {
+pub fn normalize_label(label: Option<String>) -> Option<String> {
     label.and_then(|s| {
         let trimmed = s.trim();
         if trimmed.is_empty() {
@@ -4142,6 +4182,20 @@ mod tests {
                 .unwrap();
         assert_eq!(reopened.entries.len(), 1);
         assert_eq!(reopened.entries[0].secret, "RebuiltWithMaster!");
+
+        // Editing and clearing label persists cleanly without affecting secret or mode.
+        let (labeled, _) = mutate_locked_with_key_inner(&path, &shared, 1, |p| {
+            p.entries[0].label = normalize_label(Some("  UpdatedLabel  ".to_string()));
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(labeled.entries[0].label.as_deref(), Some("UpdatedLabel"));
+        let (cleared, _) = mutate_locked_with_key_inner(&path, &shared, 1, |p| {
+            p.entries[0].label = normalize_label(Some("   ".to_string()));
+            Ok(())
+        })
+        .unwrap();
+        assert!(cleared.entries[0].label.is_none());
     }
 
     #[cfg(target_os = "windows")]
@@ -4189,5 +4243,89 @@ mod tests {
             reloaded.saved_entries()[0].secret.as_str(),
             "DpapiToMaster!"
         );
+    }
+
+    #[test]
+    fn vault_worker_set_label_persists_trims_and_clears_round_trip() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("passwords.vault");
+        let os_unavail = VaultBackendStatus::Unavailable("no keyring".to_string());
+        let shared = new_shared_master_key();
+
+        enable_master_password_locked_inner(
+            &path,
+            "lbl-master",
+            MASTER_KDF_MIN_ITERATIONS,
+            1,
+            &shared,
+            &os_unavail,
+        )
+        .unwrap();
+        let worker = VaultWorker::with_shared_key(shared.clone());
+
+        let wait_updated = |w: &VaultWorker| -> SavedState {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            loop {
+                for ev in w.drain_events() {
+                    if let VaultEvent::Updated { saved, .. } = ev {
+                        return saved;
+                    }
+                    if let VaultEvent::Error { message, .. } = ev {
+                        panic!("unexpected vault worker error: {message}");
+                    }
+                }
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "timed out waiting for VaultEvent::Updated"
+                );
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+        };
+
+        assert!(worker.add_saved(
+            path.clone(),
+            Zeroizing::new("pw-alpha".to_string()),
+            Some("Init".into()),
+            false
+        ));
+        let added = wait_updated(&worker);
+        let id = added.entries[0].id;
+        assert_eq!(added.entries[0].label.as_deref(), Some("Init"));
+
+        // Set & trim whitespace.
+        assert!(worker.set_label(path.clone(), id, Some("  Renamed  ".into())));
+        let renamed = wait_updated(&worker);
+        assert_eq!(renamed.entries[0].label.as_deref(), Some("Renamed"));
+
+        // Reload from disk verifies persistence.
+        let reloaded =
+            PasswordVault::load_from_path_with_key(path.clone(), os_unavail.clone(), &shared);
+        assert_eq!(
+            reloaded.saved_entries()[0].label.as_deref(),
+            Some("Renamed")
+        );
+
+        // Whitespace-only clears label.
+        assert!(worker.set_label(path.clone(), id, Some("   ".into())));
+        let cleared = wait_updated(&worker);
+        assert_eq!(cleared.entries[0].label, None);
+
+        let reloaded2 = PasswordVault::load_from_path_with_key(path, os_unavail, &shared);
+        assert_eq!(reloaded2.saved_entries()[0].label, None);
+
+        // Long labels are truncated in picker display strings.
+        let long_entry = SavedPasswordEntry {
+            id: 7,
+            secret: Zeroizing::new("secret123".to_string()),
+            label: Some("ABCDEFGHIJKLMNOPQRSTUVWXYZ123456".to_string()),
+            enabled: true,
+            pinned: false,
+            created_at: 1,
+            last_used_at: None,
+            use_count: 0,
+        };
+        let formatted = format_saved_picker_entry(&long_entry, true, false);
+        assert!(formatted.contains('…'));
+        assert!(!formatted.contains("ABCDEFGHIJKLMNOPQRSTUVWXYZ"));
     }
 }
