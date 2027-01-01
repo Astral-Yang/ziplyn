@@ -6,9 +6,9 @@
 //! along its path is a *symlink*. tar is the format that makes this reachable
 //! from an archive alone, since it is the only one of ours that stores links.
 
-use ziplark_core::*;
 use std::fs;
 use std::path::{Path, PathBuf};
+use ziplark_core::*;
 
 /// A scratch area holding a `dest` we extract into and an `outside` directory
 /// that nothing we do may ever touch.
@@ -20,16 +20,18 @@ struct Sandbox {
 
 impl Sandbox {
     fn new(name: &str) -> Self {
-        let root = std::env::temp_dir().join(format!(
-            "ziplark-safety-{}-{name}",
-            std::process::id()
-        ));
+        let root =
+            std::env::temp_dir().join(format!("ziplark-safety-{}-{name}", std::process::id()));
         let _ = fs::remove_dir_all(&root);
         let dest = root.join("dest");
         let outside = root.join("outside");
         fs::create_dir_all(&dest).unwrap();
         fs::create_dir_all(&outside).unwrap();
-        Self { root, dest, outside }
+        Self {
+            root,
+            dest,
+            outside,
+        }
     }
 
     fn archive(&self, name: &str) -> PathBuf {
@@ -93,8 +95,11 @@ fn tar_symlink_cannot_redirect_a_write_outside_dest() {
     let archive = sb.archive("evil.tar");
     let outside = sb.outside.to_string_lossy().to_string();
     write_tar(&archive, |b| {
-        b.append(&link_entry(tar::EntryType::Symlink, "evil", &outside), &[][..])
-            .unwrap();
+        b.append(
+            &link_entry(tar::EntryType::Symlink, "evil", &outside),
+            &[][..],
+        )
+        .unwrap();
         b.append(&file_entry("evil/owned.txt", 8), &b"ESCAPED!"[..])
             .unwrap();
     });
@@ -165,7 +170,8 @@ fn tar_links_inside_dest_are_still_restored() {
     let sb = Sandbox::new("tar-good-links");
     let archive = sb.archive("good.tar");
     write_tar(&archive, |b| {
-        b.append(&file_entry("sub/a.txt", 5), &b"hello"[..]).unwrap();
+        b.append(&file_entry("sub/a.txt", 5), &b"hello"[..])
+            .unwrap();
         b.append(
             &link_entry(tar::EntryType::Symlink, "link.txt", "sub/a.txt"),
             &[][..],
@@ -182,11 +188,17 @@ fn tar_links_inside_dest_are_still_restored() {
 
     let link = sb.dest.join("link.txt");
     assert!(
-        fs::symlink_metadata(&link).unwrap().file_type().is_symlink(),
+        fs::symlink_metadata(&link)
+            .unwrap()
+            .file_type()
+            .is_symlink(),
         "symlink should have been restored as a symlink"
     );
     assert_eq!(fs::read_to_string(&link).unwrap(), "hello");
-    assert_eq!(fs::read_to_string(sb.dest.join("hard.txt")).unwrap(), "hello");
+    assert_eq!(
+        fs::read_to_string(sb.dest.join("hard.txt")).unwrap(),
+        "hello"
+    );
     sb.assert_nothing_escaped();
 }
 
@@ -200,16 +212,16 @@ fn tar_symlink_pointing_outside_is_created_but_leads_nowhere_useful() {
     let sb = Sandbox::new("tar-symlink-alone");
     let archive = sb.archive("link.tar");
     write_tar(&archive, |b| {
-        b.append(
-            &link_entry(tar::EntryType::Symlink, "etc", "/etc"),
-            &[][..],
-        )
-        .unwrap();
+        b.append(&link_entry(tar::EntryType::Symlink, "etc", "/etc"), &[][..])
+            .unwrap();
     });
 
     extract_into(&archive, &sb.dest).unwrap();
     let link = sb.dest.join("etc");
-    assert!(fs::symlink_metadata(&link).unwrap().file_type().is_symlink());
+    assert!(fs::symlink_metadata(&link)
+        .unwrap()
+        .file_type()
+        .is_symlink());
     assert_eq!(fs::read_link(&link).unwrap(), Path::new("/etc"));
 }
 
@@ -282,7 +294,10 @@ fn extraction_replaces_a_symlink_at_the_leaf_instead_of_following_it() {
         "the write followed the symlink out of the destination"
     );
     let written = sb.dest.join("a.txt");
-    assert!(!fs::symlink_metadata(&written).unwrap().file_type().is_symlink());
+    assert!(!fs::symlink_metadata(&written)
+        .unwrap()
+        .file_type()
+        .is_symlink());
     assert_eq!(fs::read_to_string(&written).unwrap(), "from the archive");
 }
 
@@ -388,7 +403,10 @@ fn allows_legitimate_dotfiles_and_nested_names() {
     let archive = sb.archive("good.zip");
     write_zip(
         &archive,
-        &[(".gitignore", b"target/\n"), ("src/.env.example", b"OK=1\n")],
+        &[
+            (".gitignore", b"target/\n"),
+            ("src/.env.example", b"OK=1\n"),
+        ],
     );
     let rep = extract_into(&archive, &sb.dest).unwrap();
     assert_eq!(rep.files_written, 2);
@@ -414,8 +432,14 @@ fn enforces_zip_bomb_total_and_per_file_byte_limits_and_cleans_partial() {
         matches!(err, Err(Error::ResourceLimit(_))),
         "expected per-file ResourceLimit, got {err:?}"
     );
-    assert!(!sb.dest.join("a.bin").exists(), "partial file a.bin must be removed");
-    assert!(!sb.dest.join("b.bin").exists(), "partial file b.bin must be removed");
+    assert!(
+        !sb.dest.join("a.bin").exists(),
+        "partial file a.bin must be removed"
+    );
+    assert!(
+        !sb.dest.join("b.bin").exists(),
+        "partial file b.bin must be removed"
+    );
 
     // Cumulative limit: 700 KiB -> at most one 512 KiB file can complete (in either
     // order under parallel ZIP extraction), and no partial file may remain on disk.
@@ -456,7 +480,12 @@ fn enforces_max_entries_limit() {
     let archive = sb.archive("many.zip");
     write_zip(
         &archive,
-        &[("1.txt", b"a"), ("2.txt", b"b"), ("3.txt", b"c"), ("4.txt", b"d")],
+        &[
+            ("1.txt", b"a"),
+            ("2.txt", b"b"),
+            ("3.txt", b"c"),
+            ("4.txt", b"d"),
+        ],
     );
     let mut opts = ExtractOptions::new(&sb.dest);
     opts.overwrite = true;
@@ -509,8 +538,14 @@ fn tar_rejects_fifo_and_supports_streaming_limits_and_cancel() {
         matches!(err, Err(Error::Cancelled)),
         "expected mid-file tar cancellation, got {err:?}"
     );
-    assert!(ticks >= 2, "expected multiple intra-file progress ticks in tar");
-    assert!(!sb.dest.join("big.bin").exists(), "cancelled tar file must be cleaned");
+    assert!(
+        ticks >= 2,
+        "expected multiple intra-file progress ticks in tar"
+    );
+    assert!(
+        !sb.dest.join("big.bin").exists(),
+        "cancelled tar file must be cleaned"
+    );
 
     // 3. Tar enforces ResourceLimit on uncompressed size.
     let mut lim_opts = ExtractOptions::new(&sb.dest);
@@ -536,8 +571,10 @@ fn stream_extract_sanitizes_reserved_name_and_enforces_limits() {
     // Reserved Windows device name via .gz stream: `NUL.gz` -> `_NUL` on Windows (`NUL` on Unix).
     let nul_gz = sb.archive("NUL.gz");
     {
-        let mut enc =
-            flate2::write::GzEncoder::new(fs::File::create(&nul_gz).unwrap(), flate2::Compression::fast());
+        let mut enc = flate2::write::GzEncoder::new(
+            fs::File::create(&nul_gz).unwrap(),
+            flate2::Compression::fast(),
+        );
         enc.write_all(b"hi").unwrap();
         enc.finish().unwrap();
     }

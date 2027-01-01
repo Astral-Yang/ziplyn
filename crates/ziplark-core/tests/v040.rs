@@ -37,7 +37,13 @@ fn read_entry_works_across_formats_with_offset_and_truncation() {
         (Format::TarGz, "tar.gz"),
     ] {
         let archive = root.join(format!("sample.{ext}"));
-        create(&archive, std::slice::from_ref(&src), &CreateOptions::new(fmt), None).unwrap();
+        create(
+            &archive,
+            std::slice::from_ref(&src),
+            &CreateOptions::new(fmt),
+            None,
+        )
+        .unwrap();
 
         // Full read
         let full = read_entry(&archive, "src/hello.txt", &ReadOptions::default()).unwrap();
@@ -103,7 +109,13 @@ fn smart_extract_wraps_tarbombs_and_avoids_double_nesting() {
     fs::write(pkg.join("README.md"), b"# My Package").unwrap();
     fs::write(pkg.join("main.rs"), b"fn main() {}").unwrap();
     let clean_archive = root.join("my-pkg.tar.gz");
-    create(&clean_archive, &[pkg], &CreateOptions::new(Format::TarGz), None).unwrap();
+    create(
+        &clean_archive,
+        &[pkg],
+        &CreateOptions::new(Format::TarGz),
+        None,
+    )
+    .unwrap();
 
     // User chooses destination `.../out/my-pkg` (the archive stem):
     // smart extraction must NOT create `.../out/my-pkg/my-pkg/README.md`.
@@ -121,7 +133,13 @@ fn smart_extract_wraps_tarbombs_and_avoids_double_nesting() {
     fs::create_dir_all(&same_dir).unwrap();
     fs::write(same_dir.join("hello.txt"), b"from-archive").unwrap();
     let same_zip = root.join("same-name.zip");
-    create(&same_zip, &[same_dir], &CreateOptions::new(Format::Zip), None).unwrap();
+    create(
+        &same_zip,
+        &[same_dir],
+        &CreateOptions::new(Format::Zip),
+        None,
+    )
+    .unwrap();
 
     let collide_base = root.join("collide");
     fs::create_dir_all(collide_base.join("same-name")).unwrap();
@@ -165,10 +183,7 @@ fn smart_extract_wraps_tarbombs_and_avoids_double_nesting() {
     opts4.smart = true;
     opts4.overwrite = false;
     let rep4 = extract(&bundle_zip, &opts4, None).unwrap();
-    assert_eq!(
-        fs::read(collide_base.join("app/old.txt")).unwrap(),
-        b"old"
-    );
+    assert_eq!(fs::read(collide_base.join("app/old.txt")).unwrap(), b"old");
     assert_eq!(rep4.dest, collide_base.join("app (2)"));
     assert!(collide_base.join("app (2)/main.rs").is_file());
     assert!(!collide_base.join("app (2)/app").exists());
@@ -259,7 +274,13 @@ fn pkware_split_z01_and_zip_roundtrip() {
     fs::write(&f2, b"second file in disk 1 ".repeat(40)).unwrap();
 
     let whole = root.join("whole.zip");
-    create(&whole, &[f1.clone(), f2.clone()], &CreateOptions::new(Format::Zip), None).unwrap();
+    create(
+        &whole,
+        &[f1.clone(), f2.clone()],
+        &CreateOptions::new(Format::Zip),
+        None,
+    )
+    .unwrap();
     let raw = fs::read(&whole).unwrap();
 
     // Locate the End of Central Directory (PK\x05\x06) and Central Directory (PK\x01\x02)
@@ -267,8 +288,10 @@ fn pkware_split_z01_and_zip_roundtrip() {
         .windows(4)
         .rposition(|w| w == [0x50, 0x4B, 0x05, 0x06])
         .unwrap();
-    let cd_offset = u32::from_le_bytes(raw[eocd_pos + 16..eocd_pos + 20].try_into().unwrap()) as usize;
-    let cd_count = u16::from_le_bytes(raw[eocd_pos + 10..eocd_pos + 12].try_into().unwrap()) as usize;
+    let cd_offset =
+        u32::from_le_bytes(raw[eocd_pos + 16..eocd_pos + 20].try_into().unwrap()) as usize;
+    let cd_count =
+        u16::from_le_bytes(raw[eocd_pos + 10..eocd_pos + 12].try_into().unwrap()) as usize;
     assert_eq!(cd_count, 2);
 
     // Split point right between entry 0's local data and entry 1's local header:
@@ -302,7 +325,8 @@ fn pkware_split_z01_and_zip_roundtrip() {
     let eocd_rel = eocd_pos - adj;
     zip_last[eocd_rel + 4..eocd_rel + 6].copy_from_slice(&1u16.to_le_bytes());
     zip_last[eocd_rel + 6..eocd_rel + 8].copy_from_slice(&1u16.to_le_bytes());
-    zip_last[eocd_rel + 16..eocd_rel + 20].copy_from_slice(&((cd_offset - adj) as u32).to_le_bytes());
+    zip_last[eocd_rel + 16..eocd_rel + 20]
+        .copy_from_slice(&((cd_offset - adj) as u32).to_le_bytes());
 
     let z01_path = root.join("split.z01");
     let zip_path = root.join("split.zip");
@@ -316,8 +340,14 @@ fn pkware_split_z01_and_zip_roundtrip() {
 
     let ex = root.join("ex");
     extract(&z01_path, &ExtractOptions::new(&ex), None).unwrap();
-    assert_eq!(fs::read(ex.join("one.txt")).unwrap(), fs::read(&f1).unwrap());
-    assert_eq!(fs::read(ex.join("two.txt")).unwrap(), fs::read(&f2).unwrap());
+    assert_eq!(
+        fs::read(ex.join("one.txt")).unwrap(),
+        fs::read(&f1).unwrap()
+    );
+    assert_eq!(
+        fs::read(ex.join("two.txt")).unwrap(),
+        fs::read(&f2).unwrap()
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -350,7 +380,13 @@ fn ar_and_deb_list_read_test_and_extract() {
     // 1. Plain Unix `.ar` archive with GNU long name table (`//`) and BSD `#1/` member
     let mut ar_bytes = b"!<arch>\n".to_vec();
     write_ar_member(&mut ar_bytes, "//", 0, 0, b"very_long_member_name.txt/\n");
-    write_ar_member(&mut ar_bytes, "/0", 1_700_000_000, 0o100644, b"hello from gnu long ar!");
+    write_ar_member(
+        &mut ar_bytes,
+        "/0",
+        1_700_000_000,
+        0o100644,
+        b"hello from gnu long ar!",
+    );
     let bsd_name = b"bsd_extended_file.txt";
     let mut bsd_payload = bsd_name.to_vec();
     bsd_payload.extend_from_slice(b"hello from bsd ar!");
@@ -404,9 +440,27 @@ fn ar_and_deb_list_read_test_and_extract() {
     let data_tgz = make_tar_gz(&[("usr/bin/hello", b"#!/bin/sh\necho hi\n")]);
 
     let mut deb_bytes = b"!<arch>\n".to_vec();
-    write_ar_member(&mut deb_bytes, "debian-binary/", 1_700_000_000, 0o100644, b"2.0\n");
-    write_ar_member(&mut deb_bytes, "control.tar.gz/", 1_700_000_000, 0o100644, &ctrl_tgz);
-    write_ar_member(&mut deb_bytes, "data.tar.gz/", 1_700_000_000, 0o100644, &data_tgz);
+    write_ar_member(
+        &mut deb_bytes,
+        "debian-binary/",
+        1_700_000_000,
+        0o100644,
+        b"2.0\n",
+    );
+    write_ar_member(
+        &mut deb_bytes,
+        "control.tar.gz/",
+        1_700_000_000,
+        0o100644,
+        &ctrl_tgz,
+    );
+    write_ar_member(
+        &mut deb_bytes,
+        "data.tar.gz/",
+        1_700_000_000,
+        0o100644,
+        &data_tgz,
+    );
 
     let deb_path = root.join("hello_0.4.0_amd64.deb");
     fs::write(&deb_path, &deb_bytes).unwrap();
@@ -418,7 +472,9 @@ fn ar_and_deb_list_read_test_and_extract() {
     assert!(paths.contains(&"usr/bin/hello"), "got {paths:?}");
 
     let ctrl = read_entry(&deb_path, "DEBIAN/control", &ReadOptions::default()).unwrap();
-    assert!(std::str::from_utf8(&ctrl.bytes).unwrap().contains("hello-ziplark"));
+    assert!(std::str::from_utf8(&ctrl.bytes)
+        .unwrap()
+        .contains("hello-ziplark"));
 
     let ex_deb = root.join("ex_deb");
     extract(&deb_path, &ExtractOptions::new(&ex_deb), None).unwrap();
@@ -490,7 +546,10 @@ fn cpio_and_rpm_list_read_test_and_extract() {
 
     let ex_cpio = root.join("ex_cpio");
     extract(&cpio_path, &ExtractOptions::new(&ex_cpio), None).unwrap();
-    assert_eq!(fs::read(ex_cpio.join("etc/app.conf")).unwrap(), b"port = 8080\n");
+    assert_eq!(
+        fs::read(ex_cpio.join("etc/app.conf")).unwrap(),
+        b"port = 8080\n"
+    );
 
     // Build a synthetic RPM v3 file:
     // - 96-byte Lead (`\xED\xAB\xEE\xDB`...)
@@ -500,12 +559,12 @@ fn cpio_and_rpm_list_read_test_and_extract() {
     let mut rpm = vec![0u8; 96];
     rpm[..4].copy_from_slice(&[0xED, 0xAB, 0xEE, 0xDB]);
     rpm[4] = 3; // major version 3
-    // Signature header (16 bytes header + 4 bytes data + 4 bytes pad to 8-byte boundary)
+                // Signature header (16 bytes header + 4 bytes data + 4 bytes pad to 8-byte boundary)
     rpm.extend_from_slice(&[0x8E, 0xAD, 0xE8, 0x01, 0, 0, 0, 0]);
     rpm.extend_from_slice(&0u32.to_be_bytes()); // nindex = 0
     rpm.extend_from_slice(&4u32.to_be_bytes()); // hsize = 4
     rpm.extend_from_slice(&[0u8; 8]); // 4 bytes store + 4 bytes pad
-    // Main header (16 bytes header, 0 index, 0 store)
+                                      // Main header (16 bytes header, 0 index, 0 store)
     rpm.extend_from_slice(&[0x8E, 0xAD, 0xE8, 0x01, 0, 0, 0, 0]);
     rpm.extend_from_slice(&0u32.to_be_bytes());
     rpm.extend_from_slice(&0u32.to_be_bytes());
@@ -587,11 +646,11 @@ fn cab_mszip_list_read_test_and_extract() {
     cab.extend_from_slice(&0u16.to_le_bytes()); // flags = 0
     cab.extend_from_slice(&1u16.to_le_bytes()); // setID
     cab.extend_from_slice(&0u16.to_le_bytes()); // iCabinet
-    // CFFOLDER (8 bytes)
+                                                // CFFOLDER (8 bytes)
     cab.extend_from_slice(&coff_data.to_le_bytes());
     cab.extend_from_slice(&1u16.to_le_bytes()); // cCFData = 1
     cab.extend_from_slice(&1u16.to_le_bytes()); // typeCompress = 1 (MSZIP)
-    // CFFILEs
+                                                // CFFILEs
     cab.extend_from_slice(&cff_a);
     cab.extend_from_slice(&cff_b);
     // CFDATA (8-byte header + payload)
@@ -627,7 +686,13 @@ fn crx_and_package_extensions_open_as_zip() {
 
     // 1. Standard package extension (.whl)
     let whl = root.join("ziplark-0.4.0-py3-none-any.whl");
-    create(&whl, std::slice::from_ref(&manifest), &CreateOptions::new(Format::Zip), None).unwrap();
+    create(
+        &whl,
+        std::slice::from_ref(&manifest),
+        &CreateOptions::new(Format::Zip),
+        None,
+    )
+    .unwrap();
     assert_eq!(detect(&whl).unwrap(), Format::Zip);
     assert_eq!(detect_by_extension("app.aab"), Some(Format::Zip));
     assert_eq!(detect_by_extension("pkg.srpm"), Some(Format::Rpm));
@@ -673,15 +738,33 @@ fn add_appends_and_replaces_entries_in_zip_7z_and_targz() {
         (Format::TarGz, "tar.gz"),
     ] {
         let archive = root.join(format!("bundle.{ext}"));
-        create(&archive, std::slice::from_ref(&f1), &CreateOptions::new(fmt), None).unwrap();
+        create(
+            &archive,
+            std::slice::from_ref(&f1),
+            &CreateOptions::new(fmt),
+            None,
+        )
+        .unwrap();
 
         // Append `second.txt`
-        add(&archive, std::slice::from_ref(&f2), &CreateOptions::new(fmt), None).unwrap();
+        add(
+            &archive,
+            std::slice::from_ref(&f2),
+            &CreateOptions::new(fmt),
+            None,
+        )
+        .unwrap();
 
         let info = list(&archive, &ListOptions::default()).unwrap();
         let names: Vec<&str> = info.entries.iter().map(|e| e.path.as_str()).collect();
-        assert!(names.contains(&"first.txt"), "{ext}: missing first.txt ({names:?})");
-        assert!(names.contains(&"second.txt"), "{ext}: missing second.txt ({names:?})");
+        assert!(
+            names.contains(&"first.txt"),
+            "{ext}: missing first.txt ({names:?})"
+        );
+        assert!(
+            names.contains(&"second.txt"),
+            "{ext}: missing second.txt ({names:?})"
+        );
 
         let r1 = read_entry(&archive, "first.txt", &ReadOptions::default()).unwrap();
         let r2 = read_entry(&archive, "second.txt", &ReadOptions::default()).unwrap();
@@ -771,6 +854,9 @@ fn sevenz_and_tar_create_report_real_bytes_total() {
         )
         .unwrap();
         assert!(saw_total, "{ext}: expected bytes_total > 0");
-        assert!(!saw_premature_100, "{ext}: premature 100% before bytes read");
+        assert!(
+            !saw_premature_100,
+            "{ext}: premature 100% before bytes read"
+        );
     }
 }

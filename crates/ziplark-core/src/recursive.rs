@@ -142,9 +142,7 @@ pub fn is_recursive_archive_extension(name: &str) -> Option<Format> {
 
     WHITELIST
         .iter()
-        .find(|(ext, _)| {
-            base.ends_with(ext) && base.len() > ext.len()
-        })
+        .find(|(ext, _)| base.ends_with(ext) && base.len() > ext.len())
         .map(|(_, fmt)| *fmt)
 }
 
@@ -341,7 +339,10 @@ fn move_stage_into_dest(
             }
             Ok(())
         }
-        Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists || dst.symlink_metadata().is_ok() => {
+        Err(err)
+            if err.kind() == std::io::ErrorKind::AlreadyExists
+                || dst.symlink_metadata().is_ok() =>
+        {
             if !overwrite {
                 let msg = format!("{} already exists", dst.display());
                 if keep_broken {
@@ -618,10 +619,7 @@ fn run_bfs_nested(
         if let Some(missing) = vol_set.missing_volume {
             report.nested_skipped.push(format!(
                 "{display}: missing volume {}",
-                missing
-                    .file_name()
-                    .unwrap_or_default()
-                    .to_string_lossy()
+                missing.file_name().unwrap_or_default().to_string_lossy()
             ));
             continue;
         }

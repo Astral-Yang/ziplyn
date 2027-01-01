@@ -7,9 +7,9 @@
 //! comes out as a pile of duplicated copies instead of the links that held it
 //! together.
 
-use ziplark_core::*;
 use std::fs;
 use std::path::{Path, PathBuf};
+use ziplark_core::*;
 
 fn tmp(name: &str) -> PathBuf {
     let d = std::env::temp_dir().join(format!("ziplark-meta-{}-{name}", std::process::id()));

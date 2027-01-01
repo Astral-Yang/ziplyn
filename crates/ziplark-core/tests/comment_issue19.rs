@@ -81,8 +81,14 @@ fn zip_gbk_comment_decodes_in_auto_and_explicit_gbk_modes() {
     .unwrap();
 
     let info_auto = list(&zip_ascii_entry, &ListOptions::default()).unwrap();
-    let comment_auto = info_auto.comment.as_deref().expect("comment missing (auto)");
-    assert!(!comment_auto.contains('\u{FFFD}'), "got replacement char: {comment_auto}");
+    let comment_auto = info_auto
+        .comment
+        .as_deref()
+        .expect("comment missing (auto)");
+    assert!(
+        !comment_auto.contains('\u{FFFD}'),
+        "got replacement char: {comment_auto}"
+    );
     assert_eq!(comment_auto, expected);
 
     let info_gbk = list(
@@ -99,7 +105,11 @@ fn zip_gbk_comment_decodes_in_auto_and_explicit_gbk_modes() {
     let (gbk_name, _, had_err) = encoding_rs::GBK.encode("说明文档.txt");
     assert!(!had_err);
     let zip_both = tmp.path().join("gbk_both.zip");
-    fs::write(&zip_both, build_zip_with_comment(&gbk_name, &gbk_comment, false)).unwrap();
+    fs::write(
+        &zip_both,
+        build_zip_with_comment(&gbk_name, &gbk_comment, false),
+    )
+    .unwrap();
 
     let info_both = list(&zip_both, &ListOptions::default()).unwrap();
     assert_eq!(info_both.entries[0].path, "说明文档.txt");
@@ -123,7 +133,11 @@ fn zip_utf8_comment_and_empty_comment_behave_cleanly() {
     assert_eq!(info.comment.as_deref(), Some("注释测试\n第二行"));
 
     let empty_zip = tmp.path().join("empty.zip");
-    fs::write(&empty_zip, build_zip_with_comment(b"a.txt", b"   \r\n", true)).unwrap();
+    fs::write(
+        &empty_zip,
+        build_zip_with_comment(b"a.txt", b"   \r\n", true),
+    )
+    .unwrap();
     let info_empty = list(&empty_zip, &ListOptions::default()).unwrap();
     assert_eq!(info_empty.comment, None);
 }

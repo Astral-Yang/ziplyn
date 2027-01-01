@@ -196,7 +196,9 @@ fn windows_local_to_unix(
                 unsafe { TzSpecificLocalTimeToSystemTime(std::ptr::null(), &local_st, &mut utc_st) }
             }
         }
-        None => unsafe { TzSpecificLocalTimeToSystemTime(std::ptr::null(), &local_st, &mut utc_st) },
+        None => unsafe {
+            TzSpecificLocalTimeToSystemTime(std::ptr::null(), &local_st, &mut utc_st)
+        },
     };
     if ok == 0 {
         return None;
@@ -296,10 +298,7 @@ mod tests {
     fn windows_filetime_handles_zero_and_valid_and_overflow() {
         assert_eq!(windows_filetime_to_unix(0), None);
         // 1970-01-01 00:00:00 UTC
-        assert_eq!(
-            windows_filetime_to_unix(116_444_736_000_000_000),
-            Some(0)
-        );
+        assert_eq!(windows_filetime_to_unix(116_444_736_000_000_000), Some(0));
         // 2026-09-15 20:36:10 UTC
         let ticks = (1_789_504_570u64 * 10_000_000) + 116_444_736_000_000_000;
         assert_eq!(windows_filetime_to_unix(ticks), Some(1_789_504_570));
@@ -451,7 +450,10 @@ mod tests {
         }
 
         let exe = std::env::current_exe().unwrap();
-        for (mode, tz) in [("shanghai", "Asia/Shanghai"), ("newyork", "America/New_York")] {
+        for (mode, tz) in [
+            ("shanghai", "Asia/Shanghai"),
+            ("newyork", "America/New_York"),
+        ] {
             let status = std::process::Command::new(&exe)
                 .args([
                     "--exact",

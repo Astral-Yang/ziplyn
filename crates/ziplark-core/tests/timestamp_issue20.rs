@@ -202,7 +202,9 @@ fn build_cab(name: &str, data: &[u8], dos_date: u16, dos_time: u16) -> Vec<u8> {
     out
 }
 
-fn parse_first_zip_timestamps(bytes: &[u8]) -> (CivilDateTime, Option<i64>, CivilDateTime, Option<i64>) {
+fn parse_first_zip_timestamps(
+    bytes: &[u8],
+) -> (CivilDateTime, Option<i64>, CivilDateTime, Option<i64>) {
     fn parse_ext_ts(extra: &[u8]) -> Option<i64> {
         let mut pos = 0;
         while pos + 4 <= extra.len() {
@@ -261,7 +263,9 @@ fn pure_dos_zip_list_and_extract_match_local_time() {
     fs::write(&archive_path, archive_bytes).unwrap();
 
     let info = list(&archive_path, &ListOptions::default()).unwrap();
-    let listed = info.entries[0].modified.expect("modified should be present");
+    let listed = info.entries[0]
+        .modified
+        .expect("modified should be present");
 
     let dest = tmp.path().join("out");
     extract(&archive_path, &ExtractOptions::new(&dest), None).unwrap();
@@ -382,13 +386,22 @@ fn ziplyn_create_zip_writes_local_dos_and_utc_extended_timestamp() {
     filetime::set_file_times(&src, ft, ft).unwrap();
 
     let archive_path = tmp.path().join("created.zip");
-    create(&archive_path, &[src], &CreateOptions::new(Format::Zip), None).unwrap();
+    create(
+        &archive_path,
+        &[src],
+        &CreateOptions::new(Format::Zip),
+        None,
+    )
+    .unwrap();
 
     let bytes = fs::read(&archive_path).unwrap();
     let (local_dos, local_ext, cd_dos, cd_ext) = parse_first_zip_timestamps(&bytes);
     let expected_local = unix_to_local_civil(target_utc).unwrap();
 
-    assert_eq!(local_dos, expected_local, "local header DOS time must be local");
+    assert_eq!(
+        local_dos, expected_local,
+        "local header DOS time must be local"
+    );
     assert_eq!(cd_dos, expected_local, "CD header DOS time must be local");
     assert_eq!(local_ext, Some(target_utc), "local 0x5455 must be UTC");
     assert_eq!(cd_ext, Some(target_utc), "CD 0x5455 must be UTC");
@@ -530,7 +543,10 @@ fn unix_zip_and_cab_timestamps_under_non_utc_tz_and_dst() {
     }
 
     let exe = std::env::current_exe().unwrap();
-    for (mode, tz) in [("shanghai", "Asia/Shanghai"), ("newyork", "America/New_York")] {
+    for (mode, tz) in [
+        ("shanghai", "Asia/Shanghai"),
+        ("newyork", "America/New_York"),
+    ] {
         let status = std::process::Command::new(&exe)
             .args([
                 "--exact",

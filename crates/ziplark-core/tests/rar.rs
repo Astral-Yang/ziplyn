@@ -46,7 +46,13 @@ fn opening_any_volume_lists_the_whole_set() {
     let first = plain(&fixture("multi.part1.rar"));
     assert_eq!(
         names(&first),
-        vec!["tree", "tree/big.bin", "tree/docs", "tree/docs/notes.txt", "tree/docs/readme.txt"]
+        vec![
+            "tree",
+            "tree/big.bin",
+            "tree/docs",
+            "tree/docs/notes.txt",
+            "tree/docs/readme.txt"
+        ]
     );
 
     // Double-clicking part 2 or part 3 has to behave the same as part 1: the
@@ -54,7 +60,11 @@ fn opening_any_volume_lists_the_whole_set() {
     for part in ["multi.part2.rar", "multi.part3.rar"] {
         let info = plain(&fixture(part));
         assert_eq!(names(&info), names(&first), "opened via {part}");
-        assert_eq!(info.path, fixture("multi.part1.rar"), "resolved first volume");
+        assert_eq!(
+            info.path,
+            fixture("multi.part1.rar"),
+            "resolved first volume"
+        );
         assert_eq!(info.volumes.len(), 3, "{part}: volumes reported");
         assert_eq!(info.missing_volume, None, "{part}: nothing missing");
     }
@@ -68,7 +78,11 @@ fn a_legacy_volume_set_starts_at_rar_not_r01() {
     assert_eq!(info.path, fixture("legacy.rar"));
     assert_eq!(
         info.volumes,
-        vec![fixture("legacy.rar"), fixture("legacy.r00"), fixture("legacy.r01")]
+        vec![
+            fixture("legacy.rar"),
+            fixture("legacy.r00"),
+            fixture("legacy.r01")
+        ]
     );
     assert!(names(&info).contains(&"tree/big.bin".to_string()));
 }
@@ -76,18 +90,37 @@ fn a_legacy_volume_set_starts_at_rar_not_r01() {
 #[test]
 fn a_file_spanning_volumes_is_flagged_and_comes_out_whole() {
     let info = plain(&fixture("multi.part2.rar"));
-    let big = info.entries.iter().find(|e| e.path == "tree/big.bin").unwrap();
+    let big = info
+        .entries
+        .iter()
+        .find(|e| e.path == "tree/big.bin")
+        .unwrap();
     assert_eq!(big.size, 50_000);
     assert!(big.split, "big.bin spans volumes");
-    let small = info.entries.iter().find(|e| e.path == "tree/docs/readme.txt").unwrap();
+    let small = info
+        .entries
+        .iter()
+        .find(|e| e.path == "tree/docs/readme.txt")
+        .unwrap();
     assert!(!small.split, "a small file does not");
 
     // Extracting from the middle volume still reassembles the whole file.
     let dest = tmp("span");
-    let report = extract(&fixture("multi.part2.rar"), &ExtractOptions::new(&dest), None).unwrap();
+    let report = extract(
+        &fixture("multi.part2.rar"),
+        &ExtractOptions::new(&dest),
+        None,
+    )
+    .unwrap();
     assert_eq!(report.files_written, 3);
-    assert_eq!(fs::metadata(dest.join("tree/big.bin")).unwrap().len(), 50_000);
-    assert_eq!(fs::read_to_string(dest.join("tree/docs/readme.txt")).unwrap(), "hello from a rar fixture\n");
+    assert_eq!(
+        fs::metadata(dest.join("tree/big.bin")).unwrap().len(),
+        50_000
+    );
+    assert_eq!(
+        fs::read_to_string(dest.join("tree/docs/readme.txt")).unwrap(),
+        "hello from a rar fixture\n"
+    );
 }
 
 #[test]
@@ -146,7 +179,10 @@ fn salvage_recovers_the_files_that_are_complete_in_the_volumes_on_hand() {
     );
     assert_eq!(report.files_written, 2, "readme.txt and notes.txt");
     assert!(
-        report.failed.iter().any(|f| f.contains("salvage.part3.rar")),
+        report
+            .failed
+            .iter()
+            .any(|f| f.contains("salvage.part3.rar")),
         "and the truncated file accounted for: {:?}",
         report.failed
     );
@@ -168,11 +204,18 @@ fn testing_a_good_archive_writes_nothing() {
     let before = tmp("testclean");
     let report = test(&fixture("multi.part1.rar"), &ListOptions::default(), None).unwrap();
     assert!(report.ok, "{:?}", report.bad_entries);
-    assert_eq!(report.entries_tested, 3, "three files, directories excluded");
+    assert_eq!(
+        report.entries_tested, 3,
+        "three files, directories excluded"
+    );
 
     // This used to extract the entire archive to a temp directory to check it.
     let stale = std::env::temp_dir().join(format!("ziplark-rartest-{}", std::process::id()));
-    assert!(!stale.exists(), "testing must not extract to {}", stale.display());
+    assert!(
+        !stale.exists(),
+        "testing must not extract to {}",
+        stale.display()
+    );
     assert_eq!(fs::read_dir(&before).unwrap().count(), 0);
 }
 
@@ -197,7 +240,12 @@ fn test_reports_progress_and_can_be_cancelled() {
         seen.push(p.current_path);
         true
     };
-    test(&fixture("multi.part1.rar"), &ListOptions::default(), Some(&mut watch)).unwrap();
+    test(
+        &fixture("multi.part1.rar"),
+        &ListOptions::default(),
+        Some(&mut watch),
+    )
+    .unwrap();
     assert_eq!(seen.len(), 3);
 
     let mut stop_at_once = |_: Progress| false;
@@ -239,7 +287,11 @@ fn a_symlink_entry_cannot_be_used_to_write_outside_the_destination() {
     let _ = fs::remove_dir_all(&target);
     let dest = tmp("escape");
 
-    let err = extract(&fixture("linkescape.rar"), &ExtractOptions::new(&dest), None);
+    let err = extract(
+        &fixture("linkescape.rar"),
+        &ExtractOptions::new(&dest),
+        None,
+    );
     assert!(matches!(err, Err(Error::PathTraversal(_))), "got {err:?}");
     assert!(
         !target.join("owned.txt").exists(),
@@ -335,29 +387,44 @@ fn a_data_encrypted_archive_lists_freely_and_requires_password_for_content() {
         .all(|e| e.encrypted));
 
     // Missing or empty password fails fast with PasswordRequired before creating dest.
-    let nopw_dest = std::env::temp_dir().join(format!("ziplark-rar-enc-nopw-{}", std::process::id()));
+    let nopw_dest =
+        std::env::temp_dir().join(format!("ziplark-rar-enc-nopw-{}", std::process::id()));
     let _ = fs::remove_dir_all(&nopw_dest);
     for pw in [None, Some(String::new())] {
         let mut xopts = ExtractOptions::new(&nopw_dest);
         xopts.password = pw.clone();
         let err = extract(fixture("enc.rar"), &xopts, None);
-        assert!(matches!(err, Err(Error::PasswordRequired)), "pw={pw:?} got {err:?}");
-        assert!(!nopw_dest.exists(), "failed password check must not create destination");
+        assert!(
+            matches!(err, Err(Error::PasswordRequired)),
+            "pw={pw:?} got {err:?}"
+        );
+        assert!(
+            !nopw_dest.exists(),
+            "failed password check must not create destination"
+        );
     }
 
     // Wrong password returns BadPassword and leaves no leftover folders/files,
     // so retrying into the exact same destination with `overwrite = false` works.
-    let retry_dest = std::env::temp_dir().join(format!("ziplark-rar-enc-retry-{}", std::process::id()));
+    let retry_dest =
+        std::env::temp_dir().join(format!("ziplark-rar-enc-retry-{}", std::process::id()));
     let _ = fs::remove_dir_all(&retry_dest);
     let mut bad = ExtractOptions::new(&retry_dest);
     bad.password = Some("nope".into());
     let err = extract(fixture("enc.rar"), &bad, None);
     assert!(matches!(err, Err(Error::BadPassword)), "got {err:?}");
-    assert!(!retry_dest.exists(), "wrong password must clean up empty destination");
+    assert!(
+        !retry_dest.exists(),
+        "wrong password must clean up empty destination"
+    );
 
     // Read, test, grep, and hash also surface PasswordRequired / BadPassword cleanly.
     assert!(matches!(
-        read_entry(fixture("enc.rar"), "docs/readme.txt", &ReadOptions::default()),
+        read_entry(
+            fixture("enc.rar"),
+            "docs/readme.txt",
+            &ReadOptions::default()
+        ),
         Err(Error::PasswordRequired)
     ));
     assert!(matches!(
@@ -410,7 +477,11 @@ fn a_data_encrypted_archive_lists_freely_and_requires_password_for_content() {
 #[test]
 fn timestamps_are_listed_and_restored() {
     let info = plain(&fixture("solid.rar"));
-    let entry = info.entries.iter().find(|e| e.path == "docs/readme.txt").unwrap();
+    let entry = info
+        .entries
+        .iter()
+        .find(|e| e.path == "docs/readme.txt")
+        .unwrap();
     let stamp = entry.modified.expect("RAR records a timestamp");
     // The fixtures were built in 2026; anything near the epoch means the DOS
     // date was decoded wrong.
@@ -432,12 +503,21 @@ fn timestamps_are_listed_and_restored() {
 fn cjk_names_are_not_mangled() {
     let info = plain(&fixture("cjk.rar"));
     let listed = names(&info);
-    assert!(listed.contains(&"cjk/中文文件.txt".to_string()), "{listed:?}");
-    assert!(listed.contains(&"cjk/日本語のファイル.txt".to_string()), "{listed:?}");
+    assert!(
+        listed.contains(&"cjk/中文文件.txt".to_string()),
+        "{listed:?}"
+    );
+    assert!(
+        listed.contains(&"cjk/日本語のファイル.txt".to_string()),
+        "{listed:?}"
+    );
 
     let dest = tmp("cjk");
     extract(&fixture("cjk.rar"), &ExtractOptions::new(&dest), None).unwrap();
-    assert!(dest.join("cjk/中文文件.txt").exists(), "on-disk name is mojibake");
+    assert!(
+        dest.join("cjk/中文文件.txt").exists(),
+        "on-disk name is mojibake"
+    );
 }
 
 // ───────────────────────────── selection ─────────────────────────────
@@ -474,7 +554,12 @@ fn extraction_reports_progress_against_real_totals_and_can_be_cancelled() {
         totals.push((p.entries_done, p.entries_total, p.bytes_total));
         true
     };
-    extract(&fixture("multi.part1.rar"), &ExtractOptions::new(&dest), Some(&mut watch)).unwrap();
+    extract(
+        &fixture("multi.part1.rar"),
+        &ExtractOptions::new(&dest),
+        Some(&mut watch),
+    )
+    .unwrap();
     assert_eq!(totals.len(), 3);
     // A progress bar needs a denominator, and RAR's headers have both: three
     // files totalling 50 000 + 25 + 18 bytes.
@@ -485,7 +570,11 @@ fn extraction_reports_progress_against_real_totals_and_can_be_cancelled() {
 
     let dest = tmp("cancel");
     let mut stop = |_: Progress| false;
-    let err = extract(&fixture("multi.part1.rar"), &ExtractOptions::new(&dest), Some(&mut stop));
+    let err = extract(
+        &fixture("multi.part1.rar"),
+        &ExtractOptions::new(&dest),
+        Some(&mut stop),
+    );
     assert!(matches!(err, Err(Error::Cancelled)), "got {err:?}");
 }
 
@@ -510,13 +599,23 @@ fn permissions_and_links_survive_a_round_trip() {
     // A symlink comes back as a symlink, pointing where it pointed — not as a
     // second copy of the file.
     let link = dest.join("perms/link.txt");
-    assert!(fs::symlink_metadata(&link).unwrap().file_type().is_symlink());
+    assert!(fs::symlink_metadata(&link)
+        .unwrap()
+        .file_type()
+        .is_symlink());
     assert_eq!(fs::read_link(&link).unwrap(), Path::new("plain.txt"));
 
     // And the listing knows the compressed size of each entry, which is what a
     // UI shows next to the original size.
-    let entry = info.entries.iter().find(|e| e.path == "perms/plain.txt").unwrap();
-    assert!(entry.compressed_size.is_some(), "packed size should be reported");
+    let entry = info
+        .entries
+        .iter()
+        .find(|e| e.path == "perms/plain.txt")
+        .unwrap();
+    assert!(
+        entry.compressed_size.is_some(),
+        "packed size should be reported"
+    );
 }
 
 #[test]
@@ -531,8 +630,14 @@ fn a_link_entry_is_restored_by_us_rather_than_trusted_to_libunrar() {
     let report = extract(&fixture("linkescape.rar"), &opts, None).unwrap();
 
     let link = dest.join("escape/evil");
-    assert!(fs::symlink_metadata(&link).unwrap().file_type().is_symlink());
-    assert_eq!(fs::read_link(&link).unwrap(), Path::new("/tmp/ziplark-rar-escape"));
+    assert!(fs::symlink_metadata(&link)
+        .unwrap()
+        .file_type()
+        .is_symlink());
+    assert_eq!(
+        fs::read_link(&link).unwrap(),
+        Path::new("/tmp/ziplark-rar-escape")
+    );
     assert!(
         report.failed.iter().any(|f| f.contains("owned.txt")),
         "the write through the link should be refused: {:?}",
@@ -548,7 +653,11 @@ fn a_self_extracting_archive_opens_like_any_other() {
     // payload wherever it starts.
     let info = plain(&fixture("sfx.exe"));
     assert_eq!(info.format, Format::Rar);
-    assert!(names(&info).contains(&"cjk/中文文件.txt".to_string()), "{:?}", names(&info));
+    assert!(
+        names(&info).contains(&"cjk/中文文件.txt".to_string()),
+        "{:?}",
+        names(&info)
+    );
 
     let dest = tmp("sfx");
     let report = extract(&fixture("sfx.exe"), &ExtractOptions::new(&dest), None).unwrap();
@@ -566,7 +675,12 @@ fn reference_and_hard_link_entries_are_restored() {
     let info = plain(&fixture("refs.rar"));
     assert_eq!(
         names(&info),
-        vec!["tree", "tree/duplicate.txt", "tree/hardlink.txt", "tree/original.txt"]
+        vec![
+            "tree",
+            "tree/duplicate.txt",
+            "tree/hardlink.txt",
+            "tree/original.txt"
+        ]
     );
 
     let dest = tmp("refs");
@@ -662,6 +776,10 @@ fn rar5_oversized_comment_preserves_truncated_prefix() {
         .comment
         .as_deref()
         .expect("oversized comment must not be discarded");
-    assert!(got.len() >= 64 * 1024 - 1, "unexpected length: {}", got.len());
+    assert!(
+        got.len() >= 64 * 1024 - 1,
+        "unexpected length: {}",
+        got.len()
+    );
     assert!(got.chars().all(|c| c == 'A'));
 }

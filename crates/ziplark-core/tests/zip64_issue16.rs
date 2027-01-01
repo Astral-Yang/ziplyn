@@ -4,9 +4,9 @@
 use std::fs;
 use std::io::{Cursor, Write};
 use std::path::Path;
-use ziplark_core::{extract, list, ExtractOptions, ListOptions};
 use zip::write::SimpleFileOptions;
 use zip::{CompressionMethod, ZipWriter};
+use ziplark_core::{extract, list, ExtractOptions, ListOptions};
 
 fn temp_dir(label: &str) -> tempfile::TempDir {
     tempfile::Builder::new()
@@ -23,7 +23,8 @@ fn build_inner_docx() -> Vec<u8> {
         w.start_file("[Content_Types].xml", opts).unwrap();
         w.write_all(b"<?xml version=\"1.0\"?><Types/>").unwrap();
         w.start_file("_rels/.rels", opts).unwrap();
-        w.write_all(b"<?xml version=\"1.0\"?><Relationships/>").unwrap();
+        w.write_all(b"<?xml version=\"1.0\"?><Relationships/>")
+            .unwrap();
         w.start_file("word/document.xml", opts).unwrap();
         w.write_all(b"<?xml version=\"1.0\"?><document>hello</document>")
             .unwrap();

@@ -5,6 +5,10 @@
 //! Transport: newline-delimited JSON-RPC 2.0 over stdin/stdout (the MCP stdio
 //! transport). Logs go to stderr so they never corrupt the protocol stream.
 
+use serde_json::{json, Value};
+use std::io::{BufRead, Write};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::AtomicBool;
 use ziplark_core::{
     add, convert, create, detect, detect_by_extension, diff, extract,
     extract_recursive_with_cancel, grep, hash, list, parse_byte_size, read_entry, remove, rename,
@@ -13,10 +17,6 @@ use ziplark_core::{
     ReadOptions, RecursiveOptions, RemoveOptions, RenameOptions, Selector,
     DEFAULT_GREP_MAX_FILE_SIZE, DEFAULT_GREP_MAX_MATCHES, MAX_RECURSIVE_DEPTH,
 };
-use serde_json::{json, Value};
-use std::io::{BufRead, Write};
-use std::path::{Path, PathBuf};
-use std::sync::atomic::AtomicBool;
 
 const PROTOCOL_VERSION: &str = "2024-11-05";
 
@@ -25,7 +25,11 @@ fn main() {
     eprintln!(
         "ziplark-mcp {} started (write tools: {})",
         env!("CARGO_PKG_VERSION"),
-        if allow_write { "enabled" } else { "disabled (read-only)" }
+        if allow_write {
+            "enabled"
+        } else {
+            "disabled (read-only)"
+        }
     );
 
     let stdin = std::io::stdin();
@@ -97,32 +101,32 @@ fn tool_defs(allow_write: bool) -> Vec<Value> {
         json!({
             "name": "ziplark_info",
             "description": "What kind of archive this is and what shape it is in, without listing \
-its entries: format, entry count, sizes, whether it is encrypted, and — for a RAR set — which \
-volumes are present, whether one is missing, whether it is solid, and its comment.",
+        its entries: format, entry count, sizes, whether it is encrypted, and — for a RAR set — which \
+        volumes are present, whether one is missing, whether it is solid, and its comment.",
             "inputSchema": { "type": "object", "required": ["path"],
                 "properties": { "path": { "type": "string" }, "password": pw.clone() } }
         }),
         json!({
             "name": "ziplark_list",
             "description": "List the entries inside an archive (zip, 7z, rar, tar.*, gz/bz2/xz/zst, iso). \
-Paged: returns at most `limit` entries (default 200) starting at `offset`, plus the total count, \
-so a huge archive never floods the context. Narrow with `include` before paging when you are \
-looking for something specific. A multi-volume RAR set (`x.part01.rar`, or the older `x.rar` + \
-`x.r00`) is one archive: pass any one of its files and the whole set is listed, with the volumes \
-reported and any missing one named.",
+        Paged: returns at most `limit` entries (default 200) starting at `offset`, plus the total count, \
+        so a huge archive never floods the context. Narrow with `include` before paging when you are \
+        looking for something specific. A multi-volume RAR set (`x.part01.rar`, or the older `x.rar` + \
+        `x.r00`) is one archive: pass any one of its files and the whole set is listed, with the volumes \
+        reported and any missing one named.",
             "inputSchema": { "type": "object", "required": ["path"],
                 "properties": {
                     "path": { "type": "string" },
                     "password": pw.clone(),
                     "offset": { "type": "integer", "minimum": 0,
                         "description": "Index of the first entry to return (default 0). Use the \
-`next_offset` from the previous response to page forward." },
+        `next_offset` from the previous response to page forward." },
                     "limit": { "type": "integer", "minimum": 1,
                         "description": "Maximum entries to return (default 200, capped at 2000)." },
                     "include": { "type": "array", "items": { "type": "string" },
                         "description": "Only entries matching one of these path patterns. A pattern \
-with `*` or `?` is matched as a glob against the whole path; otherwise it is a substring match. \
-Filtering happens before paging." },
+        with `*` or `?` is matched as a glob against the whole path; otherwise it is a substring match. \
+        Filtering happens before paging." },
                     "dirs": { "type": "boolean",
                         "description": "false = files only, true = directories only. Omit for both." }
                 } }
@@ -130,16 +134,16 @@ Filtering happens before paging." },
         json!({
             "name": "ziplark_test",
             "description": "Verify archive integrity by decompressing every entry and checking its \
-checksum. Writes nothing. Reports every entry that fails, not just the first, so a damaged archive \
-can be triaged — and says so if a volume of a multi-volume set is missing.",
+        checksum. Writes nothing. Reports every entry that fails, not just the first, so a damaged archive \
+        can be triaged — and says so if a volume of a multi-volume set is missing.",
             "inputSchema": { "type": "object", "required": ["path"],
                 "properties": { "path": { "type": "string" }, "password": pw.clone() } }
         }),
         json!({
             "name": "ziplark_read",
             "description": "Read a single entry inside an archive into memory without extracting \
-anything to disk. Always available in read-only mode. Returns UTF-8 text (or a hex preview for \
-binary files) along with the entry's full size and `next_offset` so large files can be paged.",
+        anything to disk. Always available in read-only mode. Returns UTF-8 text (or a hex preview for \
+        binary files) along with the entry's full size and `next_offset` so large files can be paged.",
             "inputSchema": { "type": "object", "required": ["path", "entry"],
                 "properties": {
                     "path": { "type": "string" },
@@ -154,8 +158,8 @@ binary files) along with the entry's full size and `next_offset` so large files 
         json!({
             "name": "ziplark_grep",
             "description": "Search for a text pattern across files inside an archive without \
-extracting anything to disk. Always available in read-only mode. Returns matching file paths, \
-1-based line numbers, and line text.",
+        extracting anything to disk. Always available in read-only mode. Returns matching file paths, \
+        1-based line numbers, and line text.",
             "inputSchema": { "type": "object", "required": ["path", "pattern"],
                 "properties": {
                     "path": { "type": "string" },
@@ -172,8 +176,8 @@ extracting anything to disk. Always available in read-only mode. Returns matchin
         json!({
             "name": "ziplark_diff",
             "description": "Compare two archives of any readable format in memory without extracting \
-anything to disk. Reports added, removed, modified, and unchanged entries, and optionally produces \
-unified text diff patches (`content: true`) for modified UTF-8 files.",
+        anything to disk. Reports added, removed, modified, and unchanged entries, and optionally produces \
+        unified text diff patches (`content: true`) for modified UTF-8 files.",
             "inputSchema": { "type": "object", "required": ["left", "right"],
                 "properties": {
                     "left": { "type": "string", "description": "Left (old) archive path" },
@@ -189,7 +193,7 @@ unified text diff patches (`content: true`) for modified UTF-8 files.",
         json!({
             "name": "ziplark_hash",
             "description": "Compute cryptographic or CRC checksums (sha256, sha1, crc32) for entries \
-inside an archive without writing anything to disk. Always available in read-only mode.",
+        inside an archive without writing anything to disk. Always available in read-only mode.",
             "inputSchema": { "type": "object", "required": ["path"],
                 "properties": {
                     "path": { "type": "string" },
@@ -338,12 +342,8 @@ fn handle_call(id: Option<Value>, req: &Value, allow_write: bool) -> Value {
         "ziplark_remove" if allow_write => call_remove(&args),
         "ziplark_rename" if allow_write => call_rename(&args),
         "ziplark_convert" if allow_write => call_convert(&args),
-        "ziplark_extract"
-        | "ziplark_create"
-        | "ziplark_add"
-        | "ziplark_remove"
-        | "ziplark_rename"
-        | "ziplark_convert" => {
+        "ziplark_extract" | "ziplark_create" | "ziplark_add" | "ziplark_remove"
+        | "ziplark_rename" | "ziplark_convert" => {
             Err("write tools are disabled; start ziplark-mcp with --allow-write".into())
         }
         other => return error(id, -32602, &format!("unknown tool: {other}")),
@@ -390,15 +390,17 @@ fn call_info(args: &Value) -> Result<String, String> {
                     out["total_size"] = json!(info.total_size);
                     out["total_compressed"] = json!(info.total_compressed);
                     out["encrypted"] = json!(info.encrypted);
-                    out["attributes"] = serde_json::to_value(info.attributes)
-                        .unwrap_or(Value::Null);
+                    out["attributes"] =
+                        serde_json::to_value(info.attributes).unwrap_or(Value::Null);
                     if !info.volumes.is_empty() {
                         out["volumes"] = json!(info.volumes);
                     }
                     if let Some(missing) = info.missing_volume {
                         out["missing_volume"] = json!(missing);
-                        out["hint"] = json!("This multi-volume set is incomplete. Find the \
-missing volume, or extract with keep_broken=true to get what the volumes on hand contain.");
+                        out["hint"] = json!(
+                            "This multi-volume set is incomplete. Find the \
+missing volume, or extract with keep_broken=true to get what the volumes on hand contain."
+                        );
                     }
                     if let Some(comment) = info.comment {
                         out["comment"] = json!(comment);
@@ -427,7 +429,7 @@ fn call_list(args: &Value) -> Result<String, String> {
             encoding: opt_str(args, "encoding"),
         },
     )
-        .map_err(|e| e.to_string())?;
+    .map_err(|e| e.to_string())?;
 
     let offset = args.get("offset").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
     let limit = args
@@ -438,7 +440,11 @@ fn call_list(args: &Value) -> Result<String, String> {
     let include: Vec<String> = args
         .get("include")
         .and_then(|v| v.as_array())
-        .map(|a| a.iter().filter_map(|x| x.as_str().map(String::from)).collect())
+        .map(|a| {
+            a.iter()
+                .filter_map(|x| x.as_str().map(String::from))
+                .collect()
+        })
         .unwrap_or_default();
     // The engine's matcher, so `include` here means exactly what it means to
     // ziplark_extract and to the CLI.
@@ -514,7 +520,10 @@ of paging through everything."
 /// never become the thing that floods the context.
 const SUMMARY_MAX_GROUPS: usize = 50;
 
-fn group_at_depth(entries: &[ziplark_core::ArchiveEntry], depth: usize) -> (Vec<String>, std::collections::HashMap<String, u64>) {
+fn group_at_depth(
+    entries: &[ziplark_core::ArchiveEntry],
+    depth: usize,
+) -> (Vec<String>, std::collections::HashMap<String, u64>) {
     let mut order: Vec<String> = Vec::new();
     let mut counts: std::collections::HashMap<String, u64> = std::collections::HashMap::new();
     for e in entries {
@@ -576,10 +585,14 @@ fn call_test(args: &Value) -> Result<String, String> {
         },
         None,
     )
-        .map_err(|e| e.to_string())?;
+    .map_err(|e| e.to_string())?;
 
     let bad_total = report.bad_entries.len();
-    let listed: Vec<&String> = report.bad_entries.iter().take(TEST_MAX_LISTED_BAD).collect();
+    let listed: Vec<&String> = report
+        .bad_entries
+        .iter()
+        .take(TEST_MAX_LISTED_BAD)
+        .collect();
     let mut out = json!({
         "ok": report.ok,
         "entries_tested": report.entries_tested,
@@ -603,25 +616,45 @@ fn call_extract(args: &Value) -> Result<String, String> {
     let opts = ExtractOptions {
         password: opt_str(args, "password"),
         dest: PathBuf::from(dest),
-        overwrite: args.get("overwrite").and_then(|v| v.as_bool()).unwrap_or(false),
+        overwrite: args
+            .get("overwrite")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false),
         include: args
             .get("include")
             .and_then(|v| v.as_array())
-            .map(|a| a.iter().filter_map(|x| x.as_str().map(String::from)).collect())
+            .map(|a| {
+                a.iter()
+                    .filter_map(|x| x.as_str().map(String::from))
+                    .collect()
+            })
             .unwrap_or_default(),
-        match_mode: if exact { MatchMode::Exact } else { MatchMode::Auto },
-        keep_broken: args.get("keep_broken").and_then(|v| v.as_bool()).unwrap_or(false),
+        match_mode: if exact {
+            MatchMode::Exact
+        } else {
+            MatchMode::Auto
+        },
+        keep_broken: args
+            .get("keep_broken")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false),
         smart: args.get("smart").and_then(|v| v.as_bool()).unwrap_or(false),
         encoding: opt_str(args, "encoding"),
         limits: ziplark_core::ExtractLimits::default(),
     };
-    let recursive = args.get("recursive").and_then(|v| v.as_bool()).unwrap_or(false);
+    let recursive = args
+        .get("recursive")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
     let max_depth = args
         .get("max_depth")
         .and_then(|v| v.as_u64())
         .map(|n| n as usize)
         .unwrap_or(MAX_RECURSIVE_DEPTH);
-    let keep_nested = args.get("keep_nested").and_then(|v| v.as_bool()).unwrap_or(false);
+    let keep_nested = args
+        .get("keep_nested")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
     let report = if recursive {
         let rec = RecursiveOptions {
             max_depth,
@@ -643,7 +676,8 @@ fn call_extract(args: &Value) -> Result<String, String> {
     let mut out = serde_json::to_value(&report).map_err(|e| e.to_string())?;
     // A partial success has to read as one: the counts on their own look like a
     // clean extraction.
-    if !report.failed.is_empty() || !report.partial.is_empty() || !report.nested_skipped.is_empty() {
+    if !report.failed.is_empty() || !report.partial.is_empty() || !report.nested_skipped.is_empty()
+    {
         let listed = report.failed.len().min(TEST_MAX_LISTED_BAD);
         if !report.failed.is_empty() {
             out["failed"] = json!(report.failed[..listed]);
@@ -677,12 +711,20 @@ fn parse_filter(args: &Value) -> Result<CreateFilter, String> {
     let exclude: Vec<String> = args
         .get("exclude")
         .and_then(|v| v.as_array())
-        .map(|a| a.iter().filter_map(|x| x.as_str().map(String::from)).collect())
+        .map(|a| {
+            a.iter()
+                .filter_map(|x| x.as_str().map(String::from))
+                .collect()
+        })
         .unwrap_or_default();
     let preset_names: Vec<String> = args
         .get("exclude_presets")
         .and_then(|v| v.as_array())
-        .map(|a| a.iter().filter_map(|x| x.as_str().map(String::from)).collect())
+        .map(|a| {
+            a.iter()
+                .filter_map(|x| x.as_str().map(String::from))
+                .collect()
+        })
         .unwrap_or_default();
     let respect_gitignore = args
         .get("respect_gitignore")
@@ -699,7 +741,11 @@ fn call_create(args: &Value) -> Result<String, String> {
     let inputs: Vec<PathBuf> = args
         .get("inputs")
         .and_then(|v| v.as_array())
-        .map(|a| a.iter().filter_map(|x| x.as_str().map(PathBuf::from)).collect())
+        .map(|a| {
+            a.iter()
+                .filter_map(|x| x.as_str().map(PathBuf::from))
+                .collect()
+        })
         .unwrap_or_default();
     if inputs.is_empty() {
         return Err("'inputs' must be a non-empty array of paths".into());
@@ -786,7 +832,11 @@ fn call_add(args: &Value) -> Result<String, String> {
     let inputs: Vec<PathBuf> = args
         .get("inputs")
         .and_then(|v| v.as_array())
-        .map(|a| a.iter().filter_map(|x| x.as_str().map(PathBuf::from)).collect())
+        .map(|a| {
+            a.iter()
+                .filter_map(|x| x.as_str().map(PathBuf::from))
+                .collect()
+        })
         .unwrap_or_default();
     if inputs.is_empty() {
         return Err("'inputs' must be a non-empty array of paths".into());
@@ -816,7 +866,11 @@ fn call_grep(args: &Value) -> Result<String, String> {
     let include: Vec<String> = args
         .get("include")
         .and_then(|v| v.as_array())
-        .map(|a| a.iter().filter_map(|x| x.as_str().map(String::from)).collect())
+        .map(|a| {
+            a.iter()
+                .filter_map(|x| x.as_str().map(String::from))
+                .collect()
+        })
         .unwrap_or_default();
     let max_matches = args
         .get("max_matches")
@@ -831,8 +885,14 @@ fn call_grep(args: &Value) -> Result<String, String> {
             .and_then(|v| v.as_bool())
             .unwrap_or(false),
         include,
-        match_mode: if exact { MatchMode::Exact } else { MatchMode::Auto },
-        max_matches: max_matches.max(1).min(DEFAULT_GREP_MAX_MATCHES.max(GREP_CAP_MAX_MATCHES)),
+        match_mode: if exact {
+            MatchMode::Exact
+        } else {
+            MatchMode::Auto
+        },
+        max_matches: max_matches
+            .max(1)
+            .min(DEFAULT_GREP_MAX_MATCHES.max(GREP_CAP_MAX_MATCHES)),
         max_file_size: DEFAULT_GREP_MAX_FILE_SIZE,
     };
     let report = grep(path, pattern, &opts, None).map_err(|e| e.to_string())?;
@@ -844,7 +904,11 @@ fn call_remove(args: &Value) -> Result<String, String> {
     let include: Vec<String> = args
         .get("include")
         .and_then(|v| v.as_array())
-        .map(|a| a.iter().filter_map(|x| x.as_str().map(String::from)).collect())
+        .map(|a| {
+            a.iter()
+                .filter_map(|x| x.as_str().map(String::from))
+                .collect()
+        })
         .unwrap_or_default();
     if include.is_empty() {
         return Err("'include' must be a non-empty array of entry paths or patterns".into());
@@ -853,7 +917,11 @@ fn call_remove(args: &Value) -> Result<String, String> {
     let opts = RemoveOptions {
         password: opt_str(args, "password"),
         include,
-        match_mode: if exact { MatchMode::Exact } else { MatchMode::Auto },
+        match_mode: if exact {
+            MatchMode::Exact
+        } else {
+            MatchMode::Auto
+        },
         level: parse_level(opt_str(args, "level").as_deref()),
     };
     let report = remove(archive, &opts, None).map_err(|e| e.to_string())?;
@@ -902,14 +970,25 @@ fn call_diff(args: &Value) -> Result<String, String> {
     let include: Vec<String> = args
         .get("include")
         .and_then(|v| v.as_array())
-        .map(|a| a.iter().filter_map(|x| x.as_str().map(String::from)).collect())
+        .map(|a| {
+            a.iter()
+                .filter_map(|x| x.as_str().map(String::from))
+                .collect()
+        })
         .unwrap_or_default();
     let opts = DiffOptions {
         left_password: opt_str(args, "left_password"),
         right_password: opt_str(args, "right_password"),
-        content: args.get("content").and_then(|v| v.as_bool()).unwrap_or(false),
+        content: args
+            .get("content")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false),
         include,
-        match_mode: if exact { MatchMode::Exact } else { MatchMode::Auto },
+        match_mode: if exact {
+            MatchMode::Exact
+        } else {
+            MatchMode::Auto
+        },
     };
     let report = diff(left, right, &opts, None).map_err(|e| e.to_string())?;
     jsonify(&report)
@@ -921,7 +1000,11 @@ fn call_hash(args: &Value) -> Result<String, String> {
     let include: Vec<String> = args
         .get("include")
         .and_then(|v| v.as_array())
-        .map(|a| a.iter().filter_map(|x| x.as_str().map(String::from)).collect())
+        .map(|a| {
+            a.iter()
+                .filter_map(|x| x.as_str().map(String::from))
+                .collect()
+        })
         .unwrap_or_default();
     let algorithm = match opt_str(args, "algorithm").as_deref() {
         None | Some("") | Some("sha256") | Some("sha-256") => HashAlgorithm::Sha256,
@@ -937,12 +1020,15 @@ fn call_hash(args: &Value) -> Result<String, String> {
         password: opt_str(args, "password"),
         algorithm,
         include,
-        match_mode: if exact { MatchMode::Exact } else { MatchMode::Auto },
+        match_mode: if exact {
+            MatchMode::Exact
+        } else {
+            MatchMode::Auto
+        },
     };
     let report = hash(path, &opts, None).map_err(|e| e.to_string())?;
     jsonify(&report)
 }
-
 
 fn parse_level(s: Option<&str>) -> Level {
     match s {
@@ -983,7 +1069,8 @@ mod tests {
     use ziplark_core::{create, CreateOptions, Format, Level};
 
     fn tmpdir(name: &str) -> PathBuf {
-        let d = std::env::temp_dir().join(format!("ziplark-mcp-test-{name}-{}", std::process::id()));
+        let d =
+            std::env::temp_dir().join(format!("ziplark-mcp-test-{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&d);
         std::fs::create_dir_all(&d).unwrap();
         d
@@ -1041,7 +1128,9 @@ mod tests {
     #[test]
     fn paging_walks_every_entry_exactly_once() {
         let (_root, zip) = archive_with(120, "walk");
-        let total = list_call(&zip, json!({}))["matched_entries"].as_u64().unwrap() as usize;
+        let total = list_call(&zip, json!({}))["matched_entries"]
+            .as_u64()
+            .unwrap() as usize;
 
         let mut seen: Vec<String> = Vec::new();
         let mut offset = 0u64;
@@ -1081,7 +1170,10 @@ mod tests {
         for e in v["entries"].as_array().unwrap() {
             assert!(e["path"].as_str().unwrap().contains("/d001/"));
         }
-        assert_eq!(v["returned"].as_u64().unwrap(), n.min(LIST_DEFAULT_LIMIT as u64));
+        assert_eq!(
+            v["returned"].as_u64().unwrap(),
+            n.min(LIST_DEFAULT_LIMIT as u64)
+        );
     }
 
     #[test]
@@ -1089,8 +1181,16 @@ mod tests {
         let (_root, zip) = archive_with(30, "dirs");
         let files = list_call(&zip, json!({ "dirs": false, "limit": LIST_MAX_LIMIT }));
         let dirs = list_call(&zip, json!({ "dirs": true, "limit": LIST_MAX_LIMIT }));
-        assert!(files["entries"].as_array().unwrap().iter().all(|e| e["is_dir"] == json!(false)));
-        assert!(dirs["entries"].as_array().unwrap().iter().all(|e| e["is_dir"] == json!(true)));
+        assert!(files["entries"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|e| e["is_dir"] == json!(false)));
+        assert!(dirs["entries"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|e| e["is_dir"] == json!(true)));
         assert!(files["matched_entries"].as_u64().unwrap() >= 30);
     }
 
@@ -1144,7 +1244,10 @@ mod tests {
         let req = json!({ "id": 1, "method": "tools/call",
             "params": { "name": name, "arguments": args } });
         let resp = handle(&req, true).unwrap();
-        let text = resp["result"]["content"][0]["text"].as_str().unwrap().to_string();
+        let text = resp["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .to_string();
         assert_eq!(resp["result"]["isError"], json!(false), "{text}");
         serde_json::from_str(&text).unwrap()
     }
@@ -1171,7 +1274,10 @@ mod tests {
         );
         assert_eq!(v["attributes"]["solid"], json!(true));
         assert_eq!(v["attributes"]["recovery_record"], json!(true));
-        assert!(v["comment"].as_str().unwrap().contains("Ziplark test fixture"));
+        assert!(v["comment"]
+            .as_str()
+            .unwrap()
+            .contains("Ziplark test fixture"));
     }
 
     #[test]

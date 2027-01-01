@@ -47,7 +47,13 @@ fn rename_moves_files_and_folders_in_zip_7z_and_tar_gz() {
         ("tar.gz", Format::TarGz),
     ] {
         let arc = dir.join(format!("app.{ext}"));
-        create(&arc, std::slice::from_ref(&root), &CreateOptions::new(fmt), None).unwrap();
+        create(
+            &arc,
+            std::slice::from_ref(&root),
+            &CreateOptions::new(fmt),
+            None,
+        )
+        .unwrap();
 
         // 1. Rename a single file
         let r1 = rename(
@@ -192,7 +198,13 @@ fn hash_computes_sha256_sha1_and_crc32_without_extracting() {
     let f = dir.join("hello.txt");
     fs::write(&f, b"hello world").unwrap();
     let zip_path = dir.join("hello.zip");
-    create(&zip_path, std::slice::from_ref(&f), &CreateOptions::new(Format::Zip), None).unwrap();
+    create(
+        &zip_path,
+        std::slice::from_ref(&f),
+        &CreateOptions::new(Format::Zip),
+        None,
+    )
+    .unwrap();
 
     // Known digests for "hello world":
     // SHA-256: b94d27b9934d3e08a52e52d7da7dabfac484efe37a5380ee9088f7ace2efcde9
@@ -222,7 +234,10 @@ fn hash_computes_sha256_sha1_and_crc32_without_extracting() {
         None,
     )
     .unwrap();
-    assert_eq!(r1.entries[0].digest, "2aae6c35c94fcfb415dbe95f408b9ce91ee846ed");
+    assert_eq!(
+        r1.entries[0].digest,
+        "2aae6c35c94fcfb415dbe95f408b9ce91ee846ed"
+    );
 
     let rcrc = hash(
         &zip_path,
@@ -275,7 +290,10 @@ fn create_with_split_size_produces_volumes_and_roundtrips() {
             "{ext}: expected >= 3 volumes, got {:?}",
             rep.volumes
         );
-        assert!(!out.exists(), "{ext}: unsplit file should have been removed");
+        assert!(
+            !out.exists(),
+            "{ext}: unsplit file should have been removed"
+        );
         assert!(rep.volumes[0].exists());
 
         // List & extract by passing `.001`

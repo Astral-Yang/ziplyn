@@ -1393,7 +1393,9 @@ fn write_block_with_progress<W: Write + std::io::Seek + Send>(
                 }
             }
         }
-        handle.join().unwrap_or_else(|_| Err(Error::other("7z worker panicked")))
+        handle
+            .join()
+            .unwrap_or_else(|_| Err(Error::other("7z worker panicked")))
     });
     if cancelled.load(std::sync::atomic::Ordering::Relaxed) {
         return Err(Error::Cancelled);

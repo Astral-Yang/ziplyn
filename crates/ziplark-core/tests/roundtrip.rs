@@ -1,17 +1,20 @@
 //! End-to-end tests for the Ziplark engine: every create format round-trips,
 //! encryption works, the zip-slip guard holds, and RAR extraction works.
 
-use ziplark_core::*;
 use std::fs;
 use std::path::{Path, PathBuf};
+use ziplark_core::*;
 
 /// Build a small source tree and return its directory.
 fn make_src(root: &Path) -> PathBuf {
     let src = root.join("src");
     fs::create_dir_all(src.join("sub")).unwrap();
     fs::write(src.join("a.txt"), b"hello ziplark").unwrap();
-    fs::write(src.join("sub/b.txt"), b"second file, somewhat compressible content ".repeat(20))
-        .unwrap();
+    fs::write(
+        src.join("sub/b.txt"),
+        b"second file, somewhat compressible content ".repeat(20),
+    )
+    .unwrap();
     src
 }
 
@@ -60,7 +63,10 @@ fn roundtrip(format: Format, ext: &str) {
 
     let ex = root.join("ex");
     extract(&archive, &ExtractOptions::new(&ex), None).unwrap();
-    assert!(dirs_equal(&src, &ex.join("src")), "{ext}: roundtrip mismatch");
+    assert!(
+        dirs_equal(&src, &ex.join("src")),
+        "{ext}: roundtrip mismatch"
+    );
 }
 
 #[test]
@@ -106,16 +112,25 @@ fn zip_aes_roundtrip_and_wrong_password() {
     for pw in [None, Some(String::new())] {
         let mut xopts = ExtractOptions::new(&no_dest);
         xopts.password = pw;
-        assert!(matches!(extract(&archive, &xopts, None), Err(Error::PasswordRequired)));
+        assert!(matches!(
+            extract(&archive, &xopts, None),
+            Err(Error::PasswordRequired)
+        ));
         assert!(!no_dest.exists());
     }
-    assert!(matches!(test(&archive, &ListOptions::default(), None), Err(Error::PasswordRequired)));
+    assert!(matches!(
+        test(&archive, &ListOptions::default(), None),
+        Err(Error::PasswordRequired)
+    ));
 
     // Wrong password -> BadPassword, and retrying into the same dest succeeds.
     let dest = root.join("good");
     let mut bad = ExtractOptions::new(&dest);
     bad.password = Some("nope".into());
-    assert!(matches!(extract(&archive, &bad, None), Err(Error::BadPassword)));
+    assert!(matches!(
+        extract(&archive, &bad, None),
+        Err(Error::BadPassword)
+    ));
 
     // Correct password -> success.
     let mut good = ExtractOptions::new(&dest);
@@ -134,12 +149,28 @@ fn sevenz_encrypted_roundtrip() {
     create(&archive, &[src.clone()], &opts, None).unwrap();
 
     // Ziplark encrypts 7z headers too: listing requires the password.
-    assert!(matches!(list(&archive, &ListOptions::default()), Err(Error::PasswordRequired)));
     assert!(matches!(
-        list(&archive, &ListOptions { password: Some("nope".into()), encoding: None }),
+        list(&archive, &ListOptions::default()),
+        Err(Error::PasswordRequired)
+    ));
+    assert!(matches!(
+        list(
+            &archive,
+            &ListOptions {
+                password: Some("nope".into()),
+                encoding: None
+            }
+        ),
         Err(Error::BadPassword)
     ));
-    let info = list(&archive, &ListOptions { password: Some("s3cret".into()), encoding: None }).unwrap();
+    let info = list(
+        &archive,
+        &ListOptions {
+            password: Some("s3cret".into()),
+            encoding: None,
+        },
+    )
+    .unwrap();
     assert!(info.encrypted);
 
     // Missing or empty password -> PasswordRequired without touching dest.
@@ -147,11 +178,20 @@ fn sevenz_encrypted_roundtrip() {
     for pw in [None, Some(String::new())] {
         let mut xopts = ExtractOptions::new(&no_dest);
         xopts.password = pw;
-        assert!(matches!(extract(&archive, &xopts, None), Err(Error::PasswordRequired)));
+        assert!(matches!(
+            extract(&archive, &xopts, None),
+            Err(Error::PasswordRequired)
+        ));
         assert!(!no_dest.exists());
     }
-    assert!(matches!(test(&archive, &ListOptions::default(), None), Err(Error::PasswordRequired)));
-    assert!(matches!(grep(&archive, "hello", &GrepOptions::default(), None), Err(Error::PasswordRequired)));
+    assert!(matches!(
+        test(&archive, &ListOptions::default(), None),
+        Err(Error::PasswordRequired)
+    ));
+    assert!(matches!(
+        grep(&archive, "hello", &GrepOptions::default(), None),
+        Err(Error::PasswordRequired)
+    ));
 
     // Wrong password -> BadPassword, leaving no 0-byte files so retry succeeds.
     let dest = root.join("good");
@@ -160,7 +200,14 @@ fn sevenz_encrypted_roundtrip() {
     let err = extract(&archive, &bad, None);
     assert!(matches!(err, Err(Error::BadPassword)), "got {err:?}");
     assert!(matches!(
-        test(&archive, &ListOptions { password: Some("nope".into()), encoding: None }, None),
+        test(
+            &archive,
+            &ListOptions {
+                password: Some("nope".into()),
+                encoding: None
+            },
+            None
+        ),
         Err(Error::BadPassword)
     ));
 
@@ -176,11 +223,20 @@ fn single_stream_gz_roundtrip() {
     let file = root.join("data.txt");
     fs::write(&file, b"single stream payload ".repeat(100)).unwrap();
     let archive = root.join("data.txt.gz");
-    create(&archive, &[file.clone()], &CreateOptions::new(Format::Gz), None).unwrap();
+    create(
+        &archive,
+        &[file.clone()],
+        &CreateOptions::new(Format::Gz),
+        None,
+    )
+    .unwrap();
 
     let ex = root.join("ex");
     extract(&archive, &ExtractOptions::new(&ex), None).unwrap();
-    assert_eq!(fs::read(&file).unwrap(), fs::read(ex.join("data.txt")).unwrap());
+    assert_eq!(
+        fs::read(&file).unwrap(),
+        fs::read(ex.join("data.txt")).unwrap()
+    );
 }
 
 #[test]
@@ -192,11 +248,8 @@ fn rejects_zip_slip() {
         use std::io::Write;
         let f = fs::File::create(&archive).unwrap();
         let mut zw = zip::ZipWriter::new(f);
-        zw.start_file::<_, ()>(
-            "../../escape.txt",
-            zip::write::SimpleFileOptions::default(),
-        )
-        .unwrap();
+        zw.start_file::<_, ()>("../../escape.txt", zip::write::SimpleFileOptions::default())
+            .unwrap();
         zw.write_all(b"pwned").unwrap();
         zw.finish().unwrap();
     }
@@ -220,7 +273,12 @@ fn rar_list_and_extract() {
 fn rar_create_is_unsupported() {
     let root = tmp("rarcreate");
     let src = make_src(&root);
-    let err = create(root.join("x.rar"), &[src], &CreateOptions::new(Format::Rar), None);
+    let err = create(
+        root.join("x.rar"),
+        &[src],
+        &CreateOptions::new(Format::Rar),
+        None,
+    );
     assert!(matches!(err, Err(Error::CreateUnsupported(_))));
 }
 
@@ -235,24 +293,39 @@ fn single_stream_lz4_roundtrip() {
     let file = root.join("data.txt");
     fs::write(&file, b"lz4 single stream payload ".repeat(100)).unwrap();
     let archive = root.join("data.txt.lz4");
-    create(&archive, &[file.clone()], &CreateOptions::new(Format::Lz4), None).unwrap();
+    create(
+        &archive,
+        &[file.clone()],
+        &CreateOptions::new(Format::Lz4),
+        None,
+    )
+    .unwrap();
     let info = list(&archive, &ListOptions::default()).unwrap();
     assert_eq!(info.format, Format::Lz4);
     let ex = root.join("ex");
     extract(&archive, &ExtractOptions::new(&ex), None).unwrap();
-    assert_eq!(fs::read(&file).unwrap(), fs::read(ex.join("data.txt")).unwrap());
+    assert_eq!(
+        fs::read(&file).unwrap(),
+        fs::read(ex.join("data.txt")).unwrap()
+    );
 }
-
 
 fn iso_extract_check(fixture: &str) {
     let iso = Path::new("tests/fixtures").join(fixture);
     let info = list(&iso, &ListOptions::default()).unwrap();
     assert_eq!(info.format, Format::Iso, "{fixture}: detected format");
-    assert!(info.entries.iter().any(|e| !e.is_dir), "{fixture}: should list files");
+    assert!(
+        info.entries.iter().any(|e| !e.is_dir),
+        "{fixture}: should list files"
+    );
 
     let root = tmp(&format!("iso-{fixture}"));
     let report = extract(&iso, &ExtractOptions::new(&root), None).unwrap();
-    assert!(report.files_written >= 2, "{fixture}: files {}", report.files_written);
+    assert!(
+        report.files_written >= 2,
+        "{fixture}: files {}",
+        report.files_written
+    );
 
     // Match on content, not path (ISO 9660 may upper-case names without Joliet).
     fn find_payload(dir: &Path, needle: &[u8]) -> bool {
@@ -261,11 +334,16 @@ fn iso_extract_check(fixture: &str) {
             if p.is_dir() {
                 find_payload(&p, needle)
             } else {
-                fs::read(&p).map(|b| b.windows(needle.len()).any(|w| w == needle)).unwrap_or(false)
+                fs::read(&p)
+                    .map(|b| b.windows(needle.len()).any(|w| w == needle))
+                    .unwrap_or(false)
             }
         })
     }
-    assert!(find_payload(&root, b"hello from inside an iso"), "{fixture}: payload missing");
+    assert!(
+        find_payload(&root, b"hello from inside an iso"),
+        "{fixture}: payload missing"
+    );
 }
 
 #[test]
@@ -282,7 +360,12 @@ fn iso_plain_list_and_extract() {
 fn iso_create_is_unsupported() {
     let root = tmp("isocreate");
     let src = make_src(&root);
-    let r = create(&root.join("x.iso"), &[src], &CreateOptions::new(Format::Iso), None);
+    let r = create(
+        &root.join("x.iso"),
+        &[src],
+        &CreateOptions::new(Format::Iso),
+        None,
+    );
     assert!(matches!(r, Err(Error::CreateUnsupported(_))));
 }
 
@@ -301,7 +384,11 @@ fn extraction_stops_when_the_caller_asks_it_to() {
         false
     };
     let dest = root.join("ex");
-    let r = extract(&archive, &ExtractOptions::new(&dest), Some(&mut stop_after_first));
+    let r = extract(
+        &archive,
+        &ExtractOptions::new(&dest),
+        Some(&mut stop_after_first),
+    );
 
     assert!(matches!(r, Err(Error::Cancelled)), "got {r:?}");
     assert_eq!(seen, 1, "the engine kept going after being told to stop");

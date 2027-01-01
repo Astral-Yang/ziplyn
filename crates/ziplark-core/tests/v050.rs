@@ -65,13 +65,7 @@ fn grep_searches_across_zip_7z_tar_and_skips_binaries() {
         .unwrap();
 
         // Case-sensitive search for "NEEDLE_TOKEN" finds only src/lib.rs line 2
-        let rep = grep(
-            &arc,
-            "NEEDLE_TOKEN",
-            &GrepOptions::default(),
-            None,
-        )
-        .unwrap();
+        let rep = grep(&arc, "NEEDLE_TOKEN", &GrepOptions::default(), None).unwrap();
         assert_eq!(rep.files_searched, 2, "format={ext}");
         assert_eq!(rep.files_matched, 1, "format={ext}");
         assert_eq!(rep.matches.len(), 1, "format={ext}");
@@ -340,7 +334,9 @@ fn remove_deletes_entries_from_zip_7z_and_tar_gz() {
             "keep.txt missing in {ext}: {paths:?}"
         );
         assert!(
-            !paths.iter().any(|p| p.contains("drop.txt") || p.contains("nested.txt")),
+            !paths
+                .iter()
+                .any(|p| p.contains("drop.txt") || p.contains("nested.txt")),
             "removed files still present in {ext}: {paths:?}"
         );
 

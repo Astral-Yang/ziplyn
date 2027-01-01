@@ -76,15 +76,9 @@ fn keep_nested_option_preserves_inner_archives() {
         max_depth: 5,
         delete_nested: false,
     };
-    let rep = extract_recursive_with_cancel(
-        &outer,
-        &opts,
-        &rec,
-        None,
-        &AtomicBool::new(false),
-        None,
-    )
-    .unwrap();
+    let rep =
+        extract_recursive_with_cancel(&outer, &opts, &rec, None, &AtomicBool::new(false), None)
+            .unwrap();
     assert_eq!(rep.nested_extracted, 1);
     assert!(out.join("inner.zip").exists());
     assert_eq!(fs::read_to_string(out.join("note.txt")).unwrap(), "kept");
@@ -215,15 +209,9 @@ fn respects_max_depth_limit_and_keeps_deeper_archives() {
         max_depth: 2,
         delete_nested: true,
     };
-    let rep = extract_recursive_with_cancel(
-        &current,
-        &opts,
-        &rec,
-        None,
-        &AtomicBool::new(false),
-        None,
-    )
-    .unwrap();
+    let rep =
+        extract_recursive_with_cancel(&current, &opts, &rec, None, &AtomicBool::new(false), None)
+            .unwrap();
 
     assert_eq!(rep.nested_extracted, 2, "only d1.zip and d2.zip extracted");
     assert_eq!(rep.nested_skipped.len(), 1, "d3.zip stopped by max_depth");
@@ -393,10 +381,7 @@ fn nested_multivolume_7z_and_rar_are_grouped_and_deleted() {
     .unwrap();
     assert_eq!(rep_7z.nested_extracted, 1);
     assert!(rep_7z.nested_skipped.is_empty());
-    assert_eq!(
-        fs::read(out_7z.join("outer_7z/payload.bin")).unwrap(),
-        data
-    );
+    assert_eq!(fs::read(out_7z.join("outer_7z/payload.bin")).unwrap(), data);
     for v in &created.volumes {
         let name = v.file_name().unwrap();
         assert!(
@@ -504,9 +489,15 @@ fn corrupt_nested_archive_is_preserved_while_healthy_sibling_extracts() {
     .unwrap();
     assert_eq!(rep.nested_extracted, 1);
     assert_eq!(rep.nested_skipped.len(), 1);
-    assert!(out.join("mix/broken.zip").exists(), "corrupt inner must stay");
+    assert!(
+        out.join("mix/broken.zip").exists(),
+        "corrupt inner must stay"
+    );
     assert!(!out.join("mix/good.zip").exists(), "healthy inner removed");
-    assert_eq!(fs::read_to_string(out.join("mix/ok.txt")).unwrap(), "healthy");
+    assert_eq!(
+        fs::read_to_string(out.join("mix/ok.txt")).unwrap(),
+        "healthy"
+    );
 }
 
 #[test]
@@ -588,5 +579,8 @@ fn non_smart_conflict_preflight_leaves_dest_clean() {
         !dest.join("a.txt").exists(),
         "preflight must reject conflict before moving a.txt into dest"
     );
-    assert_eq!(fs::read_to_string(dest.join("b.txt")).unwrap(), "pre-existing");
+    assert_eq!(
+        fs::read_to_string(dest.join("b.txt")).unwrap(),
+        "pre-existing"
+    );
 }

@@ -821,7 +821,6 @@ fn cmd_grep(args: &[String]) -> anyhow::Result<ExitCode> {
     })
 }
 
-
 fn cmd_test(args: &[String]) -> anyhow::Result<ExitCode> {
     let p = parse(args)?;
     let path = p

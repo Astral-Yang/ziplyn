@@ -3,9 +3,12 @@
 All notable changes to Ziplyn (forked from **Ziplark v0.7.0**, powered by `ziplark-core`) are documented here.
 This project adheres to [Semantic Versioning](https://semver.org).
 
-## [1.1.2] — 2026-12
+## [1.1.2] — 2027-01
 
 ### Added
+- **Master Password Vault Mode & Revealable Password Inputs** (`ffb05e7`): Added an optional **Master Password** encryption mode for the password vault (`PBKDF2-HMAC-SHA256` with 600,000 iterations + `AES-256-CTR` / `HMAC-SHA256`, `ZPV1` protector `3`) suited for auto-restoring drives and portable cross-PC use while keeping OS key protection (Windows DPAPI / macOS Keychain / Linux Secret Service) as the default; includes Settings and Vault dialog management, multi-window key sync, quick-extract inline unlock, safe backup-on-reset, and native temporary password reveal toggles across all password inputs.
+- **Linux ARM64 (`aarch64-unknown-linux-gnu`) Support** (`99715a1`): Added `ubuntu-24.04-arm` CI checks and release packaging for Linux ARM64 (`.deb`, AppImage, and CLI/MCP tarball with ELF architecture and GLIBC ≤ 2.35 verification), updated the in-app updater to match Linux `aarch64` assets (`Ziplyn-<version>-aarch64.AppImage` and `ziplyn_<version>_arm64.deb`), and updated documentation.
+- **System Language Following & Localized Context Menus** (`6afc17c`): Added shared system locale detection (`ziplark-core::locale`) and defaulted preferences to `LangPreference::System` (persisted as `"system"` so saving unrelated settings does not freeze a detected locale); declared `CFBundleLocalizations` (`en`, `zh-Hans`) on macOS; added `shell::install_localized` for OS file-manager menus; and updated the Windows shell extension to check `GetUserPreferredUILanguages` (with `GetUserDefaultUILanguage` fallback) and sync explicit language overrides to the registry (`plan_lang_sync`).
 - **Auto-Update Toggle, Header Badge & Channel Awareness** (`0acbbcb`): Added an auto-update toggle and header update badge in the desktop UI, with awareness for Store and portable channels.
 - **Right-Side Archive Comment Panel** ([#19](https://github.com/Astral-Yang/ziplyn/issues/19), `886a7f7`): Added a right-side archive comment panel in the desktop browser and fixed RAR and ZIP comment handling.
 - **Portable Mode Config Directory** (`90f06b1`): Added portable mode configuration directory support, including read-only media handling.
@@ -17,10 +20,15 @@ This project adheres to [Semantic Versioning](https://semver.org).
 - **Password Vault Frequency Sorting, Pinning & Clipboard Auto-Try** (`cf506f6`): Added frequency-based sorting with pin support in the password vault and lazy clipboard auto-try.
 
 ### Changed
+- **Install-Directory Data Storage by Default** (`ffb05e7`): Writable non-packaged per-user installations now store `preferences.json`, `passwords.vault`, and external-open staging (`data/external`) under `<exe_dir>/data/` with one-time atomic copy migration from the legacy user config directory and automatic fallback to standard OS directories on MSIX, all-users machine installs, macOS `.app` bundles, AppImage, or read-only locations.
+- **Per-Action Post-Extract Deletion & Opt-In Context Menu Items** (`657b9a8`): Replaced the global `delete_archive_after_extract` setting (silently ignoring legacy JSON fields) with explicit per-action controls. Clicking **Extract** in the main window now opens an **Extract Options** dialog with a non-persisted *Move original archive to Trash after extraction* checkbox (disabled for nested archive sessions; Smart Extract never deletes). Added an opt-in **Show "Extract & delete" items** toggle (`extract_delete`, default off) to Windows context menu settings that pairs each enabled extract action with a Trash-on-success `-delete` item.
 - **Archive Staging & Desktop Task Orchestration Refactor** (`b87fbe1`): Consolidated archive staging, repacking, and failure cleanup in `ziplark-core`; reused background compression tasks for quick actions; and simplified password retry planning and shell-integration state handling.
 - **Third-Party Licenses & Formatting** (`12c4e29`, `1477866`): Updated `THIRD_PARTY_LICENSES.md` for `zip` 9.10.1 and removed stale entries, and applied `rustfmt` to the desktop crate.
 
 ### Fixed
+- **Duplicate Classic Context Menu on `.lnk` Shortcuts** ([#22](https://github.com/Astral-Yang/ziplyn/issues/22), `b0c0099`): Skipped `CMF_VERBSONLY` (preventing duplicate classic menu entries on `.lnk` shortcuts when `CShellLink` queries the target object) and unsupported `CMF_OPTIMIZEFORINVOKE` string-verb queries in `ClassicMenu`, with native regression tests.
+- **Custom Split Volume Unit Sync & `TB` Support** (`c214ca6`): Added `TB` (`T`/`TB`/`TiB`) to the custom split volume unit dropdown and kept the dropdown synchronized with inline unit suffixes when typing, pasting, submitting, or leaving focus.
+- **OS Clutter Exclusion Default** (`7b4b9b2`): Implemented `Default` for `CompressionFilterSettings` so `exclude_os_clutter` is enabled by default, and added `is_empty()` so the "no filters enabled" hint in the create workspace and settings sheet only appears when no rules are active.
 - **Local MS-DOS & ZIP `0x000a` NTFS Timestamps** ([#20](https://github.com/Astral-Yang/ziplyn/issues/20), `9740577`): Handled local MS-DOS timestamps and ZIP `0x000a` NTFS extra fields accurately, and displayed local timestamps in the desktop UI.
 - **Large ZIP (>65,535 Entries) & Windows Symlink Error 1314** ([#17](https://github.com/Astral-Yang/ziplyn/issues/17), `463479f`): Fixed handling for ZIP archives with more than 65,535 entries and Windows symlink error 1314.
 - **ZIP Crate Upgrade & Embedded EOCD Fallback Guard** ([#16](https://github.com/Astral-Yang/ziplyn/issues/16), `e781468`): Upgraded the `zip` crate to `9.10.1` and guarded against embedded EOCD fallback.
@@ -30,6 +38,9 @@ This project adheres to [Semantic Versioning](https://semver.org).
 ### 中文说明
 
 #### 新增
+- **主密码加密模式与密码框临时显示按钮**（`ffb05e7`）：为密码本新增可选的**主密码加密模式**（`PBKDF2-HMAC-SHA256` 600,000 次迭代 + `AES-256-CTR` / `HMAC-SHA256`，`ZPV1` protector `3`），适合硬盘自动还原或跨设备便携场景，同时保持系统密钥保护（Windows DPAPI / macOS 钥匙串 / Linux Secret Service）为默认模式；支持在设置页与密码本对话框中切换/修改/锁定/重置备份、多窗口密钥同步、快捷解压内联解锁，并为全部密码输入框添加了原生临时显示切换按钮。
+- **Linux ARM64（`aarch64-unknown-linux-gnu`）支持**（`99715a1`）：新增 `ubuntu-24.04-arm` CI 检查与 Linux ARM64 发布打包（`.deb`、AppImage 与 CLI/MCP 压缩包，含 ELF 架构与 GLIBC ≤ 2.35 校验），更新应用内更新器以匹配 Linux `aarch64` 安装包（`Ziplyn-<version>-aarch64.AppImage` 与 `ziplyn_<version>_arm64.deb`），并更新说明文档。
+- **跟随系统语言偏好与右键菜单本地化**（`6afc17c`）：新增共享的系统语言检测（`ziplark-core::locale`）并将默认配置设为 `LangPreference::System`（持久化为 `"system"`，避免保存其他设置时固化检测到的语言）；在 macOS `Info.plist` 中声明 `CFBundleLocalizations`（`en`、`zh-Hans`）；新增 `shell::install_localized` 支持系统文件管理器菜单本地化；并让 Windows 外壳扩展优先读取 `GetUserPreferredUILanguages`（回退至 `GetUserDefaultUILanguage`），同时通过 `plan_lang_sync` 将显式语言覆盖同步至注册表。
 - **自动更新开关、顶栏徽标与渠道识别**（`0acbbcb`）：在桌面端新增自动更新开关与顶栏更新徽标，并区分 Microsoft Store 与便携版渠道。
 - **右侧归档注释面板**（[#19](https://github.com/Astral-Yang/ziplyn/issues/19)，`886a7f7`）：在桌面端浏览视图新增右侧归档注释面板，并修复 RAR / ZIP 注释读取问题。
 - **便携模式配置目录**（`90f06b1`）：支持便携模式配置目录及只读介质回退处理。
@@ -41,10 +52,15 @@ This project adheres to [Semantic Versioning](https://semver.org).
 - **密码本频率排序、置顶与剪贴板按需自动尝试**（`cf506f6`）：支持按使用频率排序及置顶，并支持剪贴板密码延迟自动尝试。
 
 #### 变更
+- **应用数据默认跟随主程序安装目录**（`ffb05e7`）：非沙盒/非计算机级的可写安装目录现在默认将 `preferences.json`、`passwords.vault` 与外部打开暂存（`data/external`）保存在 `<exe_dir>/data/` 中，首次升级时自动一次性原子复制旧用户配置目录中的已有文件（不向旧目录写盘），在 MSIX、全用户安装、macOS `.app` 包、AppImage 或只读目录中自动回退到标准用户目录。
+- **解压后删除改为按操作确认与可选右键菜单项**（`657b9a8`）：移除全局 `delete_archive_after_extract` 设置（静默忽略旧版 JSON 字段），改为显式的按操作控制：主窗口**解压**按钮改为打开**解压选项**对话框，提供不记住状态的“解压完成后将原压缩包移至回收站”勾选框（嵌套临时会话中禁用，智能解压绝不删除）；并在 Windows 右键菜单设置中新增默认关闭的“显示「解压并删除」项”开关（`extract_delete`），开启后为每个已启用的解压操作配对一个仅在成功后移至回收站的 `-delete` 菜单项。
 - **归档暂存与桌面端任务编排重构**（`b87fbe1`）：在 `ziplark-core` 中合并归档暂存、重打包与失败清理逻辑，快捷操作复用后台压缩任务，并简化密码重试规划与系统集成状态管理。
 - **第三方许可清单与代码格式整理**（`12c4e29`、`1477866`）：随 `zip` 9.10.1 等依赖更新 `THIRD_PARTY_LICENSES.md`，移除过期条目并执行 `rustfmt`。
 
 #### 修复
+- **`.lnk` 快捷方式上经典右键菜单重复**（[#22](https://github.com/Astral-Yang/ziplyn/issues/22)，`b0c0099`）：在 `ClassicMenu` 中跳过 `CMF_VERBSONLY`（避免 `CShellLink` 查询目标对象时出现重复经典菜单项）以及不支持的 `CMF_OPTIMIZEFORINVOKE` 字符串动词查询，并补充原生回归测试。
+- **自定义分卷单位下拉框同步与 `TB` 支持**（`c214ca6`）：为自定义分卷单位下拉框添加 `TB`（`T`/`TB`/`TiB`），并在输入、粘贴、提交及失焦时与输入框内联单位后缀保持同步。
+- **默认启用系统杂项文件排除**（`7b4b9b2`）：为 `CompressionFilterSettings` 手动实现 `Default`，使 `exclude_os_clutter` 默认开启，并新增 `is_empty()` 以便仅在无任何规则启用时显示“未启用过滤规则”提示。
 - **本地 MS-DOS 与 ZIP `0x000a` NTFS 时间戳**（[#20](https://github.com/Astral-Yang/ziplyn/issues/20)，`9740577`）：正确解析本地 MS-DOS 时间戳与 ZIP `0x000a` NTFS 扩展字段，并在界面中按本地时间显示。
 - **超 65,535 条目 ZIP 与 Windows 符号链接错误 1314**（[#17](https://github.com/Astral-Yang/ziplyn/issues/17)，`463479f`）：修复超过 65,535 个条目的 ZIP 处理及 Windows 符号链接 1314 错误。
 - **升级 `zip` 依赖并防范内嵌 EOCD 回退**（[#16](https://github.com/Astral-Yang/ziplyn/issues/16)，`e781468`）：将 `zip` crate 升级至 `9.10.1`，并防止误走内嵌 EOCD 回退路径。

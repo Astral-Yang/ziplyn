@@ -11,10 +11,10 @@
 //! UTF-8 and sets the flag — which is correct, and exactly what makes it
 //! impossible to reproduce the bug through one.
 
-use ziplark_core::*;
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use ziplark_core::*;
 
 /// `项目文档/说明.doc` in CP936.
 const GBK_DOC: &[u8] = &[
@@ -63,7 +63,10 @@ fn zip_with_cp936_names_reads_as_chinese_not_mojibake() {
         &[(GBK_DOC, b"doc contents"), (GBK_JPG, b"jpg contents")],
     );
 
-    assert_eq!(names_of(&archive), ["项目文档/说明.doc", "照片/春节合影.jpg"]);
+    assert_eq!(
+        names_of(&archive),
+        ["项目文档/说明.doc", "照片/春节合影.jpg"]
+    );
 
     let dest = root.join("out");
     extract_into(&archive, &dest);
@@ -119,7 +122,10 @@ fn tar_with_cp936_names_reads_as_chinese() {
     let archive = root.join("legacy.tar");
     {
         let mut b = tar::Builder::new(fs::File::create(&archive).unwrap());
-        for (raw, data) in [(GBK_DOC, &b"doc contents"[..]), (GBK_JPG, &b"jpg contents"[..])] {
+        for (raw, data) in [
+            (GBK_DOC, &b"doc contents"[..]),
+            (GBK_JPG, &b"jpg contents"[..]),
+        ] {
             let mut h = tar::Header::new_gnu();
             h.set_size(data.len() as u64);
             h.set_mode(0o644);
@@ -130,7 +136,10 @@ fn tar_with_cp936_names_reads_as_chinese() {
         b.finish().unwrap();
     }
 
-    assert_eq!(names_of(&archive), ["项目文档/说明.doc", "照片/春节合影.jpg"]);
+    assert_eq!(
+        names_of(&archive),
+        ["项目文档/说明.doc", "照片/春节合影.jpg"]
+    );
 
     let dest = root.join("out");
     extract_into(&archive, &dest);

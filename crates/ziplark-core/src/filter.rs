@@ -586,8 +586,7 @@ impl FilterState {
             return true;
         }
         if self.respect_gitignore {
-            let (gi_ex, _) =
-                eval_rules(&self.gitignore_rules, rel_path, false, parent_gi_excluded);
+            let (gi_ex, _) = eval_rules(&self.gitignore_rules, rel_path, false, parent_gi_excluded);
             if gi_ex {
                 return true;
             }
@@ -633,9 +632,18 @@ mod tests {
 
     #[test]
     fn preset_parsing_and_patterns() {
-        assert_eq!(ExcludePreset::parse("os_clutter"), Some(ExcludePreset::OsClutter));
-        assert_eq!(ExcludePreset::parse("os-clutter"), Some(ExcludePreset::OsClutter));
-        assert_eq!(ExcludePreset::parse("FRONTEND"), Some(ExcludePreset::Frontend));
+        assert_eq!(
+            ExcludePreset::parse("os_clutter"),
+            Some(ExcludePreset::OsClutter)
+        );
+        assert_eq!(
+            ExcludePreset::parse("os-clutter"),
+            Some(ExcludePreset::OsClutter)
+        );
+        assert_eq!(
+            ExcludePreset::parse("FRONTEND"),
+            Some(ExcludePreset::Frontend)
+        );
         assert_eq!(ExcludePreset::parse("vcs"), Some(ExcludePreset::Vcs));
         assert_eq!(
             ExcludePreset::parse("build_artifacts"),
@@ -669,7 +677,10 @@ mod tests {
         assert!(!state.is_file_excluded("src/main.rs", false, false));
 
         // `build/` only matches directories, not files named `build`.
-        assert_eq!(state.classify_dir("build", false, false).0, DirAction::Prune);
+        assert_eq!(
+            state.classify_dir("build", false, false).0,
+            DirAction::Prune
+        );
         assert_eq!(
             state.classify_dir("pkg/build", false, false).0,
             DirAction::Prune
@@ -725,7 +736,10 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let proj = dir.path().join("proj");
         write_file(&proj.join("src/main.rs"), b"fn main() {}");
-        write_file(&proj.join("node_modules/pkg/index.js"), b"module.exports={}");
+        write_file(
+            &proj.join("node_modules/pkg/index.js"),
+            b"module.exports={}",
+        );
         write_file(&proj.join("dist/bundle.js"), b"console.log(1)");
         write_file(&proj.join(".git/HEAD"), b"ref: refs/heads/main");
         write_file(&proj.join(".DS_Store"), b"junk");
@@ -866,8 +880,8 @@ mod tests {
             exclude: vec!["*.log".into()],
             respect_gitignore: false,
         };
-        let items = crate::formats::collect_inputs_filtered(std::slice::from_ref(&root), &filter)
-            .unwrap();
+        let items =
+            crate::formats::collect_inputs_filtered(std::slice::from_ref(&root), &filter).unwrap();
         let rels: Vec<String> = items.into_iter().map(|i| i.rel).collect();
         assert_eq!(rels, vec!["site/keep.txt"]);
 

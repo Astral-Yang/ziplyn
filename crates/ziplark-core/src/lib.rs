@@ -43,9 +43,9 @@ pub use model::{
     HashAlgorithm, HashReport, Progress, RemoveReport, RenameReport, TestReport,
 };
 pub use recursive::{
-    extract_recursive_from_produced, extract_recursive_with_cancel,
-    is_recursive_archive_candidate, is_recursive_archive_extension, NestedPasswordDecision,
-    NestedPasswordFn, NestedPasswordRequest, RecursiveOptions, MAX_RECURSIVE_DEPTH,
+    extract_recursive_from_produced, extract_recursive_with_cancel, is_recursive_archive_candidate,
+    is_recursive_archive_extension, NestedPasswordDecision, NestedPasswordFn,
+    NestedPasswordRequest, RecursiveOptions, MAX_RECURSIVE_DEPTH,
 };
 pub use timestamp::{unix_to_local_civil, CivilDateTime};
 pub use volumes::{archive_volume_files, VolumeSet};

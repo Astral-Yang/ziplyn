@@ -343,8 +343,7 @@ impl Archive {
             return Err(open_error(open_result as i32, path));
         }
 
-        let comment = ((cmt_state == 1 || cmt_state == sys::ERAR_SMALL_BUF as u32)
-            && cmt_size > 1)
+        let comment = ((cmt_state == 1 || cmt_state == sys::ERAR_SMALL_BUF as u32) && cmt_size > 1)
             .then(|| {
                 let chars = (cmt_size as usize - 1).min(comment_buf.len());
                 platform::wide_to_string(&comment_buf[..chars])

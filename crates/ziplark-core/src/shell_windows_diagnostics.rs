@@ -787,7 +787,10 @@ mod tests {
         std::thread::sleep(Duration::from_millis(100));
         std::fs::rename(&src, &dst).unwrap();
 
-        assert_eq!(std::fs::metadata(&dst).unwrap().modified().unwrap(), stale_mtime);
+        assert_eq!(
+            std::fs::metadata(&dst).unwrap().modified().unwrap(),
+            stale_mtime
+        );
         let detected =
             latest_old_shell_ext_change_time(dir.path()).expect("change time after rename");
         assert!(
