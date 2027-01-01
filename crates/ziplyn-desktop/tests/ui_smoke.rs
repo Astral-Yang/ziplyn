@@ -1296,18 +1296,20 @@ fn file_clipboard_copy_button_shortcut_and_search_input_guard() {
     if ziplyn_desktop::platform::supports_file_clipboard() {
         let seq_before = h.app.file_clipboard_seq();
 
-        // Click contextual Copy button (note: when inline preview opens, button becomes icon_only
-        // with accessible label "复制").
-        let copy_btns: Vec<_> = h
+        // Loading the text preview moves the toolbar and adds a second Copy button
+        // in the preview footer. Wait for layout to settle before taking coordinates.
+        pump_until(&mut h, |a| {
+            a.inline_preview_data()
+                .is_some_and(|p| p.path == "first.txt")
+        });
+        let cb = h
             .all(Role::Button)
             .into_iter()
             .filter(|e| e.name() == Some("复制"))
-            .collect();
-        assert!(
-            !copy_btns.is_empty(),
-            "expected Copy button in contextual selection bar"
-        );
-        let cb = copy_btns[0].node.bounds().unwrap();
+            .filter_map(|e| e.node.bounds())
+            .min_by(|a, b| a.y0.total_cmp(&b.y0))
+            .expect("expected Copy button in contextual selection bar");
+        assert!(cb.y1 <= b.y0, "file Copy must be above the first row");
         h.click_at((
             ((cb.x0 + cb.x1) * 0.5) as f32,
             ((cb.y0 + cb.y1) * 0.5) as f32,
