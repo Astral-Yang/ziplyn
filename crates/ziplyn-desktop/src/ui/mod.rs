@@ -42,6 +42,7 @@ pub const DLG_EXTERNAL: &str = "ziplyn-external";
 pub const DLG_PASSWORD: &str = "ziplyn-dlg-password";
 pub const DLG_VAULT: &str = "ziplyn-dlg-vault";
 pub const DLG_CLEAR_SAVED: &str = "ziplyn-dlg-clear-saved";
+pub const DLG_EXTRACT: &str = "ziplyn-extract-dialog";
 pub const DLG_GREP: &str = "ziplyn-dlg-grep";
 pub const DLG_DIFF: &str = "ziplyn-dlg-diff";
 pub const DLG_HASH: &str = "ziplyn-dlg-hash";
@@ -61,6 +62,7 @@ pub fn any_modal_open(ui: &Ui<'_>) -> bool {
         DLG_EXTERNAL,
         DLG_VAULT,
         DLG_CLEAR_SAVED,
+        DLG_EXTRACT,
         DLG_GREP,
         DLG_DIFF,
         DLG_HASH,
@@ -432,10 +434,27 @@ pub fn render_header(app: &mut ZiplynApp, ui: &mut Ui<'_>) {
                 .filter(app.t("filter_archives"), ARCHIVE_FILTER_EXTS),
         );
     } else if want_extract_all {
-        ui.show_file_dialog(
-            FILE_DLG_EXTRACT_ALL,
-            FileDialog::open_folder().title(app.t("fdlg_extract_to")),
-        );
+        if let Some(arc) = &app.archive {
+            let parent = if arc.nested_session.is_some() {
+                app.archive_stack
+                    .first()
+                    .filter(|outer| outer.nested_session.is_none())
+                    .and_then(|outer| outer.info.path.parent())
+            } else {
+                arc.info.path.parent()
+            };
+            let dest = parent
+                .filter(|p| !p.as_os_str().is_empty())
+                .map(|p| p.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            app.extract_dialog = crate::app::ExtractDialogState {
+                dest,
+                smart: true,
+                open_after: app.preferences.open_after_extract,
+                delete_to_trash: false,
+            };
+            app.need_open_extract_dialog = true;
+        }
     } else if want_extract_here {
         app.start_extract_here(false);
     } else if want_verify {

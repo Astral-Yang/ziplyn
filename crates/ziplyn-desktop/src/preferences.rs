@@ -177,7 +177,6 @@ pub struct Settings {
     pub auto_try_clipboard_password: bool,
     pub password_save_mode: PasswordSaveMode,
     pub recursive_extract: bool,
-    pub delete_archive_after_extract: PostExtractDelete,
     pub auto_check_updates: bool,
     pub compression_filter: CompressionFilterSettings,
     pub custom_split_size: String,
@@ -196,7 +195,6 @@ impl Default for Settings {
             auto_try_clipboard_password: true,
             password_save_mode: PasswordSaveMode::Session,
             recursive_extract: true,
-            delete_archive_after_extract: PostExtractDelete::None,
             auto_check_updates: true,
             compression_filter: CompressionFilterSettings::default(),
             custom_split_size: DEFAULT_CUSTOM_SPLIT_SIZE.to_string(),
@@ -277,10 +275,6 @@ impl Preferences {
                 recursive_extract: settings["recursive_extract"]
                     .as_bool()
                     .unwrap_or(defaults.recursive_extract),
-                delete_archive_after_extract: serde_json::from_value(
-                    settings["delete_archive_after_extract"].clone(),
-                )
-                .unwrap_or(defaults.delete_archive_after_extract),
                 auto_check_updates: settings["auto_check_updates"]
                     .as_bool()
                     .unwrap_or(defaults.auto_check_updates),
@@ -378,9 +372,6 @@ fn save_changes(file: &Path, before: Preferences, after: Preferences) -> io::Res
     }
     if old.recursive_extract != new.recursive_extract {
         latest.settings.recursive_extract = new.recursive_extract;
-    }
-    if old.delete_archive_after_extract != new.delete_archive_after_extract {
-        latest.settings.delete_archive_after_extract = new.delete_archive_after_extract;
     }
     if old.auto_check_updates != new.auto_check_updates {
         latest.settings.auto_check_updates = new.auto_check_updates;
@@ -550,7 +541,6 @@ mod tests {
                 auto_try_clipboard_password: false,
                 password_save_mode: PasswordSaveMode::Permanent,
                 recursive_extract: false,
-                delete_archive_after_extract: PostExtractDelete::Trash,
                 auto_check_updates: false,
                 compression_filter: CompressionFilterSettings {
                     respect_gitignore: true,
@@ -603,11 +593,21 @@ mod tests {
         assert!(old.settings.auto_try_clipboard_password);
         assert_eq!(old.settings.password_save_mode, PasswordSaveMode::Session);
         assert!(old.settings.recursive_extract);
-        assert_eq!(
-            old.settings.delete_archive_after_extract,
-            PostExtractDelete::None
-        );
         assert!(old.settings.auto_check_updates);
+    }
+
+    #[test]
+    fn legacy_delete_archive_after_extract_is_ignored() {
+        let prefs = Preferences::parse(
+            br#"{"version":2,"settings":{"delete_archive_after_extract":"trash","open_after_extract":false,"recursive_extract":false}}"#,
+        );
+        assert!(!prefs.settings.open_after_extract);
+        assert!(!prefs.settings.recursive_extract);
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("preferences.json");
+        prefs.save(&file).unwrap();
+        let raw = fs::read_to_string(&file).unwrap();
+        assert!(!raw.contains("delete_archive_after_extract"));
     }
 
     #[test]
@@ -628,10 +628,6 @@ mod tests {
         assert!(prefs.settings.auto_try_clipboard_password);
         assert_eq!(prefs.settings.password_save_mode, PasswordSaveMode::Session);
         assert!(prefs.settings.recursive_extract);
-        assert_eq!(
-            prefs.settings.delete_archive_after_extract,
-            PostExtractDelete::None
-        );
         assert!(prefs.settings.auto_check_updates);
         assert!(!prefs.settings.open_after_extract);
         assert!(prefs.settings.auto_close_progress);

@@ -22,57 +22,61 @@ fn main() -> Result<(), cpui::Error> {
             Some("--menu-preview") => {
                 std::process::exit(ziplyn_desktop::menu_preview::run_cli(args));
             }
-            Some("extract-here") => {
-                return quick::run(quick::Mode::ExtractHere, args.map(PathBuf::from).collect());
-            }
-            Some(action @ ("extract-direct" | "extract-folder" | "extract-desktop")) => {
-                let mode = match action {
-                    "extract-direct" => quick::Mode::Direct,
-                    "extract-folder" => quick::Mode::NamedFolder,
-                    _ => quick::Mode::Desktop,
-                };
-                return quick::run(mode, args.map(PathBuf::from).collect());
-            }
-            Some("extract-to") => {
-                let (dest, paths) = quick::parse_extract_to_args(args);
-                return quick::run(quick::Mode::ExtractTo { dest }, paths);
-            }
-            Some(action) if action.starts_with("compress-") => {
-                let suffix = &action["compress-".len()..];
-                let separate = suffix.starts_with("separate-");
-                let ext = suffix.strip_prefix("separate-").unwrap_or(suffix);
-                if let Some(format) = ziplyn_desktop::app::CreateFormat::OPTIONS
-                    .into_iter()
-                    .map(|(format, _)| format)
-                    .find(|format| format.default_extension() == ext)
-                {
-                    let cwd = std::env::current_dir().unwrap_or_default();
-                    let raw_args: Vec<_> = args.collect();
-                    let paths = ziplyn_desktop::desktop::resolve_existing_paths(&cwd, &raw_args);
-                    return quick::run(quick::Mode::Compress { separate, format }, paths);
-                }
-            }
-            #[cfg(windows)]
-            Some("--register" | "--unregister" | "--unregister-interactive")
-                if args.next().is_none() =>
-            {
-                use ziplark_core::shell::windows;
-                let result = if arg == "--register" {
-                    windows::register_install()
-                } else {
-                    let result = windows::unregister();
-                    if result.is_ok() && arg == "--unregister-interactive" {
-                        prompt_defaults(&windows::protected_ziplyn_choices());
+            Some(action) => {
+                if let Some((mode, delete_after)) = quick::parse_shell_extract_action(action) {
+                    if matches!(mode, quick::Mode::ExtractTo { .. }) {
+                        let (dest, paths) = quick::parse_extract_to_args(args);
+                        return quick::run_with_delete(
+                            quick::Mode::ExtractTo { dest },
+                            paths,
+                            delete_after,
+                        );
                     }
-                    result
-                };
-                if let Err(e) = result {
-                    eprintln!("{e}");
-                    std::process::exit(1);
+                    return quick::run_with_delete(
+                        mode,
+                        args.map(PathBuf::from).collect(),
+                        delete_after,
+                    );
                 }
-                return Ok(());
+                if let Some(suffix) = action.strip_prefix("compress-") {
+                    let separate = suffix.starts_with("separate-");
+                    let ext = suffix.strip_prefix("separate-").unwrap_or(suffix);
+                    if let Some(format) = ziplyn_desktop::app::CreateFormat::OPTIONS
+                        .into_iter()
+                        .map(|(format, _)| format)
+                        .find(|format| format.default_extension() == ext)
+                    {
+                        let cwd = std::env::current_dir().unwrap_or_default();
+                        let raw_args: Vec<_> = args.collect();
+                        let paths =
+                            ziplyn_desktop::desktop::resolve_existing_paths(&cwd, &raw_args);
+                        return quick::run(quick::Mode::Compress { separate, format }, paths);
+                    }
+                }
+                #[cfg(windows)]
+                if matches!(
+                    action,
+                    "--register" | "--unregister" | "--unregister-interactive"
+                ) && args.next().is_none()
+                {
+                    use ziplark_core::shell::windows;
+                    let result = if action == "--register" {
+                        windows::register_install()
+                    } else {
+                        let result = windows::unregister();
+                        if result.is_ok() && action == "--unregister-interactive" {
+                            prompt_defaults(&windows::protected_ziplyn_choices());
+                        }
+                        result
+                    };
+                    if let Err(e) = result {
+                        eprintln!("{e}");
+                        std::process::exit(1);
+                    }
+                    return Ok(());
+                }
             }
-            _ => {}
+            None => {}
         }
     }
 

@@ -4,7 +4,7 @@ use crate::{
     format::{fmt_bytes, short_path},
     i18n::{Lang, LangPreference},
     platform::reveal_in_file_manager,
-    preferences::Preferences,
+    preferences::{PostExtractDelete, Preferences},
     task::{
         make_progress_cb, map_task_error, probe_archive_password, run_with_candidates,
         send_and_wake, send_matched, ActiveTask, CandidateRunOutcome, PasswordPlan, TaskEvent,
@@ -56,6 +56,26 @@ impl Mode {
     }
 }
 
+/// Parse a shell context-menu extract action verb into its `(Mode, PostExtractDelete)`.
+/// Returns `None` for non-extract actions. For `extract-to` / `extract-to-delete`,
+/// callers should replace `dest` after calling [`parse_extract_to_args`].
+pub fn parse_shell_extract_action(action: &str) -> Option<(Mode, PostExtractDelete)> {
+    let (base, delete_after) = if let Some(b) = action.strip_suffix("-delete") {
+        (b, PostExtractDelete::Trash)
+    } else {
+        (action, PostExtractDelete::None)
+    };
+    let mode = match base {
+        "extract-here" => Mode::ExtractHere,
+        "extract-direct" => Mode::Direct,
+        "extract-folder" => Mode::NamedFolder,
+        "extract-desktop" => Mode::Desktop,
+        "extract-to" => Mode::ExtractTo { dest: None },
+        _ => return None,
+    };
+    Some((mode, delete_after))
+}
+
 /// Parse `extract-to [--dest <DIR>] <archive...>` arguments.
 pub fn parse_extract_to_args(
     args: impl IntoIterator<Item = OsString>,
@@ -84,6 +104,14 @@ pub fn parse_extract_to_args(
 }
 
 pub fn run(mode: Mode, paths: Vec<PathBuf>) -> Result<(), cpui::Error> {
+    run_with_delete(mode, paths, PostExtractDelete::None)
+}
+
+pub fn run_with_delete(
+    mode: Mode,
+    paths: Vec<PathBuf>,
+    delete_after: PostExtractDelete,
+) -> Result<(), cpui::Error> {
     let prefs = Preferences::load();
     let lang = prefs.resolved_lang();
     let appearance = prefs.appearance;
@@ -122,6 +150,7 @@ pub fn run(mode: Mode, paths: Vec<PathBuf>) -> Result<(), cpui::Error> {
             mode,
             paths,
             index: 0,
+            delete_after,
             runner: TaskRunner::new(),
             active: None,
             finished: None,
@@ -516,6 +545,7 @@ struct Quick {
     mode: Mode,
     paths: Vec<PathBuf>,
     index: usize,
+    delete_after: PostExtractDelete,
     runner: TaskRunner,
     active: Option<ActiveTask>,
     finished: Option<String>,
@@ -675,7 +705,7 @@ impl Quick {
         });
         let probe_multi = plan.candidates.len() > 1 || plan.try_clipboard;
         let recursive = self.options.settings.recursive_extract;
-        let delete_mode = self.options.settings.delete_archive_after_extract;
+        let delete_mode = self.delete_after;
         let nested_cfg = crate::task::NestedPasswordConfig::from_vault(
             &self.vault,
             &self.options.settings,
@@ -2379,6 +2409,7 @@ mod tests {
                 mode: mode.clone(),
                 paths: vec![PathBuf::from("sample.zip")],
                 index: 0,
+                delete_after: PostExtractDelete::None,
                 runner: TaskRunner::new(),
                 active: None,
                 finished: None,
@@ -2449,6 +2480,7 @@ mod tests {
                 mode,
                 paths: vec![archive.clone()],
                 index: 0,
+                delete_after: PostExtractDelete::None,
                 runner: TaskRunner::new(),
                 active: None,
                 finished: None,
@@ -2494,6 +2526,7 @@ mod tests {
                 mode,
                 paths,
                 index: 0,
+                delete_after: PostExtractDelete::None,
                 runner: TaskRunner::new(),
                 active: None,
                 finished: None,
@@ -2759,6 +2792,7 @@ mod tests {
             },
             paths: vec![a1.clone(), a2.clone()],
             index: 0,
+            delete_after: PostExtractDelete::None,
             runner: TaskRunner::new(),
             active: None,
             finished: None,
@@ -2874,6 +2908,7 @@ mod tests {
             mode: Mode::ExtractHere,
             paths: vec![arc.clone()],
             index: 0,
+            delete_after: PostExtractDelete::None,
             runner: TaskRunner::new(),
             active: None,
             finished: None,
@@ -2993,6 +3028,7 @@ mod tests {
             mode: Mode::ExtractHere,
             paths: vec![arc.clone()],
             index: 0,
+            delete_after: PostExtractDelete::None,
             runner: TaskRunner::new(),
             active: None,
             finished: None,
@@ -3094,6 +3130,7 @@ mod tests {
                 mode: Mode::ExtractHere,
                 paths: vec![PathBuf::from("a.zip"), PathBuf::from("b.zip")],
                 index: 0,
+                delete_after: PostExtractDelete::None,
                 runner: TaskRunner::new(),
                 active: None,
                 finished: None,
@@ -3135,6 +3172,7 @@ mod tests {
                 vec![PathBuf::from("a.zip")]
             },
             index: 0,
+            delete_after: PostExtractDelete::None,
             runner: TaskRunner::new(),
             active: None,
             finished: None,
@@ -3255,5 +3293,130 @@ mod tests {
             std::fs::read_to_string(dir.path().join("ok.txt")).unwrap(),
             "new content"
         );
+    }
+
+    #[test]
+    fn parses_all_shell_extract_actions_and_rejects_unrelated_verbs() {
+        for (verb, expected_mode, expected_delete) in [
+            ("extract-here", Mode::ExtractHere, PostExtractDelete::None),
+            (
+                "extract-here-delete",
+                Mode::ExtractHere,
+                PostExtractDelete::Trash,
+            ),
+            ("extract-direct", Mode::Direct, PostExtractDelete::None),
+            (
+                "extract-direct-delete",
+                Mode::Direct,
+                PostExtractDelete::Trash,
+            ),
+            ("extract-folder", Mode::NamedFolder, PostExtractDelete::None),
+            (
+                "extract-folder-delete",
+                Mode::NamedFolder,
+                PostExtractDelete::Trash,
+            ),
+            ("extract-desktop", Mode::Desktop, PostExtractDelete::None),
+            (
+                "extract-desktop-delete",
+                Mode::Desktop,
+                PostExtractDelete::Trash,
+            ),
+            (
+                "extract-to",
+                Mode::ExtractTo { dest: None },
+                PostExtractDelete::None,
+            ),
+            (
+                "extract-to-delete",
+                Mode::ExtractTo { dest: None },
+                PostExtractDelete::Trash,
+            ),
+        ] {
+            assert_eq!(
+                parse_shell_extract_action(verb),
+                Some((expected_mode, expected_delete)),
+                "verb {verb}"
+            );
+        }
+        for other in [
+            "open-archive",
+            "open-archive-delete",
+            "compress-zip",
+            "extract-unknown",
+            "extract-unknown-delete",
+            "--register",
+            "",
+        ] {
+            assert_eq!(parse_shell_extract_action(other), None, "verb {other}");
+        }
+    }
+
+    #[test]
+    fn quick_delete_after_none_keeps_archive_and_non_none_removes_archive() {
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("note.txt");
+        std::fs::write(&src, b"hello quick").unwrap();
+
+        // Use Permanent instead of Trash so unit tests never pollute the host Recycle Bin / Trash.
+        for (name, delete_after, expect_exists) in [
+            ("keep.zip", PostExtractDelete::None, true),
+            ("delete_me.zip", PostExtractDelete::Permanent, false),
+        ] {
+            let arc = dir.path().join(name);
+            core::create(
+                &arc,
+                std::slice::from_ref(&src),
+                &core::CreateOptions::new(core::Format::Zip),
+                None,
+            )
+            .unwrap();
+            let out_dir = dir.path().join(format!("out_{name}"));
+            std::fs::create_dir_all(&out_dir).unwrap();
+
+            let mut q = Quick {
+                title: "Quick",
+                lang: Lang::En,
+                mode: Mode::ExtractTo {
+                    dest: Some(out_dir.clone()),
+                },
+                paths: vec![arc.clone()],
+                index: 0,
+                delete_after,
+                runner: TaskRunner::new(),
+                active: None,
+                finished: None,
+                output: None,
+                failures: Vec::new(),
+                cleanup_warnings: Vec::new(),
+                options: JobOptions::default(),
+                dialog_cancelled: false,
+                vault: PasswordVault::new_memory_only(),
+                vault_worker: VaultWorker::new(),
+                pw_state: QuickPasswordState::default(),
+            };
+            q.start();
+            for _ in 0..300 {
+                for ev in q.runner.drain_events() {
+                    q.handle_event(ev);
+                }
+                if q.finished.is_some() {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            assert!(q.failures.is_empty(), "failures: {:?}", q.failures);
+            assert!(
+                q.cleanup_warnings.is_empty(),
+                "cleanup_warnings: {:?}",
+                q.cleanup_warnings
+            );
+            assert_eq!(q.finished.as_deref(), Some("Completed · 100%"));
+            assert_eq!(
+                std::fs::read_to_string(out_dir.join("note.txt")).unwrap(),
+                "hello quick"
+            );
+            assert_eq!(arc.exists(), expect_exists, "archive {name}");
+        }
     }
 }

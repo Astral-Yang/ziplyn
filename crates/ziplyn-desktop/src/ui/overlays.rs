@@ -9,10 +9,11 @@ use crate::ui::DLG_ASSOC_HINT;
 #[cfg(windows)]
 use crate::ui::DLG_RESTART_EXPLORER;
 use crate::ui::{
-    DLG_ADD_DROPPED, DLG_CLEAR_SAVED, DLG_DIFF, DLG_GREP, DLG_HASH, DLG_OVERWRITE, DLG_PASSWORD,
-    DLG_REMOVE, DLG_RENAME, DLG_SALVAGE, DLG_VAULT, SHEET_SETTINGS,
+    DLG_ADD_DROPPED, DLG_CLEAR_SAVED, DLG_DIFF, DLG_EXTRACT, DLG_GREP, DLG_HASH, DLG_OVERWRITE,
+    DLG_PASSWORD, DLG_REMOVE, DLG_RENAME, DLG_SALVAGE, DLG_VAULT, FILE_DLG_EXTRACT_ALL,
+    SHEET_SETTINGS,
 };
-use cpui::{Align, Appearance, IconName, Ui};
+use cpui::{Align, Appearance, FileDialog, IconName, Ui};
 use ziplark_core::{DiffStatus, HashAlgorithm};
 
 const HASH_ALGO_OPTIONS: [(HashAlgorithm, &str); 3] = [
@@ -114,6 +115,7 @@ fn menu_diagnostics(
 pub fn render_overlays(app: &mut ZiplynApp, ui: &mut Ui<'_>) {
     open_pending_overlays(app, ui);
     render_settings_sheet(app, ui);
+    render_extract_dialog(app, ui);
     render_grep_dialog(app, ui);
     render_diff_dialog(app, ui);
     render_hash_dialog(app, ui);
@@ -130,6 +132,10 @@ fn open_pending_overlays(app: &mut ZiplynApp, ui: &mut Ui<'_>) {
     if app.need_open_settings_sheet {
         app.need_open_settings_sheet = false;
         ui.open_dialog(SHEET_SETTINGS);
+    }
+    if app.need_open_extract_dialog {
+        app.need_open_extract_dialog = false;
+        ui.open_dialog(DLG_EXTRACT);
     }
     if app.need_open_grep_dialog {
         app.need_open_grep_dialog = false;
@@ -320,17 +326,18 @@ fn render_updates(app: &mut ZiplynApp, ui: &mut Ui<'_>) {
 
 #[cfg(any(windows, test))]
 fn preview_command_icon(action: &str) -> IconName {
-    if action == "open-archive" {
+    let base = action.strip_suffix("-delete").unwrap_or(action);
+    if base == "open-archive" {
         IconName::FolderOpen
-    } else if action == "extract-folder" {
+    } else if base == "extract-folder" {
         IconName::FolderPlus
-    } else if action == "extract-desktop" {
+    } else if base == "extract-desktop" {
         IconName::ExternalLink
-    } else if action.starts_with("extract-") {
+    } else if base.starts_with("extract-") {
         IconName::Download
-    } else if action.starts_with("compress-separate") {
+    } else if base.starts_with("compress-separate") {
         IconName::Folders
-    } else if action.ends_with("-to") {
+    } else if base.ends_with("-to") {
         IconName::FilePlus
     } else {
         IconName::Archive
@@ -595,6 +602,27 @@ fn render_menu_editor(
                     }
                 });
             }
+            ui.separator();
+            ui.column().w_fill().gap(4).children(|ui| {
+                if ui
+                    .switch(
+                        &mut menu.extract_delete,
+                        text(
+                            "显示「解压并删除」项",
+                            "Show \"Extract & delete\" items",
+                        ),
+                    )
+                    .changed()
+                {
+                    changed = true;
+                }
+                ui.text(text(
+                    "默认关闭；开启后为每个已启用的解压项附加对应「…并删除」菜单，解压成功后将原压缩包移至回收站。",
+                    "Off by default; adds a matching \"… & delete\" item under each enabled extract action to move archives to the Recycle Bin after extraction.",
+                ))
+                .muted()
+                .text_sm();
+            });
             ui.separator();
             ui.text(text(
                 "示例：Demo.zip 含 a.txt、b.txt 时，「智能解压」会新建 Demo 文件夹，「解压到此处」会直接放到当前目录。",
@@ -1029,33 +1057,6 @@ fn render_settings_sheet(app: &mut ZiplynApp, ui: &mut Ui<'_>) {
                             ui.text(app.lang.s("settings_recursive_extract_desc"))
                                 .muted()
                                 .text_sm();
-                            let delete_opts = [
-                                (
-                                    crate::preferences::PostExtractDelete::None,
-                                    app.lang.s("post_delete_none"),
-                                ),
-                                (
-                                    crate::preferences::PostExtractDelete::Trash,
-                                    app.lang.s("post_delete_trash"),
-                                ),
-                                (
-                                    crate::preferences::PostExtractDelete::Permanent,
-                                    app.lang.s("post_delete_permanent"),
-                                ),
-                            ];
-                            ui.column().w_fill().gap(8).children(|ui| {
-                                ui.text(app.lang.s("settings_delete_after_extract"))
-                                    .font_medium()
-                                    .text_sm();
-                                ui.select(
-                                    &mut app.preferences.delete_archive_after_extract,
-                                    &delete_opts,
-                                )
-                                .w_fill();
-                                ui.text(app.lang.s("settings_delete_after_extract_desc"))
-                                    .muted()
-                                    .text_sm();
-                            });
                             ui.separator();
                             ui.switch(
                                 &mut app.preferences.auto_try_saved_passwords,
@@ -1775,6 +1776,133 @@ fn render_file_associations(
             .text_sm();
         }
     });
+}
+
+fn render_extract_dialog(app: &mut ZiplynApp, ui: &mut Ui<'_>) {
+    let lbl_title = app.t("dlg_extract");
+    let lbl_dest = app.t("lbl_extract_dest");
+    let lbl_browse = app.t("btn_browse");
+    let lbl_smart = app.t("extract_smart_opt");
+    let lbl_open_after = app.t("extract_open_after_opt");
+    let lbl_delete_trash = app.t("extract_delete_trash_opt");
+    let lbl_nested_hint = app.t("extract_delete_trash_nested_hint");
+    let lbl_delete_hint = app.t("extract_delete_trash_hint");
+    let lbl_cancel = app.t("btn_cancel");
+    let lbl_confirm = app.t("btn_start_extract");
+    let lbl_fdlg_title = app.t("fdlg_extract_to");
+
+    let is_nested = app
+        .archive
+        .as_ref()
+        .is_some_and(|a| a.nested_session.is_some());
+    let has_archive = app.archive.is_some();
+    let busy = app.active_task.is_some();
+
+    let mut want_browse = false;
+    let mut want_confirm = false;
+    let mut want_cancel = ui.dialog_dismissed(DLG_EXTRACT);
+
+    ui.dialog(DLG_EXTRACT).title(lbl_title).children(|ui| {
+        ui.column().w(440).gap(12).children(|ui| {
+            ui.column().w_fill().gap(6).children(|ui| {
+                ui.text(lbl_dest).font_medium().text_sm();
+                ui.row().w_fill().gap(8).items_center().children(|ui| {
+                    if ui
+                        .text_input(&mut app.extract_dialog.dest)
+                        .small()
+                        .w_fill()
+                        .submitted()
+                    {
+                        want_confirm = true;
+                    }
+                    if ui.button(lbl_browse).outline().small().clicked() {
+                        want_browse = true;
+                    }
+                });
+            });
+
+            ui.column().w_fill().gap(8).children(|ui| {
+                ui.checkbox(&mut app.extract_dialog.smart, lbl_smart);
+                ui.checkbox(&mut app.extract_dialog.open_after, lbl_open_after);
+                ui.column().w_fill().gap(2).children(|ui| {
+                    if is_nested {
+                        app.extract_dialog.delete_to_trash = false;
+                    }
+                    ui.checkbox(&mut app.extract_dialog.delete_to_trash, lbl_delete_trash)
+                        .disabled(is_nested);
+                    ui.row().pl(22).children(|ui| {
+                        ui.text(if is_nested {
+                            lbl_nested_hint
+                        } else {
+                            lbl_delete_hint
+                        })
+                        .muted()
+                        .text_sm();
+                    });
+                });
+            });
+
+            ui.separator();
+            ui.row().w_fill().gap(8).children(|ui| {
+                ui.spacer();
+                if ui.button(lbl_cancel).ghost().small().clicked() {
+                    want_cancel = true;
+                }
+                let can_start = has_archive && !busy && !app.extract_dialog.dest.trim().is_empty();
+                if ui
+                    .button(lbl_confirm)
+                    .primary()
+                    .small()
+                    .disabled(!can_start)
+                    .clicked()
+                {
+                    want_confirm = true;
+                }
+            });
+        });
+    });
+
+    if want_browse {
+        let mut dialog = FileDialog::open_folder().title(lbl_fdlg_title);
+        let cur = app.extract_dialog.dest.trim();
+        if !cur.is_empty() {
+            dialog = dialog.directory(std::path::PathBuf::from(cur));
+        }
+        ui.show_file_dialog(FILE_DLG_EXTRACT_ALL, dialog);
+    } else if want_confirm {
+        let dest_str = app.extract_dialog.dest.trim().to_string();
+        if !dest_str.is_empty() && has_archive && !busy {
+            let smart = app.extract_dialog.smart;
+            let open_after = app.extract_dialog.open_after;
+            let delete_after = if app.extract_dialog.delete_to_trash && !is_nested {
+                crate::preferences::PostExtractDelete::Trash
+            } else {
+                crate::preferences::PostExtractDelete::None
+            };
+            app.extract_dialog.delete_to_trash = false;
+            ui.close_dialog(DLG_EXTRACT);
+            if let Some(arc) = &app.archive {
+                let req = crate::task::ExtractRequest {
+                    archive: arc.info.path.clone(),
+                    dest: std::path::PathBuf::from(dest_str),
+                    password: arc.password.clone(),
+                    encoding: arc.encoding.as_core_param(),
+                    overwrite: false,
+                    include: Vec::new(),
+                    exact: false,
+                    keep_broken: false,
+                    smart,
+                    recursive: app.preferences.recursive_extract,
+                    delete_after,
+                    open_after,
+                };
+                app.start_extract(req);
+            }
+        }
+    } else if want_cancel {
+        app.extract_dialog.delete_to_trash = false;
+        ui.close_dialog(DLG_EXTRACT);
+    }
 }
 
 fn render_grep_dialog(app: &mut ZiplynApp, ui: &mut Ui<'_>) {
@@ -3270,12 +3398,31 @@ mod association_tests {
         // Opt-in archive preview starts off, toggles on/off, and resets to false.
         h.click(Role::Button, "一个压缩包");
         assert!(!h.app.state.menu.preview_archive);
+        assert!(!h.app.state.menu.extract_delete);
+        assert!(h.find(Role::Label, "智能解压并删除").is_none());
         assert!(h.find(Role::Label, "README.md  (4.2 KB)").is_none());
+        h.click(Role::Switch, "显示「解压并删除」项");
+        assert!(h.app.state.menu.extract_delete);
+        assert!(h.find(Role::Label, "智能解压并删除").is_some());
+        assert!(h.find(Role::Label, "解压到…并删除").is_some());
+        assert_eq!(
+            preview_command_icon("extract-folder-delete"),
+            IconName::FolderPlus
+        );
+        assert_eq!(
+            preview_command_icon("extract-desktop-delete"),
+            IconName::ExternalLink
+        );
+        assert_eq!(
+            preview_command_icon("extract-here-delete"),
+            IconName::Download
+        );
         h.click(Role::Switch, "预览压缩包内容");
         assert!(h.app.state.menu.preview_archive);
         assert!(h.find(Role::Label, "README.md  (4.2 KB)").is_some());
         h.click(Role::Button, "恢复默认");
         assert!(!h.app.state.menu.preview_archive);
+        assert!(!h.app.state.menu.extract_delete);
 
         // Switching preview scenario shows both merged and separate compress commands.
         h.click(Role::Button, "两个文件夹");
@@ -3747,5 +3894,235 @@ mod association_tests {
         assert_eq!(h.app.app.lang(), Lang::En);
         assert!(h.find(Role::Label, "Language").is_some());
         persist_and_check(&h.app.app, "en");
+    }
+
+    #[test]
+    fn extract_dialog_defaults_nested_guard_and_submit() {
+        struct ExtractHost {
+            app: ZiplynApp,
+        }
+        impl cpui::App for ExtractHost {
+            fn ui(&mut self, ui: &mut Ui<'_>) {
+                crate::ui::render_header(&mut self.app, ui);
+                render_overlays(&mut self.app, ui);
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("hello.txt");
+        std::fs::write(&src, b"hello").unwrap();
+        let inner = dir.path().join("inner.zip");
+        ziplark_core::create(
+            &inner,
+            std::slice::from_ref(&src),
+            &ziplark_core::CreateOptions::new(ziplark_core::Format::Zip),
+            None,
+        )
+        .unwrap();
+        let outer = dir.path().join("outer.zip");
+        ziplark_core::create(
+            &outer,
+            std::slice::from_ref(&inner),
+            &ziplark_core::CreateOptions::new(ziplark_core::Format::Zip),
+            None,
+        )
+        .unwrap();
+        let out_dir = dir.path().join("out");
+
+        let make_info = |path: &std::path::Path| ziplark_core::ArchiveInfo {
+            path: path.to_path_buf(),
+            format: ziplark_core::Format::Zip,
+            entries: Vec::new(),
+            encrypted: false,
+            total_size: 5,
+            total_compressed: 5,
+            volumes: vec![path.to_path_buf()],
+            missing_volume: None,
+            comment: None,
+            attributes: Default::default(),
+        };
+
+        // 1. Opening via header button resets delete_to_trash to false and defaults dest to parent dir.
+        let mut app = ZiplynApp::default();
+        app.set_lang(Lang::ZhCn);
+        app.preferences.open_after_extract = false;
+        app.extract_dialog.delete_to_trash = true;
+        app.archive = Some(crate::app::OpenArchive {
+            info: make_info(&inner),
+            tree: crate::tree::ArchiveTree::default(),
+            password: None,
+            encoding: crate::app::EncodingChoice::Auto,
+            display_name: "inner.zip".into(),
+            nested_session: None,
+            preview_session: std::sync::Arc::new(std::sync::Mutex::new(
+                ziplark_core::ArchiveReadSession::new(),
+            )),
+        });
+        let mut h = Harness::with(cpui_test::Setup::new().size(900, 600), ExtractHost { app });
+        h.frame();
+        h.click(Role::Button, "解压…");
+        h.frame();
+        assert_eq!(
+            h.app.app.extract_dialog.dest,
+            dir.path().to_string_lossy().into_owned()
+        );
+        assert!(h.app.app.extract_dialog.smart);
+        assert!(!h.app.app.extract_dialog.open_after);
+        assert!(!h.app.app.extract_dialog.delete_to_trash);
+
+        // Empty destination disables confirm button.
+        h.app.app.extract_dialog.dest.clear();
+        h.frame();
+        let confirm = h.find(Role::Button, "开始解压").unwrap();
+        assert!(confirm.node.is_disabled());
+
+        // Non-nested submit forwards delete_after = Trash, smart, open_after, and resets delete_to_trash.
+        h.app.app.extract_dialog.dest = out_dir.to_string_lossy().into_owned();
+        h.frame();
+        h.click(Role::CheckBox, "解压完成后将原压缩包移至回收站");
+        h.click(Role::CheckBox, "解压完成后打开文件夹");
+        assert!(h.app.app.extract_dialog.delete_to_trash);
+        assert!(h.app.app.extract_dialog.open_after);
+        h.click(Role::Button, "开始解压");
+        h.frame();
+        let req = h.app.app.last_extract_req.clone().unwrap();
+        assert_eq!(req.dest, out_dir);
+        assert_eq!(
+            req.delete_after,
+            crate::preferences::PostExtractDelete::Trash
+        );
+        assert!(req.smart);
+        assert!(req.open_after);
+        assert!(!h.app.app.extract_dialog.delete_to_trash);
+        // Wait for background task to settle cleanly.
+        if let Some(t) = h.app.app.active_task.as_mut() {
+            t.request_cancel();
+        }
+        for _ in 0..100 {
+            if !h.app.app.runner.drain_events().is_empty() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+
+        // 2. Nested session: default dest uses outermost non-nested archive parent (never temp dir),
+        // or empty when no non-nested parent exists; disables trash checkbox and forces delete_after = None.
+        let nested_with_outer =
+            crate::preview::NestedTempDir::extract_entry(&outer, "inner.zip", None, None, None)
+                .unwrap();
+        let nested_inner_path = nested_with_outer.file_path().to_path_buf();
+        let mut nested_outer_app = ZiplynApp::default();
+        nested_outer_app.set_lang(Lang::ZhCn);
+        nested_outer_app
+            .archive_stack
+            .push(crate::app::OpenArchive {
+                info: make_info(&outer),
+                tree: crate::tree::ArchiveTree::default(),
+                password: None,
+                encoding: crate::app::EncodingChoice::Auto,
+                display_name: "outer.zip".into(),
+                nested_session: None,
+                preview_session: std::sync::Arc::new(std::sync::Mutex::new(
+                    ziplark_core::ArchiveReadSession::new(),
+                )),
+            });
+        nested_outer_app.archive = Some(crate::app::OpenArchive {
+            info: make_info(&nested_inner_path),
+            tree: crate::tree::ArchiveTree::default(),
+            password: None,
+            encoding: crate::app::EncodingChoice::Auto,
+            display_name: "inner.zip".into(),
+            nested_session: Some(nested_with_outer),
+            preview_session: std::sync::Arc::new(std::sync::Mutex::new(
+                ziplark_core::ArchiveReadSession::new(),
+            )),
+        });
+        let mut ho = Harness::with(
+            cpui_test::Setup::new().size(900, 600),
+            ExtractHost {
+                app: nested_outer_app,
+            },
+        );
+        ho.frame();
+        ho.click(Role::Button, "解压…");
+        ho.frame();
+        assert_eq!(
+            ho.app.app.extract_dialog.dest,
+            dir.path().to_string_lossy().into_owned()
+        );
+        assert_ne!(
+            std::path::Path::new(&ho.app.app.extract_dialog.dest),
+            nested_inner_path.parent().unwrap()
+        );
+
+        let nested_orphan =
+            crate::preview::NestedTempDir::extract_entry(&outer, "inner.zip", None, None, None)
+                .unwrap();
+        let orphan_path = nested_orphan.file_path().to_path_buf();
+        let mut orphan_app = ZiplynApp::default();
+        orphan_app.set_lang(Lang::ZhCn);
+        orphan_app.archive = Some(crate::app::OpenArchive {
+            info: make_info(&orphan_path),
+            tree: crate::tree::ArchiveTree::default(),
+            password: None,
+            encoding: crate::app::EncodingChoice::Auto,
+            display_name: "inner.zip".into(),
+            nested_session: Some(nested_orphan),
+            preview_session: std::sync::Arc::new(std::sync::Mutex::new(
+                ziplark_core::ArchiveReadSession::new(),
+            )),
+        });
+        let mut h_orphan = Harness::with(
+            cpui_test::Setup::new().size(900, 600),
+            ExtractHost { app: orphan_app },
+        );
+        h_orphan.frame();
+        h_orphan.click(Role::Button, "解压…");
+        h_orphan.frame();
+        assert!(h_orphan.app.app.extract_dialog.dest.is_empty());
+
+        let nested =
+            crate::preview::NestedTempDir::extract_entry(&outer, "inner.zip", None, None, None)
+                .unwrap();
+        let mut nested_app = ZiplynApp::default();
+        nested_app.set_lang(Lang::ZhCn);
+        nested_app.extract_dialog.dest = out_dir.to_string_lossy().into_owned();
+        nested_app.extract_dialog.delete_to_trash = true;
+        nested_app.archive = Some(crate::app::OpenArchive {
+            info: make_info(&outer),
+            tree: crate::tree::ArchiveTree::default(),
+            password: None,
+            encoding: crate::app::EncodingChoice::Auto,
+            display_name: "outer.zip".into(),
+            nested_session: Some(nested),
+            preview_session: std::sync::Arc::new(std::sync::Mutex::new(
+                ziplark_core::ArchiveReadSession::new(),
+            )),
+        });
+        nested_app.need_open_extract_dialog = true;
+        let mut hn = Harness::with(
+            cpui_test::Setup::new().size(900, 600),
+            ExtractHost { app: nested_app },
+        );
+        hn.frame();
+        hn.frame();
+        let trash_cb = hn
+            .find(Role::CheckBox, "解压完成后将原压缩包移至回收站")
+            .unwrap();
+        assert!(trash_cb.node.is_disabled());
+        assert!(!hn.app.app.extract_dialog.delete_to_trash);
+        assert!(hn
+            .find(Role::Label, "嵌套临时会话不支持删除原压缩包。")
+            .is_some());
+        hn.click(Role::Button, "开始解压");
+        hn.frame();
+        let nreq = hn.app.app.last_extract_req.clone().unwrap();
+        assert_eq!(
+            nreq.delete_after,
+            crate::preferences::PostExtractDelete::None
+        );
+        if let Some(t) = hn.app.app.active_task.as_mut() {
+            t.request_cancel();
+        }
     }
 }

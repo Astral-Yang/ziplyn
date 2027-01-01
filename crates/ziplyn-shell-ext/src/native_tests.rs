@@ -75,6 +75,7 @@ fn shell_arrays_dispatch_each_selection_once() {
                         flat,
                         hidden: vec![],
                         preview_archive: false,
+                        extract_delete: false,
                     }
                 });
                 let factory: IClassFactory = ZiplynClassFactory::new(CLSID_CLASSIC).into();
@@ -250,6 +251,7 @@ fn preview_items_populate_modern_and_classic_menus_when_opted_in() {
                 flat: false,
                 hidden: vec![],
                 preview_archive: true,
+                extract_delete: false,
             }
         });
         let root: IExplorerCommand = ZiplynRootCommand::new(CLSID_ZIPLYN_ROOT).into();
@@ -293,6 +295,7 @@ fn preview_items_populate_modern_and_classic_menus_when_opted_in() {
                     flat,
                     hidden: vec![],
                     preview_archive: true,
+                    extract_delete: false,
                 }
             });
             let init: IShellExtInit = factory.CreateInstance(None).unwrap();
@@ -387,6 +390,7 @@ fn classic_menu_skips_unsupported_query_flags_and_allows_explore() {
                     flat,
                     hidden: vec![],
                     preview_archive: false,
+                    extract_delete: false,
                 }
             });
             let init: IShellExtInit = factory.CreateInstance(None).unwrap();

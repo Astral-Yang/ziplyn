@@ -419,6 +419,16 @@ enum InlinePreviewOutcome {
     Error(String),
 }
 
+/// Per-invocation options shown in the Extract Options dialog (`DLG_EXTRACT`).
+/// Never persisted to preferences; `delete_to_trash` resets to `false` every time.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct ExtractDialogState {
+    pub dest: String,
+    pub smart: bool,
+    pub open_after: bool,
+    pub delete_to_trash: bool,
+}
+
 /// Metadata captured when an extraction task starts so post-extract deletion
 /// safety checks operate on the exact request that ran.
 #[derive(Debug, Clone)]
@@ -427,6 +437,7 @@ pub(crate) struct PendingExtractContext {
     pub is_full_extract: bool,
     pub is_nested_session: bool,
     pub delete_mode: crate::preferences::PostExtractDelete,
+    pub open_after: bool,
 }
 
 /// Operation waiting for a password (either auto-tried from SessionVault or entered by user).
@@ -781,6 +792,9 @@ pub struct ZiplynApp {
     pub(crate) need_open_vault_dialog: bool,
     pub(crate) need_open_clear_saved_dialog: bool,
 
+    pub(crate) extract_dialog: ExtractDialogState,
+    pub(crate) need_open_extract_dialog: bool,
+
     // Retry / Confirmation modals
     pub(crate) last_retry_context: Option<PasswordRetry>,
     pub(crate) last_extract_req: Option<ExtractRequest>,
@@ -917,6 +931,8 @@ impl ZiplynApp {
             need_open_rename_dialog: false,
             need_open_vault_dialog: false,
             need_open_clear_saved_dialog: false,
+            extract_dialog: ExtractDialogState::default(),
+            need_open_extract_dialog: false,
             last_retry_context: None,
             last_extract_req: None,
             password_retry: None,
@@ -2319,7 +2335,8 @@ impl ZiplynApp {
             .archive
             .as_ref()
             .is_some_and(|a| a.nested_session.is_some() && a.info.path == source);
-        let delete_mode = self.preferences.delete_archive_after_extract;
+        let delete_mode = req.delete_after;
+        let open_after = req.open_after;
         self.last_extract_req = Some(req.clone());
         self.last_retry_context = Some(PasswordRetry::Extract(req.clone()));
         self.prepare_password_plan(req.password.as_deref());
@@ -2337,6 +2354,7 @@ impl ZiplynApp {
                 is_full_extract,
                 is_nested_session,
                 delete_mode,
+                open_after,
             },
         ));
         self.active_task = Some(task);
@@ -2353,7 +2371,8 @@ impl ZiplynApp {
         let is_nested_session = arc.nested_session.is_some();
         let password = arc.password.clone();
         let encoding = arc.encoding.as_core_param();
-        let delete_mode = self.preferences.delete_archive_after_extract;
+        let delete_mode = crate::preferences::PostExtractDelete::None;
+        let open_after = self.preferences.open_after_extract;
         self.last_retry_context = Some(PasswordRetry::ExtractHere {
             path: path.clone(),
             encoding: encoding.clone(),
@@ -2376,6 +2395,7 @@ impl ZiplynApp {
                 is_full_extract: true,
                 is_nested_session,
                 delete_mode,
+                open_after,
             },
         ));
         self.active_task = Some(task);
@@ -2914,6 +2934,10 @@ impl ZiplynApp {
                 self.last_output_path = Some(report.dest.clone());
                 let zh = self.lang == Lang::ZhCn;
 
+                let open_after = extract_ctx
+                    .as_ref()
+                    .map_or(self.preferences.open_after_extract, |c| c.open_after);
+
                 // Post-extract original archive deletion (strictly guarded; runs off the UI thread).
                 if let Some(ctx) = extract_ctx {
                     if crate::platform::can_delete_source_after_extract(
@@ -2943,10 +2967,7 @@ impl ZiplynApp {
                     }
                 }
 
-                if self.preferences.open_after_extract
-                    && report.failed.is_empty()
-                    && report.partial.is_empty()
-                {
+                if open_after && report.failed.is_empty() && report.partial.is_empty() {
                     let dest = report.dest.clone();
                     std::thread::spawn(move || {
                         let dir = crate::quick::output_directory(&dest);
@@ -3630,6 +3651,7 @@ impl ZiplynApp {
                 if let Some(mut req) = self.last_extract_req.clone() {
                     if !req.keep_broken {
                         req.keep_broken = true;
+                        req.delete_after = crate::preferences::PostExtractDelete::None;
                         self.salvage_prompt_msg = msg;
                         self.salvage_retry = Some(req);
                         self.need_open_salvage_dialog = true;
@@ -3782,7 +3804,8 @@ impl ZiplynApp {
                     .archive
                     .as_ref()
                     .is_some_and(|a| a.nested_session.is_some() && a.info.path == source);
-                let delete_mode = self.preferences.delete_archive_after_extract;
+                let delete_mode = req.delete_after;
+                let open_after = req.open_after;
                 self.last_extract_req = Some(req.clone());
                 self.last_retry_context = Some(PasswordRetry::Extract(req.clone()));
                 let nested_cfg = crate::task::NestedPasswordConfig::from_vault(
@@ -3799,6 +3822,7 @@ impl ZiplynApp {
                         is_full_extract,
                         is_nested_session,
                         delete_mode,
+                        open_after,
                     },
                 ));
                 self.active_task = Some(task);
@@ -3812,7 +3836,8 @@ impl ZiplynApp {
                     .archive
                     .as_ref()
                     .is_some_and(|a| a.nested_session.is_some() && a.info.path == path);
-                let delete_mode = self.preferences.delete_archive_after_extract;
+                let delete_mode = crate::preferences::PostExtractDelete::None;
+                let open_after = self.preferences.open_after_extract;
                 self.last_retry_context = Some(PasswordRetry::ExtractHere {
                     path: path.clone(),
                     encoding: encoding.clone(),
@@ -3834,6 +3859,7 @@ impl ZiplynApp {
                         is_full_extract: true,
                         is_nested_session,
                         delete_mode,
+                        open_after,
                     },
                 ));
                 self.active_task = Some(task);
@@ -4046,8 +4072,15 @@ impl ZiplynApp {
             }
         }
 
+        if let Some(FileDialogOutcome::Chosen(paths)) =
+            ui.file_dialog_outcome(ui::FILE_DLG_EXTRACT_ALL)
+        {
+            if let Some(dest) = paths.first() {
+                self.extract_dialog.dest = dest.to_string_lossy().into_owned();
+            }
+        }
+
         for (key, only_selected, keep_broken) in [
-            (ui::FILE_DLG_EXTRACT_ALL, false, false),
             (ui::FILE_DLG_EXTRACT_SEL, true, false),
             (ui::FILE_DLG_SALVAGE, false, true),
         ] {
@@ -4069,6 +4102,8 @@ impl ZiplynApp {
                         keep_broken,
                         smart: !only_selected,
                         recursive: self.preferences.recursive_extract && !only_selected,
+                        delete_after: crate::preferences::PostExtractDelete::None,
+                        open_after: self.preferences.open_after_extract,
                     });
                 }
             }
@@ -4093,6 +4128,8 @@ impl ZiplynApp {
                     keep_broken: false,
                     smart: false,
                     recursive: false,
+                    delete_after: crate::preferences::PostExtractDelete::None,
+                    open_after: self.preferences.open_after_extract,
                 });
             }
         }

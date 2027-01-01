@@ -482,6 +482,8 @@ pub struct ExtractRequest {
     pub keep_broken: bool,
     pub smart: bool,
     pub recursive: bool,
+    pub delete_after: crate::preferences::PostExtractDelete,
+    pub open_after: bool,
 }
 
 /// Reply sent from the UI back to a worker waiting on a nested archive password prompt.
@@ -2499,6 +2501,8 @@ mod tests {
             keep_broken: false,
             smart: false,
             recursive: false,
+            delete_after: crate::preferences::PostExtractDelete::None,
+            open_after: false,
         });
 
         let mut saw_progress = false;
@@ -2543,6 +2547,8 @@ mod tests {
             keep_broken: false,
             smart: false,
             recursive: false,
+            delete_after: crate::preferences::PostExtractDelete::None,
+            open_after: false,
         });
         active.request_cancel();
 
@@ -2620,6 +2626,8 @@ mod tests {
             keep_broken: false,
             smart: false,
             recursive: false,
+            delete_after: crate::preferences::PostExtractDelete::None,
+            open_after: false,
         });
         t1.request_cancel();
         let mut ev1 = None;
@@ -2750,6 +2758,8 @@ mod tests {
                     keep_broken: false,
                     smart: false,
                     recursive: false,
+                    delete_after: crate::preferences::PostExtractDelete::None,
+                    open_after: false,
                 })
             };
 
@@ -3300,6 +3310,8 @@ mod tests {
             keep_broken: false,
             smart: false,
             recursive: false,
+            delete_after: crate::preferences::PostExtractDelete::None,
+            open_after: false,
         });
 
         let mut matched_id = None;
@@ -3374,6 +3386,8 @@ mod tests {
             keep_broken: false,
             smart: true,
             recursive: true,
+            delete_after: crate::preferences::PostExtractDelete::None,
+            open_after: false,
         });
 
         let mut prompted_path = None;
@@ -3439,6 +3453,8 @@ mod tests {
             keep_broken: false,
             smart: true,
             recursive: true,
+            delete_after: crate::preferences::PostExtractDelete::None,
+            open_after: false,
         });
         let mut skip_report = None;
         for _ in 0..400 {
@@ -3505,6 +3521,8 @@ mod tests {
             keep_broken: false,
             smart: true,
             recursive: true,
+            delete_after: crate::preferences::PostExtractDelete::None,
+            open_after: false,
         });
 
         // Hold onto the reply sender without sending anything — simulating a UI cancel
@@ -3642,6 +3660,8 @@ mod tests {
             keep_broken: false,
             smart: true,
             recursive: true,
+            delete_after: crate::preferences::PostExtractDelete::None,
+            open_after: false,
         });
         let task_id = active.id;
         app.active_task = Some(active);

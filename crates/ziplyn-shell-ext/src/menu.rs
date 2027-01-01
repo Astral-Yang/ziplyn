@@ -26,6 +26,7 @@ pub struct MenuPreferences {
     pub formats: Vec<String>,
     pub hidden: Vec<String>,
     pub preview_archive: bool,
+    pub extract_delete: bool,
 }
 
 impl Default for MenuPreferences {
@@ -35,6 +36,7 @@ impl Default for MenuPreferences {
             formats: vec!["zip".into()],
             hidden: Vec::new(),
             preview_archive: false,
+            extract_delete: false,
         }
     }
 }
@@ -118,35 +120,77 @@ impl MenuPreferences {
         let enabled = |key: &str| !self.hidden.iter().any(|s| s == key);
         if paths.iter().all(|(p, dir)| !dir && is_archive_path(p)) {
             let single = paths.len() == 1;
-            let mut add = |action: &str, cn: &str, en: &str| {
+            if single && enabled("open-archive") {
+                out.push(MenuCommand {
+                    action: "open-archive".into(),
+                    title: if zh {
+                        "使用 Ziplyn 打开"
+                    } else {
+                        "Open with Ziplyn"
+                    }
+                    .into(),
+                });
+            }
+            let mut add_extract = |action: &str, cn: &str, en: &str, del_cn: &str, del_en: &str| {
                 if enabled(action) {
                     out.push(MenuCommand {
                         action: action.into(),
                         title: if zh { cn } else { en }.into(),
                     });
+                    if self.extract_delete {
+                        out.push(MenuCommand {
+                            action: format!("{action}-delete"),
+                            title: if zh { del_cn } else { del_en }.into(),
+                        });
+                    }
                 }
             };
-            if single {
-                add("open-archive", "使用 Ziplyn 打开", "Open with Ziplyn");
-            }
-            add("extract-here", "智能解压", "Smart extract");
-            add("extract-direct", "解压到此处", "Extract here");
+            add_extract(
+                "extract-here",
+                "智能解压",
+                "Smart extract",
+                "智能解压并删除",
+                "Smart extract & delete",
+            );
+            add_extract(
+                "extract-direct",
+                "解压到此处",
+                "Extract here",
+                "解压到此处并删除",
+                "Extract here & delete",
+            );
             if single {
                 let stem = smart_menu_stem(&paths[0].0).replace('&', "&&");
-                add(
+                add_extract(
                     "extract-folder",
                     &format!("解压到「{stem}\\」"),
                     &format!("Extract to {stem}\\"),
+                    &format!("解压到「{stem}\\」并删除"),
+                    &format!("Extract to {stem}\\ & delete"),
                 );
             } else {
-                add(
+                add_extract(
                     "extract-folder",
                     "分别解压到同名文件夹",
                     "Extract each to its own folder",
+                    "分别解压到同名文件夹并删除",
+                    "Extract each to its own folder & delete",
                 );
             }
-            add("extract-desktop", "解压到桌面", "Extract to Desktop");
-            add("extract-to", "解压到…", "Extract to…");
+            add_extract(
+                "extract-desktop",
+                "解压到桌面",
+                "Extract to Desktop",
+                "解压到桌面并删除",
+                "Extract to Desktop & delete",
+            );
+            add_extract(
+                "extract-to",
+                "解压到…",
+                "Extract to…",
+                "解压到…并删除",
+                "Extract to… & delete",
+            );
         }
         let folders = paths.len() > 1 && paths.iter().all(|p| p.1);
         for separate in [false, true] {
@@ -364,18 +408,94 @@ mod tests {
 
     #[cfg(windows)]
     #[test]
-    fn legacy_menu_json_defaults_preview_archive_to_false() {
+    fn legacy_menu_json_defaults_preview_archive_and_extract_delete_to_false() {
         let legacy: MenuPreferences =
             serde_json::from_str(r#"{"flat":false,"formats":["zip"],"hidden":[]}"#).unwrap();
         assert!(!legacy.preview_archive);
+        assert!(!legacy.extract_delete);
 
         let enabled = MenuPreferences {
             preview_archive: true,
+            extract_delete: true,
             ..Default::default()
         };
         let json = serde_json::to_string(&enabled).unwrap();
         let roundtrip: MenuPreferences = serde_json::from_str(&json).unwrap();
         assert!(roundtrip.preview_archive);
+        assert!(roundtrip.extract_delete);
+    }
+
+    #[test]
+    fn extract_delete_pairs_each_enabled_extract_action_directly_below_base() {
+        let archive = (r"C:\Demo.tar.gz".into(), false);
+        let default_prefs = MenuPreferences::default();
+        assert!(!default_prefs.extract_delete);
+        let default_cmds = default_prefs.commands(std::slice::from_ref(&archive), true);
+        assert!(default_cmds.iter().all(|c| !c.action.ends_with("-delete")));
+
+        let mut prefs = MenuPreferences {
+            extract_delete: true,
+            ..Default::default()
+        };
+        let single_zh = prefs.commands(std::slice::from_ref(&archive), true);
+        let actions_zh: Vec<&str> = single_zh.iter().map(|c| c.action.as_str()).collect();
+        assert_eq!(
+            actions_zh,
+            vec![
+                "open-archive",
+                "extract-here",
+                "extract-here-delete",
+                "extract-direct",
+                "extract-direct-delete",
+                "extract-folder",
+                "extract-folder-delete",
+                "extract-desktop",
+                "extract-desktop-delete",
+                "extract-to",
+                "extract-to-delete",
+                "compress-zip",
+                "compress-to",
+            ]
+        );
+        assert_eq!(single_zh[2].title, "智能解压并删除");
+        assert_eq!(single_zh[4].title, "解压到此处并删除");
+        assert_eq!(single_zh[6].title, r"解压到「Demo\」并删除");
+        assert_eq!(single_zh[8].title, "解压到桌面并删除");
+        assert_eq!(single_zh[10].title, "解压到…并删除");
+
+        let single_en = prefs.commands(std::slice::from_ref(&archive), false);
+        assert_eq!(single_en[2].title, "Smart extract & delete");
+        assert_eq!(single_en[4].title, "Extract here & delete");
+        assert_eq!(single_en[6].title, r"Extract to Demo\ & delete");
+        assert_eq!(single_en[8].title, "Extract to Desktop & delete");
+        assert_eq!(single_en[10].title, "Extract to… & delete");
+
+        let multi_zh = prefs.commands(&[archive.clone(), archive.clone()], true);
+        let folder_del_zh = multi_zh
+            .iter()
+            .find(|c| c.action == "extract-folder-delete")
+            .unwrap();
+        assert_eq!(folder_del_zh.title, "分别解压到同名文件夹并删除");
+        let multi_en = prefs.commands(&[archive.clone(), archive.clone()], false);
+        let folder_del_en = multi_en
+            .iter()
+            .find(|c| c.action == "extract-folder-delete")
+            .unwrap();
+        assert_eq!(
+            folder_del_en.title,
+            "Extract each to its own folder & delete"
+        );
+
+        // Hiding a base extract action suppresses its paired -delete item too.
+        prefs.hidden.push("extract-desktop".into());
+        prefs.hidden.push("extract-here".into());
+        let filtered = prefs.commands(std::slice::from_ref(&archive), true);
+        let filtered_actions: Vec<&str> = filtered.iter().map(|c| c.action.as_str()).collect();
+        assert!(!filtered_actions.contains(&"extract-desktop"));
+        assert!(!filtered_actions.contains(&"extract-desktop-delete"));
+        assert!(!filtered_actions.contains(&"extract-here"));
+        assert!(!filtered_actions.contains(&"extract-here-delete"));
+        assert!(filtered_actions.contains(&"extract-direct-delete"));
     }
 
     #[test]
