@@ -346,3 +346,73 @@ fn preview_items_populate_modern_and_classic_menus_when_opted_in() {
         }
     }
 }
+
+#[test]
+fn classic_menu_skips_unsupported_query_flags_and_allows_explore() {
+    use windows::Win32::System::Com::{
+        CoInitializeEx, CoUninitialize, IDataObject, COINIT_APARTMENTTHREADED,
+    };
+    use windows::Win32::UI::Shell::{
+        BHID_DataObject, CMF_EXPLORE, SHCreateShellItemArrayFromIDLists, SHParseDisplayName,
+    };
+
+    let dir = std::env::temp_dir().join(format!("Ziplyn-ClassicFlags-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir(&dir).unwrap();
+    struct Cleanup(PathBuf);
+    impl Drop for Cleanup {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+            unsafe { CoUninitialize() }
+        }
+    }
+
+    unsafe {
+        CoInitializeEx(None, COINIT_APARTMENTTHREADED).ok().unwrap();
+        let _cleanup = Cleanup(dir.clone());
+        let file_path = dir.join("sample.txt");
+        std::fs::write(&file_path, b"hello").unwrap();
+        let wide: Vec<_> = file_path.as_os_str().encode_wide().chain([0]).collect();
+        let mut id = std::ptr::null_mut();
+        SHParseDisplayName(PCWSTR(wide.as_ptr()), None, &mut id, 0, None).unwrap();
+        let array = SHCreateShellItemArrayFromIDLists(&[id.cast_const()]).unwrap();
+        CoTaskMemFree(Some(id.cast()));
+        let data: IDataObject = array.BindToHandler(None, &BHID_DataObject).unwrap();
+
+        let factory: IClassFactory = ZiplynClassFactory::new(CLSID_CLASSIC).into();
+        for flat in [false, true] {
+            TEST_PREFS.with(|p| {
+                *p.borrow_mut() = MenuPreferences {
+                    formats: vec!["zip".into(), "7z".into()],
+                    flat,
+                    hidden: vec![],
+                    preview_archive: false,
+                }
+            });
+            let init: IShellExtInit = factory.CreateInstance(None).unwrap();
+            init.Initialize(None, &data, Default::default()).unwrap();
+            let classic: IContextMenu = init.cast().unwrap();
+
+            for flags in [
+                CMF_DEFAULTONLY,
+                CMF_VERBSONLY,
+                CMF_OPTIMIZEFORINVOKE,
+                CMF_EXPLORE | CMF_VERBSONLY,
+            ] {
+                let menu = CreatePopupMenu().unwrap();
+                assert_eq!(classic.QueryContextMenu(menu, 0, 100, 199, flags), S_OK);
+                assert_eq!(GetMenuItemCount(Some(menu)), 0);
+                DestroyMenu(menu).unwrap();
+            }
+
+            let menu = CreatePopupMenu().unwrap();
+            let added = classic.QueryContextMenu(menu, 0, 100, 199, CMF_EXPLORE).0;
+            assert_eq!(added, 3);
+            assert_eq!(GetMenuItemCount(Some(menu)), if flat { 3 } else { 1 });
+            if !flat {
+                assert_eq!(GetMenuItemCount(Some(GetSubMenu(menu, 0))), 3);
+            }
+            DestroyMenu(menu).unwrap();
+        }
+    }
+}

@@ -467,7 +467,10 @@ impl IContextMenu_Impl for ClassicMenu_Impl {
         last: u32,
         flags: u32,
     ) -> HRESULT {
-        if flags & CMF_DEFAULTONLY != 0 {
+        // Skip default-only queries, CShellLink target queries (CMF_VERBSONLY, which would
+        // duplicate the menu on .lnk files), and string-verb-only queries (ClassicMenu only
+        // handles numeric offsets).
+        if flags & (CMF_DEFAULTONLY | CMF_VERBSONLY | CMF_OPTIMIZEFORINVOKE) != 0 {
             return S_OK;
         }
         // A machine registration belongs to the installer. Users only hide their own menu.

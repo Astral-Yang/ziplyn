@@ -78,7 +78,8 @@ mod win_com {
     };
     use windows::Win32::UI::Shell::{
         ExtractIconExW, IContextMenu, IContextMenu_Impl, IShellExtInit, IShellExtInit_Impl,
-        SHCreateShellItemArrayFromDataObject, CMF_DEFAULTONLY, CMINVOKECOMMANDINFO,
+        SHCreateShellItemArrayFromDataObject, CMF_DEFAULTONLY, CMF_OPTIMIZEFORINVOKE,
+        CMF_VERBSONLY, CMINVOKECOMMANDINFO,
     };
     use windows::Win32::UI::Shell::{
         IEnumExplorerCommand, IEnumExplorerCommand_Impl, IExplorerCommand, IExplorerCommand_Impl,
