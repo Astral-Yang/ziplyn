@@ -381,13 +381,20 @@ pub fn extract_with_selector(
         let name = entry.name().to_string();
         if !selector.matches(&name) {
             if !entry.is_directory() {
-                if let Err(io_err) = std::io::copy(rd, &mut std::io::sink()) {
-                    first_error = Some(if encrypted && pw_set {
-                        Error::BadPassword
-                    } else {
-                        Error::Io(io_err)
-                    });
-                    return Ok(false);
+                match std::io::copy(rd, &mut std::io::sink()) {
+                    Ok(n) if encrypted && pw_set && n < entry.size() => {
+                        first_error = Some(Error::BadPassword);
+                        return Ok(false);
+                    }
+                    Ok(_) => {}
+                    Err(io_err) => {
+                        first_error = Some(if encrypted && pw_set {
+                            Error::BadPassword
+                        } else {
+                            Error::Io(io_err)
+                        });
+                        return Ok(false);
+                    }
                 }
             }
             return Ok(true);
@@ -438,6 +445,10 @@ pub fn extract_with_selector(
                 });
                 return Ok(false);
             }
+            if encrypted && pw_set && (target.len() as u64) < entry.size() {
+                first_error = Some(Error::BadPassword);
+                return Ok(false);
+            }
             let made = prepare_leaf(&out_path, opts.overwrite).and_then(|()| {
                 if opts.overwrite {
                     let _ = std::fs::remove_file(&out_path);
@@ -484,6 +495,10 @@ pub fn extract_with_selector(
                     Ok(total)
                 })();
                 match read_res {
+                    Ok(n) if encrypted && pw_set && n < entry.size() => {
+                        first_error = Some(Error::BadPassword);
+                        return Ok(false);
+                    }
                     Ok(n) => {
                         if let Err(e) = w.submit(WriteJob {
                             path: out_path,
@@ -567,6 +582,12 @@ pub fn extract_with_selector(
             },
         );
         match copied {
+            Ok(n) if encrypted && pw_set && n < entry_size => {
+                drop(out);
+                let _ = std::fs::remove_file(&out_path);
+                first_error = Some(Error::BadPassword);
+                return Ok(false);
+            }
             Ok(n) => {
                 if did_prealloc && n != entry_size {
                     if let Err(io_err) = out.set_len(n) {
@@ -792,15 +813,27 @@ fn try_extract_blocks_parallel(
                         let name = entry.name().to_string();
                         if entry.is_directory() || !selector.matches(&name) {
                             if !entry.is_directory() {
-                                if let Err(io_err) = io::copy(rd, &mut io::sink()) {
-                                    let err = if encrypted && pw_set {
-                                        Error::BadPassword
-                                    } else {
-                                        Error::Io(io_err)
-                                    };
-                                    errors_ref.record_primary(err, aborted_ref, cv_ref);
-                                    worker_failed = true;
-                                    return Ok(false);
+                                match io::copy(rd, &mut io::sink()) {
+                                    Ok(n) if encrypted && pw_set && n < entry.size() => {
+                                        errors_ref.record_primary(
+                                            Error::BadPassword,
+                                            aborted_ref,
+                                            cv_ref,
+                                        );
+                                        worker_failed = true;
+                                        return Ok(false);
+                                    }
+                                    Ok(_) => {}
+                                    Err(io_err) => {
+                                        let err = if encrypted && pw_set {
+                                            Error::BadPassword
+                                        } else {
+                                            Error::Io(io_err)
+                                        };
+                                        errors_ref.record_primary(err, aborted_ref, cv_ref);
+                                        worker_failed = true;
+                                        return Ok(false);
+                                    }
                                 }
                             }
                             return Ok(true);
@@ -893,6 +926,13 @@ fn try_extract_blocks_parallel(
                         }
                         if let Some(err) = local_err.take() {
                             errors_ref.record_primary(err, aborted_ref, cv_ref);
+                            drop(out);
+                            errors_ref.cleanup_failed_file(&out_path, prealloc_guard.take());
+                            worker_failed = true;
+                            return Ok(false);
+                        }
+                        if encrypted && pw_set && entry_bytes < entry_size {
+                            errors_ref.record_primary(Error::BadPassword, aborted_ref, cv_ref);
                             drop(out);
                             errors_ref.cleanup_failed_file(&out_path, prealloc_guard.take());
                             worker_failed = true;
@@ -1019,7 +1059,7 @@ pub fn test(path: &Path, opts: &ListOptions, progress: ProgressFn) -> Result<Tes
             tested += 1;
             let name = entry.name().to_string();
             let mut sink = io::sink();
-            if let Err(e) = copy_watched(rd, &mut sink, |so_far| {
+            match copy_watched(rd, &mut sink, |so_far| {
                 progress(Progress {
                     current_path: name.clone(),
                     entries_done: tested,
@@ -1028,15 +1068,22 @@ pub fn test(path: &Path, opts: &ListOptions, progress: ProgressFn) -> Result<Tes
                     bytes_total: 0,
                 })
             }) {
-                if matches!(e, Error::Cancelled) {
-                    cancelled = true;
-                    return Ok(false);
-                }
-                if encrypted && pw_set && matches!(e, Error::Io(_)) {
+                Ok(n) if encrypted && pw_set && n < entry.size() => {
                     bad_pw = true;
                     return Ok(false);
                 }
-                bad.push(format!("{name}: {e}"));
+                Ok(_) => {}
+                Err(e) => {
+                    if matches!(e, Error::Cancelled) {
+                        cancelled = true;
+                        return Ok(false);
+                    }
+                    if encrypted && pw_set && matches!(e, Error::Io(_)) {
+                        bad_pw = true;
+                        return Ok(false);
+                    }
+                    bad.push(format!("{name}: {e}"));
+                }
             }
             Ok(true)
         })
@@ -1072,13 +1119,28 @@ pub fn read_entry(path: &Path, entry_path: &str, opts: &ReadOptions) -> Result<E
                 found = Some(Err(Error::PasswordRequired));
                 return Ok(false);
             }
-            found = Some(read_bounded(rd, name, entry.size(), opts).map_err(|e| {
-                if encrypted && pw_set && matches!(e, Error::Io(_)) {
-                    Error::BadPassword
-                } else {
-                    e
-                }
-            }));
+            let expected_available = entry.size().saturating_sub(opts.offset).min(opts.max_bytes);
+            found = Some(
+                read_bounded(rd, name, entry.size(), opts)
+                    .and_then(|c| {
+                        if encrypted
+                            && pw_set
+                            && entry.size() > 0
+                            && (c.bytes.len() as u64) < expected_available
+                        {
+                            Err(Error::BadPassword)
+                        } else {
+                            Ok(c)
+                        }
+                    })
+                    .map_err(|e| {
+                        if encrypted && pw_set && matches!(e, Error::Io(_)) {
+                            Error::BadPassword
+                        } else {
+                            e
+                        }
+                    }),
+            );
             let _ = std::io::copy(rd, &mut std::io::sink());
             return Ok(false);
         }
@@ -1583,33 +1645,36 @@ mod tests {
         // Wrong password returns BadPassword and removes the partial 0-byte file.
         let mut bad = ExtractOptions::new(&dest);
         bad.password = Some("wrong".into());
-        assert!(matches!(
-            extract(&archive_path, &bad, &mut |_| true),
-            Err(Error::BadPassword)
-        ));
+        let bad_extract = extract(&archive_path, &bad, &mut |_| true);
+        assert!(
+            matches!(bad_extract, Err(Error::BadPassword)),
+            "expected BadPassword from extract, got {bad_extract:?}"
+        );
         assert!(!dest.join("secret.txt").exists());
-        assert!(matches!(
-            read_entry(
-                &archive_path,
-                "secret.txt",
-                &ReadOptions {
-                    password: Some("wrong".into()),
-                    ..ReadOptions::default()
-                }
-            ),
-            Err(Error::BadPassword)
-        ));
-        assert!(matches!(
-            test(
-                &archive_path,
-                &ListOptions {
-                    password: Some("wrong".into()),
-                    encoding: None,
-                },
-                &mut |_| true
-            ),
-            Err(Error::BadPassword)
-        ));
+        let bad_read = read_entry(
+            &archive_path,
+            "secret.txt",
+            &ReadOptions {
+                password: Some("wrong".into()),
+                ..ReadOptions::default()
+            },
+        );
+        assert!(
+            matches!(bad_read, Err(Error::BadPassword)),
+            "expected BadPassword from read_entry, got {bad_read:?}"
+        );
+        let bad_test = test(
+            &archive_path,
+            &ListOptions {
+                password: Some("wrong".into()),
+                encoding: None,
+            },
+            &mut |_| true,
+        );
+        assert!(
+            matches!(bad_test, Err(Error::BadPassword)),
+            "expected BadPassword from test, got {bad_test:?}"
+        );
 
         // Retrying into the exact same destination with overwrite=false succeeds.
         let mut good = ExtractOptions::new(&dest);
