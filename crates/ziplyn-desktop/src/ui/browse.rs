@@ -756,7 +756,11 @@ fn render_file_pane(app: &mut ZiplynApp, ui: &mut Ui<'_>) {
     let col_size = app.t("col_size");
     let lbl_extract_sel = app.t("btn_extract_sel");
     let lbl_copy = app.t("btn_copy");
-    let tip_copy_files = app.t("tip_copy_files");
+    let tip_copy_files: std::borrow::Cow<'_, str> = if cfg!(target_os = "macos") {
+        std::borrow::Cow::Owned(app.t("tip_copy_files").replace("Ctrl+C", "⌘C"))
+    } else {
+        std::borrow::Cow::Borrowed(app.t("tip_copy_files"))
+    };
     let lbl_rename = app.t("btn_rename");
     let lbl_remove = app.t("btn_remove");
     let lbl_clear = app.t("btn_clear");
@@ -1033,7 +1037,7 @@ fn render_file_pane(app: &mut ZiplynApp, ui: &mut Ui<'_>) {
                             .outline()
                             .small()
                             .disabled(busy)
-                            .tooltip(tip_copy_files);
+                            .tooltip(tip_copy_files.as_ref());
                         let copy_btn = if has_right_pane {
                             copy_btn.icon_only()
                         } else {
