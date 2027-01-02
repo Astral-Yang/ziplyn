@@ -1016,7 +1016,9 @@ fn extract_excludes_os_clutter_by_default_across_formats() {
     assert!(!out_mac.join("project/__MACOSX/b").exists());
     assert!(!out_mac.join("project/.DS_Store").exists());
     assert!(!out_mac.join("project/Thumbs.db").exists());
-    assert!(!out_mac.join("project/__macosx").exists());
+    // Check the file path (not the dir) since APFS/NTFS are case-insensitive
+    // and `project/__MACOSX` exists for `project/__MACOSX/a`.
+    assert!(!out_mac.join("project/__macosx/lower").exists());
 }
 
 #[test]
