@@ -1139,6 +1139,9 @@ impl TaskRunner {
                         effective_policy,
                         &mut on_conflict,
                     )
+                } else if opts.overwrite {
+                    core_extract(&req.archive, &opts, Some(&mut on_progress))
+                        .map(ziplark_core::SmartExtractOutcome::Extracted)
                 } else {
                     ziplark_core::extract_recursive_with_conflict(
                         &req.archive,
