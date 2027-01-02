@@ -29,56 +29,25 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y libfontconfig1-dev libdbus-1-dev libxkbcommon-dev libx11-dev libwayland-dev
-      - name: Format check
-        run: cargo fmt -p ziplyn-desktop -p ziplyn-shell-ext -- --check
-      - name: Check dependency boundaries and notices
-        if: runner.os == 'Linux'
-        run: python3 scripts/check-boundaries.py
-      - name: Verify app and file icon mappings
+      - name: Run checks (format, boundaries, icons, clippy)
         run: |
-          python3 -B packaging/test_app_icons.py
-          if [ "${{ runner.os }}" != "macOS" ]; then
-            python3 -B packaging/test_file_icons.py
+          if [ "${{ runner.os }}" = "macOS" ]; then
+            bash scripts/ci.sh --skip icons check
+            python3 -B packaging/test_app_icons.py
+          else
+            bash scripts/ci.sh check
           fi
-      - name: Clippy check (zero warnings)
-        run: cargo clippy -p ziplyn-desktop -p ziplyn-shell-ext --all-targets --no-deps -- -D warnings
       - name: Test engine + CLI + MCP + Ziplyn Desktop + Shell Ext
-        run: cargo test -p ziplark-core -p ziplark-cli -p ziplark-mcp -p ziplyn-desktop -p ziplyn-shell-ext
+        run: bash scripts/ci.sh test
       - name: Build release binaries
         if: runner.os == 'Linux'
-        run: cargo build --release -p ziplyn-desktop -p ziplark-cli -p ziplark-mcp
+        run: bash scripts/ci.sh build
       - name: Cross-compile macOS arm64 after native Intel tests
         if: runner.os == 'macOS'
-        run: |
-          rustup target add aarch64-apple-darwin
-          cargo build --release --target aarch64-apple-darwin -p ziplyn-desktop -p ziplark-cli -p ziplark-mcp
-          for bin in ziplyn ziplark ziplark-mcp; do
-            lipo "target/aarch64-apple-darwin/release/$bin" -verify_arch arm64
-          done
+        run: bash scripts/ci.sh build
       - name: Verify Linux .deb packaging
         if: runner.os == 'Linux'
-        run: |
-          set -euo pipefail
-          arch="$(dpkg --print-architecture)"
-          case "$arch" in
-            amd64) elf_machine="X86-64" ;;
-            arm64) elf_machine="AArch64" ;;
-            *) echo "Unexpected Debian architecture: $arch"; exit 1 ;;
-          esac
-          machine="$(readelf -h target/release/ziplyn | grep -F 'Machine:')"
-          echo "ziplyn ELF $machine"
-          echo "$machine" | grep -qF "$elf_machine"
-          bash packaging/linux/package-deb.sh target/release/ziplyn 1.0.0 dist "$arch"
-          deb="dist/ziplyn_1.0.0_${arch}.deb"
-          test -s "$deb"
-          deb_arch="$(dpkg-deb --field "$deb" Architecture)"
-          echo "Packaged $deb (Architecture: $deb_arch)"
-          test "$deb_arch" = "$arch"
-          dpkg-deb --info "$deb"
-          dpkg-deb --extract "$deb" "$RUNNER_TEMP/unpacked"
-          for file in LICENSE NOTICE THIRD_PARTY_LICENSES.md; do
-            cmp "$file" "$RUNNER_TEMP/unpacked/usr/share/doc/ziplyn/$file"
-          done
+        run: bash scripts/ci.sh package
 
   windows:
     name: ziplyn windows (+crt-static clean-machine smoke)
@@ -91,10 +60,14 @@ jobs:
           components: clippy
       - uses: Swatinem/rust-cache@v2
       - name: Clippy check (Windows)
-        run: cargo clippy --target ${{ env.WIN_TARGET }} -p ziplyn-desktop -p ziplyn-shell-ext --all-targets --no-deps -- -D warnings
+        shell: bash
+        run: bash scripts/ci.sh check
       - name: Test workspace (Windows)
-        run: cargo test --target ${{ env.WIN_TARGET }} -p ziplark-core -p ziplark-cli -p ziplark-mcp -p ziplyn-desktop -p ziplyn-shell-ext
+        shell: bash
+        run: bash scripts/ci.sh test
       - name: Build Ziplyn + Shell Ext + CLI + MCP (release, static CRT)
-        run: cargo build --release --target ${{ env.WIN_TARGET }} -p ziplyn-desktop -p ziplyn-shell-ext -p ziplark-cli -p ziplark-mcp
+        shell: bash
+        run: bash scripts/ci.sh build
       - name: Clean-machine PE import & runtime smoke test
-        run: pwsh scripts/windows-smoke.ps1 -BinDir target/${{ env.WIN_TARGET }}/release -GuiBin ziplyn.exe
+        shell: bash
+        run: bash scripts/ci.sh smoke
