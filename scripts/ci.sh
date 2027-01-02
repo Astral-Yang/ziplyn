@@ -17,6 +17,7 @@
 #   DEB_VERSION      Version string for Linux .deb verification (default: 1.0.0)
 #   CARGO_NET_OFFLINE Set to true to avoid network access in Cargo
 set -euo pipefail
+umask 0022
 
 REPO_ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$REPO_ROOT"
@@ -314,7 +315,13 @@ do_test() {
 
   case "$PLATFORM" in
     linux|macos)
-      run_cmd cargo test "${args[@]}"
+      if [[ "$PLATFORM" == "linux" && -n "${XDG_RUNTIME_DIR:-}" && ! -w "$XDG_RUNTIME_DIR" ]]; then
+        # Read-only XDG_RUNTIME_DIR breaks Unix single-instance socket tests;
+        # unset it so cpui-desktop falls back to a private temp dir.
+        run_cmd env -u XDG_RUNTIME_DIR cargo test "${args[@]}"
+      else
+        run_cmd cargo test "${args[@]}"
+      fi
       ;;
     windows)
       if [[ "$IS_WSL_WIN_CROSS" -eq 1 ]]; then
@@ -388,7 +395,7 @@ do_package() {
       test "$deb_arch" = "$arch"
       dpkg-deb --info "$deb"
       unpacked="$(mktemp -d)"
-      trap 'rm -rf "$unpacked"' RETURN
+      trap 'rm -rf "${unpacked:-}"; trap - RETURN' RETURN
       dpkg-deb --extract "$deb" "$unpacked"
       for file in LICENSE NOTICE THIRD_PARTY_LICENSES.md; do
         cmp "$file" "$unpacked/usr/share/doc/ziplyn/$file"

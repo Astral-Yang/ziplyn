@@ -15,6 +15,8 @@ pub mod linux_assoc;
 #[cfg(all(unix, not(any(target_vendor = "apple", target_os = "android"))))]
 pub mod linux_clipboard;
 pub mod macos_assoc;
+#[cfg(target_os = "macos")]
+pub mod macos_clipboard;
 pub mod macos_open;
 #[path = "../../ziplyn-shell-ext/src/menu.rs"]
 pub mod menu;
@@ -31,6 +33,8 @@ pub mod tree;
 mod ui;
 pub mod updates;
 pub mod vault;
+#[cfg(any(target_os = "windows", test))]
+pub mod windows_clipboard;
 
 pub use app::ZiplynApp;
 pub use desktop::ZiplynDesktop;

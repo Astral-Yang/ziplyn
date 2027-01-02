@@ -1288,11 +1288,21 @@ fn file_clipboard_copy_button_shortcut_and_search_input_guard() {
     pump_until(&mut h, |a| a.has_archive() && !a.is_busy());
     h.frame();
 
-    // Select first row -> contextual bar shows Copy button on Linux/BSD.
+    // Select first row -> contextual bar shows Copy button on desktop platforms.
     let first_row = h.find(Role::Label, "first.txt").expect("first.txt row");
     let b = first_row.node.bounds().unwrap();
     h.click_at((((b.x0 + b.x1) * 0.5) as f32, ((b.y0 + b.y1) * 0.5) as f32));
     h.frame();
+
+    #[cfg(any(
+        target_os = "windows",
+        target_os = "macos",
+        all(unix, not(any(target_vendor = "apple", target_os = "android")))
+    ))]
+    assert!(
+        ziplyn_desktop::platform::supports_file_clipboard(),
+        "file clipboard must be enabled on desktop platforms"
+    );
 
     if ziplyn_desktop::platform::supports_file_clipboard() {
         let seq_before = h.app.file_clipboard_seq();
