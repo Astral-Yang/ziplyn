@@ -266,16 +266,16 @@ pub fn list(path: &Path, fmt: Format, _opts: &ListOptions) -> Result<ArchiveInfo
     })
 }
 
-pub fn extract(
+pub fn extract_with_selector(
     path: &Path,
     fmt: Format,
     opts: &ExtractOptions,
+    selector: &crate::Selector,
     progress: ProgressFn,
 ) -> Result<ExtractReport> {
     let mut f = File::open(path)?;
     let members = parse_ar_members(&mut f)?;
     std::fs::create_dir_all(&opts.dest)?;
-    let selector = opts.selector();
     let mut guard = DestGuard::new(&opts.dest);
     let mut budget = ExtractBudget::new(opts.limits);
     let mut report_out = ExtractReport {

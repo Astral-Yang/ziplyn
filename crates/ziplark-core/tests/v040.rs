@@ -188,7 +188,8 @@ fn smart_extract_wraps_tarbombs_and_avoids_double_nesting() {
     assert!(collide_base.join("app (2)/main.rs").is_file());
     assert!(!collide_base.join("app (2)/app").exists());
     assert!(!collide_base.join("bundle").exists());
-    assert_eq!(fs::read(collide_base.join("Thumbs.db")).unwrap(), b"thumb");
+    assert!(!collide_base.join("Thumbs.db").exists());
+    assert!(!collide_base.join("app (2)/Thumbs.db").exists());
 
     // Case E: Single-file archive colliding with an existing file stays flat in
     // `<base>` and renames to `<stem> (2).<ext>` without wrapping in a folder.
@@ -826,7 +827,196 @@ fn smart_extract_single_root_with_clutter_does_not_leak_to_parent() {
     assert_eq!(rep.dest, target);
     assert!(!root.join(".DS_Store").exists());
     assert!(target.join("hello.txt").is_file());
-    assert!(target.join(".DS_Store").is_file());
+    assert!(!target.join(".DS_Store").exists());
+}
+
+#[test]
+fn extract_excludes_os_clutter_by_default_across_formats() {
+    use std::io::Write;
+    use ziplark_core::{list, remove, ListOptions, MatchMode, RemoveOptions};
+
+    let root = tmp("extract_os_clutter");
+    let src_dir = root.join("src");
+    let project = src_dir.join("project");
+    fs::create_dir_all(project.join("sub")).unwrap();
+    fs::create_dir_all(src_dir.join("__MACOSX/project")).unwrap();
+
+    fs::write(project.join("readme.txt"), b"hello").unwrap();
+    fs::write(project.join("sub/code.rs"), b"fn main() {}").unwrap();
+    fs::write(project.join(".gitignore"), b"*.log\n").unwrap();
+    fs::write(project.join(".DS_Store"), b"ds").unwrap();
+    fs::write(project.join("._readme.txt"), b"appledouble").unwrap();
+    fs::write(project.join("sub/Thumbs.db"), b"thumb").unwrap();
+    fs::write(project.join("sub/Desktop.ini"), b"ini").unwrap();
+    fs::write(src_dir.join(".DS_Store"), b"root-ds").unwrap();
+    fs::write(src_dir.join("__MACOSX/project/._readme.txt"), b"mac").unwrap();
+
+    let inputs = vec![
+        project.clone(),
+        src_dir.join(".DS_Store"),
+        src_dir.join("__MACOSX"),
+    ];
+
+    for (fmt, ext) in [
+        (Format::Zip, "zip"),
+        (Format::SevenZ, "7z"),
+        (Format::TarGz, "tar.gz"),
+    ] {
+        let arc = root.join(format!("sample.{ext}"));
+        create(&arc, &inputs, &CreateOptions::new(fmt), None).unwrap();
+
+        // Listing still sees all raw archive entries faithfully.
+        let info = list(&arc, &ListOptions::default()).unwrap();
+        assert!(info.entries.iter().any(|e| e.path.contains("__MACOSX")));
+        assert!(info.entries.iter().any(|e| e.path.ends_with(".DS_Store")));
+
+        // Full extraction skips all OS clutter at every depth while keeping real files & dotfiles.
+        let dest = root.join(format!("out_{ext}"));
+        let rep = extract(&arc, &ExtractOptions::new(&dest), None).unwrap();
+        assert_eq!(rep.files_written, 3, "format={ext}");
+        assert_eq!(fs::read(dest.join("project/readme.txt")).unwrap(), b"hello");
+        assert_eq!(
+            fs::read(dest.join("project/sub/code.rs")).unwrap(),
+            b"fn main() {}"
+        );
+        assert_eq!(
+            fs::read(dest.join("project/.gitignore")).unwrap(),
+            b"*.log\n"
+        );
+        assert!(!dest.join("__MACOSX").exists(), "format={ext}");
+        assert!(!dest.join(".DS_Store").exists(), "format={ext}");
+        assert!(!dest.join("project/.DS_Store").exists(), "format={ext}");
+        assert!(!dest.join("project/._readme.txt").exists(), "format={ext}");
+        assert!(!dest.join("project/sub/Thumbs.db").exists(), "format={ext}");
+        assert!(
+            !dest.join("project/sub/Desktop.ini").exists(),
+            "format={ext}"
+        );
+
+        // Selecting a folder still excludes clutter inside that folder.
+        let dest_sel = root.join(format!("sel_{ext}"));
+        let mut sel_opts = ExtractOptions::new(&dest_sel);
+        sel_opts.include = vec!["project".into()];
+        sel_opts.match_mode = MatchMode::Exact;
+        let sel_rep = extract(&arc, &sel_opts, None).unwrap();
+        assert_eq!(sel_rep.files_written, 3, "format={ext}");
+        assert!(dest_sel.join("project/readme.txt").is_file());
+        assert!(!dest_sel.join("project/.DS_Store").exists());
+        assert!(!dest_sel.join("project/._readme.txt").exists());
+        assert!(!dest_sel.join("project/sub/Thumbs.db").exists());
+
+        // Explicitly targeting a clutter entry (e.g. previewing a single file) still works.
+        let dest_explicit = root.join(format!("explicit_{ext}"));
+        let mut exp_opts = ExtractOptions::new(&dest_explicit);
+        exp_opts.include = vec!["project/.DS_Store".into()];
+        exp_opts.match_mode = MatchMode::Exact;
+        let exp_rep = extract(&arc, &exp_opts, None).unwrap();
+        assert_eq!(exp_rep.files_written, 1, "format={ext}");
+        assert_eq!(
+            fs::read(dest_explicit.join("project/.DS_Store")).unwrap(),
+            b"ds"
+        );
+    }
+
+    // Internal archive modification (`remove` on tar.gz) must not silently drop unrelated entries.
+    let tar_arc = root.join("mutate.tar.gz");
+    create(&tar_arc, &inputs, &CreateOptions::new(Format::TarGz), None).unwrap();
+    let rm_rep = remove(
+        &tar_arc,
+        &RemoveOptions {
+            include: vec!["project/readme.txt".into()],
+            match_mode: MatchMode::Exact,
+            ..RemoveOptions::default()
+        },
+        None,
+    )
+    .unwrap();
+    assert_eq!(rm_rep.entries_removed, 1);
+    let after = list(&tar_arc, &ListOptions::default()).unwrap();
+    assert!(after.entries.iter().any(|e| e.path.ends_with(".DS_Store")));
+
+    // ZIP with explicit `__MACOSX/` directory entries must not create empty clutter directories.
+    let zip_dirs = root.join("macos_dirs.zip");
+    {
+        let mut w = zip::ZipWriter::new(fs::File::create(&zip_dirs).unwrap());
+        let opts = zip::write::SimpleFileOptions::default();
+        w.add_directory("__MACOSX/", opts).unwrap();
+        w.add_directory("__MACOSX/app/", opts).unwrap();
+        w.start_file("__MACOSX/app/._hello.txt", opts).unwrap();
+        w.write_all(b"mac").unwrap();
+        w.start_file("app/hello.txt", opts).unwrap();
+        w.write_all(b"hello").unwrap();
+        w.finish().unwrap();
+    }
+    let out_dirs = root.join("macos_dirs_out");
+    let rep = extract(&zip_dirs, &ExtractOptions::new(&out_dirs), None).unwrap();
+    assert_eq!(rep.files_written, 1);
+    assert_eq!(rep.dirs_created, 0);
+    assert!(!out_dirs.join("__MACOSX").exists());
+    assert_eq!(fs::read(out_dirs.join("app/hello.txt")).unwrap(), b"hello");
+
+    // Exact mode selecting both a parent directory and explicit clutter children
+    // must extract the normal tree plus ONLY the explicitly named clutter entries.
+    let zip_parent_clutter = root.join("parent_and_clutter.zip");
+    {
+        let mut w = zip::ZipWriter::new(fs::File::create(&zip_parent_clutter).unwrap());
+        let opts = zip::write::SimpleFileOptions::default();
+        for (name, body) in [
+            ("project/readme.txt", b"hello" as &[u8]),
+            ("project/.DS_Store", b"ds"),
+            ("project/Thumbs.db", b"thumb"),
+            ("project/__MACOSX/a", b"mac-a"),
+            ("project/__MACOSX/b", b"mac-b"),
+            ("project/__macosx/lower", b"mac-lower"),
+        ] {
+            w.start_file(name, opts).unwrap();
+            w.write_all(body).unwrap();
+        }
+        w.finish().unwrap();
+    }
+
+    // Default extraction also skips lowercase `__macosx`.
+    let out_default = root.join("parent_clutter_default");
+    let rep_def = extract(
+        &zip_parent_clutter,
+        &ExtractOptions::new(&out_default),
+        None,
+    )
+    .unwrap();
+    assert_eq!(rep_def.files_written, 1);
+    assert!(out_default.join("project/readme.txt").is_file());
+    assert!(!out_default.join("project/__macosx").exists());
+    assert!(!out_default.join("project/__MACOSX").exists());
+
+    // `["project", "project/.DS_Store"]`
+    let out_ds = root.join("parent_clutter_ds");
+    let mut ds_opts = ExtractOptions::new(&out_ds);
+    ds_opts.include = vec!["project".into(), "project/.DS_Store".into()];
+    ds_opts.match_mode = MatchMode::Exact;
+    let rep_ds = extract(&zip_parent_clutter, &ds_opts, None).unwrap();
+    assert_eq!(rep_ds.files_written, 2);
+    assert!(out_ds.join("project/readme.txt").is_file());
+    assert_eq!(fs::read(out_ds.join("project/.DS_Store")).unwrap(), b"ds");
+    assert!(!out_ds.join("project/Thumbs.db").exists());
+    assert!(!out_ds.join("project/__MACOSX").exists());
+    assert!(!out_ds.join("project/__macosx").exists());
+
+    // `["project", "project/__MACOSX/a"]`
+    let out_mac = root.join("parent_clutter_mac");
+    let mut mac_opts = ExtractOptions::new(&out_mac);
+    mac_opts.include = vec!["project".into(), "project/__MACOSX/a".into()];
+    mac_opts.match_mode = MatchMode::Exact;
+    let rep_mac = extract(&zip_parent_clutter, &mac_opts, None).unwrap();
+    assert_eq!(rep_mac.files_written, 2);
+    assert!(out_mac.join("project/readme.txt").is_file());
+    assert_eq!(
+        fs::read(out_mac.join("project/__MACOSX/a")).unwrap(),
+        b"mac-a"
+    );
+    assert!(!out_mac.join("project/__MACOSX/b").exists());
+    assert!(!out_mac.join("project/.DS_Store").exists());
+    assert!(!out_mac.join("project/Thumbs.db").exists());
+    assert!(!out_mac.join("project/__macosx").exists());
 }
 
 #[test]

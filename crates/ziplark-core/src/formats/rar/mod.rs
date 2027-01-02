@@ -137,7 +137,12 @@ fn incomplete(e: &Error) -> Result<Option<std::path::PathBuf>> {
 
 // ───────────────────────────── extraction ─────────────────────────────
 
-pub fn extract(path: &Path, opts: &ExtractOptions, progress: ProgressFn) -> Result<ExtractReport> {
+pub fn extract_with_selector(
+    path: &Path,
+    opts: &ExtractOptions,
+    selector: &crate::Selector,
+    progress: ProgressFn,
+) -> Result<ExtractReport> {
     let first = first_volume(path);
     // One header pass first. It costs almost nothing and buys two things: real
     // totals for the progress bar, and knowing about a missing volume *before*
@@ -154,7 +159,6 @@ pub fn extract(path: &Path, opts: &ExtractOptions, progress: ProgressFn) -> Resu
         return Err(Error::MissingVolume(missing.clone()));
     }
 
-    let selector = opts.selector();
     let needs_pw = info
         .entries
         .iter()

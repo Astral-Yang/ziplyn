@@ -234,7 +234,12 @@ fn entry(path: String, is_dir: bool, size: u64) -> ArchiveEntry {
 
 // ───────────────────────────── extract ─────────────────────────────
 
-pub fn extract(path: &Path, opts: &ExtractOptions, progress: ProgressFn) -> Result<ExtractReport> {
+pub fn extract_with_selector(
+    path: &Path,
+    opts: &ExtractOptions,
+    selector: &crate::Selector,
+    progress: ProgressFn,
+) -> Result<ExtractReport> {
     let mut f = File::open(path)?;
     let (lba, size, joliet) = read_volume(&mut f)?;
     std::fs::create_dir_all(&opts.dest)?;
@@ -258,6 +263,7 @@ pub fn extract(path: &Path, opts: &ExtractOptions, progress: ProgressFn) -> Resu
         joliet,
         "",
         opts,
+        selector,
         &mut report,
         &mut idx,
         progress,
@@ -276,6 +282,7 @@ fn extract_dir(
     joliet: bool,
     prefix: &str,
     opts: &ExtractOptions,
+    selector: &crate::Selector,
     report: &mut ExtractReport,
     idx: &mut u64,
     progress: ProgressFn,
@@ -289,10 +296,15 @@ fn extract_dir(
     for rec in read_dir(f, lba, size, joliet)? {
         let rel = child_rel(prefix, &rec.name);
         if rec.is_dir {
-            budget.record_entry(&rel)?;
-            let out = guard.join(&rel)?;
-            prepare_dir(&out, &rel)?;
-            report.dirs_created += 1;
+            if selector.prunes_clutter_dir(&rel) {
+                continue;
+            }
+            if selector.matches(&rel) {
+                budget.record_entry(&rel)?;
+                let out = guard.join(&rel)?;
+                prepare_dir(&out, &rel)?;
+                report.dirs_created += 1;
+            }
             extract_dir(
                 f,
                 rec.lba,
@@ -300,6 +312,7 @@ fn extract_dir(
                 joliet,
                 &rel,
                 opts,
+                selector,
                 report,
                 idx,
                 progress,
@@ -309,7 +322,7 @@ fn extract_dir(
             )?;
             continue;
         }
-        if !opts.selector().matches(&rel) {
+        if !selector.matches(&rel) {
             continue;
         }
         budget.record_entry(&rel)?;

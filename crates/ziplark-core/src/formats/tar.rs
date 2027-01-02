@@ -114,16 +114,16 @@ fn list_inner(
     ))
 }
 
-pub fn extract(
+pub fn extract_with_selector(
     path: &Path,
     fmt: Format,
     opts: &ExtractOptions,
+    selector: &crate::Selector,
     progress: ProgressFn,
 ) -> Result<ExtractReport> {
     let reader = open_reader(path, fmt)?;
     let mut archive = tar::Archive::new(reader);
     std::fs::create_dir_all(&opts.dest)?;
-    let selector = opts.selector();
     let mut report = ExtractReport {
         files_written: 0,
         dirs_created: 0,

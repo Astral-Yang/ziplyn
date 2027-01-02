@@ -527,6 +527,11 @@ fn cmp_slash_first(a: &str, b: &str) -> std::cmp::Ordering {
 /// Prune descendant entries that are already covered by a selected ancestor
 /// directory, preventing duplicate extraction and duplicate paste entries.
 ///
+/// Explicitly selected OS clutter entries beneath a selected non-clutter
+/// ancestor directory are preserved so they stay aligned with
+/// `Selector::without_clutter()` semantics; clutter descendants covered by a
+/// kept clutter ancestor directory are still pruned.
+///
 /// Runs in `O(N log N)` time and `O(N)` space (single pass after sorting with
 /// `/` ordered before all other bytes).
 ///
@@ -549,19 +554,27 @@ pub fn prune_descendant_paths(entries: &[String]) -> Vec<String> {
     // prefer trailing-slash directory form on exact normalized ties.
     items.sort_by(|a, b| cmp_slash_first(&a.0, &b.0).then_with(|| b.1.cmp(&a.1)));
 
-    let mut last_kept: Option<String> = None;
+    let is_covered = |anc: &str, key: &str| {
+        key == anc
+            || (key.len() > anc.len() && key.starts_with(anc) && key.as_bytes()[anc.len()] == b'/')
+    };
+
+    let mut last_non_clutter: Option<String> = None;
+    let mut last_clutter: Option<String> = None;
     let mut out: Vec<String> = Vec::with_capacity(items.len());
     for (key, _is_dir, raw) in items {
-        if let Some(anc) = last_kept.as_deref() {
-            if key == anc
-                || (key.len() > anc.len()
-                    && key.starts_with(anc)
-                    && key.as_bytes()[anc.len()] == b'/')
-            {
+        let clutter = ziplark_core::is_clutter_path(&key);
+        let slot = if clutter {
+            &mut last_clutter
+        } else {
+            &mut last_non_clutter
+        };
+        if let Some(anc) = slot.as_deref() {
+            if is_covered(anc, &key) {
                 continue;
             }
         }
-        last_kept = Some(key);
+        *slot = Some(key);
         out.push(raw.to_string());
     }
     out
@@ -681,9 +694,18 @@ impl StagedClipboardDir {
             }
             let p = dir.path().join(&rel);
             if is_safe_staged_path(&p, &canon_root) {
+                let mut covered_by_ancestor = false;
                 if let Ok(canon) = p.canonicalize() {
                     if let Ok(rel_canon) = canon.strip_prefix(&canon_root) {
                         let key = rel_canon.to_string_lossy().replace('\\', "/");
+                        let mut cur = key.as_str();
+                        while let Some((parent, _)) = cur.rsplit_once('/') {
+                            if exact_rel.contains(parent) {
+                                covered_by_ancestor = true;
+                                break;
+                            }
+                            cur = parent;
+                        }
                         exact_rel.insert(key.clone());
                         let mut cur = key.as_str();
                         while let Some((parent, _)) = cur.rsplit_once('/') {
@@ -694,7 +716,7 @@ impl StagedClipboardDir {
                         }
                     }
                 }
-                if !files.contains(&p) {
+                if !covered_by_ancestor && !files.contains(&p) {
                     files.push(p);
                 }
             } else {
@@ -941,6 +963,8 @@ mod tests {
             "real content"
         );
         assert!(!folder.join("Demo").exists());
+        assert!(!folder.join(".DS_Store").exists());
+        assert!(!folder.join("__MACOSX").exists());
         for entry in std::fs::read_dir(staged.temp_dir()).unwrap() {
             let name = entry.unwrap().file_name().to_string_lossy().into_owned();
             assert!(
@@ -985,6 +1009,29 @@ mod tests {
         );
         assert!(prune_descendant_paths(&[]).is_empty());
 
+        // Explicit OS clutter children under a selected non-clutter dir must be
+        // preserved so `Selector::without_clutter()` does not drop them; clutter
+        // descendants under a kept clutter directory and duplicates are still pruned.
+        let with_clutter = vec![
+            "dir/".to_string(),
+            "dir/a.txt".to_string(),
+            "dir/.DS_Store".to_string(),
+            "./dir/.DS_Store".to_string(),
+            "dir/__MACOSX/".to_string(),
+            "dir/__MACOSX/._a.txt".to_string(),
+            "dir/._other".to_string(),
+            "dir/sub/b.txt".to_string(),
+        ];
+        assert_eq!(
+            prune_descendant_paths(&with_clutter),
+            vec![
+                "dir/".to_string(),
+                "dir/.DS_Store".to_string(),
+                "dir/._other".to_string(),
+                "dir/__MACOSX/".to_string(),
+            ]
+        );
+
         // 50k+ sibling paths should prune swiftly in O(N log N).
         let mut many: Vec<String> = (0..50_000).map(|i| format!("item_{i:05}.txt")).collect();
         many.push("dir/".to_string());
@@ -995,6 +1042,44 @@ mod tests {
         assert!(pruned.contains(&"dir/".to_string()));
         assert!(pruned.contains(&"dir-extra/a.txt".to_string()));
         assert!(!pruned.contains(&"dir/a.txt".to_string()));
+    }
+
+    #[test]
+    fn staged_clipboard_dir_deduplicates_explicit_clutter_under_exported_dir() {
+        let dir = tempfile::tempdir().unwrap();
+        let archive = dir.path().join("clip_clutter.zip");
+        {
+            let mut w = zip::ZipWriter::new(std::fs::File::create(&archive).unwrap());
+            let opts = zip::write::SimpleFileOptions::default();
+            for (name, body) in [
+                ("dir/a.txt", b"hello" as &[u8]),
+                ("dir/.DS_Store", b"ds-data"),
+                ("dir/Thumbs.db", b"thumb-data"),
+            ] {
+                w.start_file(name, opts).unwrap();
+                w.write_all(body).unwrap();
+            }
+            w.finish().unwrap();
+        }
+
+        let staged = StagedClipboardDir::extract_entries(
+            &archive,
+            &["dir/".into(), "dir/.DS_Store".into()],
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+        assert_eq!(staged.files(), &[staged.temp_dir().join("dir")]);
+        assert_eq!(
+            std::fs::read_to_string(staged.temp_dir().join("dir/a.txt")).unwrap(),
+            "hello"
+        );
+        assert_eq!(
+            std::fs::read(staged.temp_dir().join("dir/.DS_Store")).unwrap(),
+            b"ds-data"
+        );
+        assert!(!staged.temp_dir().join("dir/Thumbs.db").exists());
     }
 
     #[test]

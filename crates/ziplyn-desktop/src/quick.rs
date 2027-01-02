@@ -297,17 +297,6 @@ fn extract_explicit(
     }
     let (published_dest, produced_files) = if named {
         let stem = core::smart_stem(archive);
-        let mut roots = Vec::new();
-        for entry in &entries {
-            let name = entry.file_name();
-            if core::is_clutter(&name.to_string_lossy()) {
-                continue;
-            }
-            roots.push(entry);
-            if roots.len() > 1 {
-                break;
-            }
-        }
         let stem_matches = |name: &std::ffi::OsStr| {
             let s = name.to_string_lossy();
             #[cfg(any(windows, target_os = "macos"))]
@@ -319,23 +308,12 @@ fn extract_explicit(
                 s == stem.as_str()
             }
         };
-        let source = if roots.len() == 1
-            && stem_matches(&roots[0].file_name())
-            && roots[0].file_type()?.is_dir()
+        let source = if entries.len() == 1
+            && stem_matches(&entries[0].file_name())
+            && entries[0].file_type()?.is_dir()
         {
             // Hoist the single matching root directory so NamedFolder never double-nests.
-            // If clutter entries accompanied it, keep them inside the hoisted root.
-            let root_path = roots[0].path();
-            for entry in &entries {
-                if entry.path() != root_path {
-                    let _ = core::publish_numbered(
-                        &entry.path(),
-                        &root_path.join(entry.file_name()),
-                        cancel,
-                    );
-                }
-            }
-            root_path
+            entries[0].path()
         } else {
             out
         };
@@ -2262,6 +2240,8 @@ mod tests {
         assert_eq!(out_clutter, clutter_dir.join("Demo"));
         assert!(out_clutter.join("a.txt").is_file());
         assert!(!out_clutter.join("Demo").exists());
+        assert!(!out_clutter.join("__MACOSX").exists());
+        assert!(!clutter_dir.join("__MACOSX").exists());
     }
 
     #[cfg(any(windows, target_os = "macos"))]
@@ -2311,18 +2291,19 @@ mod tests {
     #[test]
     fn smart_quick_and_core_publish_the_same_layout() {
         use std::io::Write;
-        let cases: &[(&[&str], &[&str])] = &[
-            (&["a.txt"], &["a.txt"]),
-            (&["root/a"], &["root/a"]),
-            (&["one/a", "two/b"], &["Demo/one/a", "Demo/two/b"]),
-            (&["a", "b"], &["Demo/a", "Demo/b"]),
-            (&["a", "two/b"], &["Demo/a", "Demo/two/b"]),
-            (&[], &[]),
+        type LayoutCase<'a> = (&'a [&'a str], &'a [(&'a str, &'a str)]);
+        let cases: &[LayoutCase<'_>] = &[
+            (&["a.txt"], &[("a.txt", "a.txt")]),
+            (&["root/a"], &[("root/a", "root/a")]),
             (
-                &["Thumbs.db", "__MACOSX/x"],
-                &["Demo/Thumbs.db", "Demo/__MACOSX/x"],
+                &["one/a", "two/b"],
+                &[("Demo/one/a", "one/a"), ("Demo/two/b", "two/b")],
             ),
-            (&["a.txt", ".DS_Store"], &["a.txt", ".DS_Store"]),
+            (&["a", "b"], &[("Demo/a", "a"), ("Demo/b", "b")]),
+            (&["a", "two/b"], &[("Demo/a", "a"), ("Demo/two/b", "two/b")]),
+            (&[], &[]),
+            (&["Thumbs.db", "__MACOSX/x"], &[]),
+            (&["a.txt", ".DS_Store"], &[("a.txt", "a.txt")]),
         ];
         for &(names, expected) in cases {
             let temp = tempfile::tempdir().unwrap();
@@ -2350,7 +2331,7 @@ mod tests {
                 &mut |_| true,
             );
             let reference = core::extract(&archive, &opts, None);
-            if names.is_empty() {
+            if expected.is_empty() {
                 let message = actual.unwrap_err().to_string();
                 assert_eq!(message, "No extractable content");
                 assert_eq!(reference.unwrap_err().to_string(), message);
@@ -2362,10 +2343,15 @@ mod tests {
                 actual.unwrap().strip_prefix(&quick).unwrap(),
                 reference.unwrap().dest.strip_prefix(&dest).unwrap()
             );
-            for (out, name) in expected.iter().zip(names) {
+            for &(out, name) in expected {
                 for base in [&quick, &dest] {
-                    assert_eq!(fs::read_to_string(base.join(out)).unwrap(), *name);
+                    assert_eq!(fs::read_to_string(base.join(out)).unwrap(), name);
                 }
+            }
+            for base in [&quick, &dest] {
+                assert!(!base.join(".DS_Store").exists());
+                assert!(!base.join("__MACOSX").exists());
+                assert!(!base.join("Thumbs.db").exists());
             }
         }
     }

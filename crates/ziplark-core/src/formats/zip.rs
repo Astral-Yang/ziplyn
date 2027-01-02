@@ -793,10 +793,20 @@ struct ZipExtractJob {
     size: u64,
 }
 
+#[cfg(test)]
 pub fn extract(path: &Path, opts: &ExtractOptions, progress: ProgressFn) -> Result<ExtractReport> {
+    let selector = opts.selector().without_clutter();
+    extract_with_selector(path, opts, &selector, progress)
+}
+
+pub fn extract_with_selector(
+    path: &Path,
+    opts: &ExtractOptions,
+    selector: &crate::Selector,
+    progress: ProgressFn,
+) -> Result<ExtractReport> {
     let set = VolumeSet::inspect(path);
     let pos_reader = VolumeReader::try_positional(&set)?;
-    let selector = opts.selector();
     let pw = opts.password.as_deref().filter(|p| !p.is_empty());
     let threads = worker_threads();
 
@@ -825,7 +835,7 @@ pub fn extract(path: &Path, opts: &ExtractOptions, progress: ProgressFn) -> Resu
                 &names,
                 bytes_total,
                 total,
-                &selector,
+                selector,
                 pw,
                 opts,
                 threads,
@@ -839,7 +849,7 @@ pub fn extract(path: &Path, opts: &ExtractOptions, progress: ProgressFn) -> Resu
             &names,
             bytes_total,
             total,
-            &selector,
+            selector,
             pw,
             opts,
             progress,
@@ -867,7 +877,7 @@ pub fn extract(path: &Path, opts: &ExtractOptions, progress: ProgressFn) -> Resu
         &names,
         bytes_total,
         total,
-        &selector,
+        selector,
         pw,
         opts,
         progress,

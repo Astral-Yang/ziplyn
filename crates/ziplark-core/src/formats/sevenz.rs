@@ -282,7 +282,18 @@ fn open_normalized_reader<R: Read + io::Seek>(
     Ok(ArchiveReader::from_archive(archive, source, pw))
 }
 
+#[cfg(test)]
 pub fn extract(path: &Path, opts: &ExtractOptions, progress: ProgressFn) -> Result<ExtractReport> {
+    let selector = opts.selector().without_clutter();
+    extract_with_selector(path, opts, &selector, progress)
+}
+
+pub fn extract_with_selector(
+    path: &Path,
+    opts: &ExtractOptions,
+    selector: &crate::Selector,
+    progress: ProgressFn,
+) -> Result<ExtractReport> {
     let set = VolumeSet::inspect(path);
     let pos_reader = VolumeReader::try_positional(&set)?;
     let pw_obj = password(&opts.password);
@@ -303,7 +314,6 @@ pub fn extract(path: &Path, opts: &ExtractOptions, progress: ProgressFn) -> Resu
     reader.set_thread_count(threads);
     let encrypted = is_encrypted(reader.archive());
     let pw_set = has_password(&opts.password);
-    let selector = opts.selector();
     if encrypted
         && !pw_set
         && reader
@@ -326,7 +336,7 @@ pub fn extract(path: &Path, opts: &ExtractOptions, progress: ProgressFn) -> Resu
                 &pw_obj,
                 encrypted,
                 pw_set,
-                &selector,
+                selector,
                 opts,
                 threads,
                 progress,
@@ -371,7 +381,14 @@ pub fn extract(path: &Path, opts: &ExtractOptions, progress: ProgressFn) -> Resu
         let name = entry.name().to_string();
         if !selector.matches(&name) {
             if !entry.is_directory() {
-                std::io::copy(rd, &mut std::io::sink())?;
+                if let Err(io_err) = std::io::copy(rd, &mut std::io::sink()) {
+                    first_error = Some(if encrypted && pw_set {
+                        Error::BadPassword
+                    } else {
+                        Error::Io(io_err)
+                    });
+                    return Ok(false);
+                }
             }
             return Ok(true);
         }
@@ -775,7 +792,16 @@ fn try_extract_blocks_parallel(
                         let name = entry.name().to_string();
                         if entry.is_directory() || !selector.matches(&name) {
                             if !entry.is_directory() {
-                                io::copy(rd, &mut io::sink())?;
+                                if let Err(io_err) = io::copy(rd, &mut io::sink()) {
+                                    let err = if encrypted && pw_set {
+                                        Error::BadPassword
+                                    } else {
+                                        Error::Io(io_err)
+                                    };
+                                    errors_ref.record_primary(err, aborted_ref, cv_ref);
+                                    worker_failed = true;
+                                    return Ok(false);
+                                }
                             }
                             return Ok(true);
                         }
@@ -1595,6 +1621,94 @@ mod tests {
             "encrypted 7z body with plain header\n"
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn encrypted_solid_7z_skipping_first_clutter_entry_reports_bad_password() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        let clutter_src = dir.join(".DS_Store");
+        let real_src = dir.join("secret.txt");
+        let block2_clutter = dir.join("._extra");
+        let block2_real = dir.join("second.txt");
+        std::fs::write(&clutter_src, b"mac-finder-metadata-payload").unwrap();
+        std::fs::write(&real_src, b"actual solid encrypted payload\n").unwrap();
+        std::fs::write(&block2_clutter, b"appledouble-payload").unwrap();
+        std::fs::write(&block2_real, b"second solid block payload\n").unwrap();
+
+        let archive_path = dir.join("solid_clutter.7z");
+        let out = File::create(&archive_path).unwrap();
+        let mut writer = ArchiveWriter::new(out).unwrap();
+        writer.set_encrypt_header(false);
+        let mut copts = CreateOptions::new(Format::SevenZ);
+        copts.password = Some("s3cret".into());
+        writer.set_content_methods(content_methods(&copts));
+
+        // Block 1 (solid): clutter entry first, followed by a real file.
+        let entries1 = vec![
+            SevenZEntry::from_path(&clutter_src, ".DS_Store".to_string()),
+            SevenZEntry::from_path(&real_src, "secret.txt".to_string()),
+        ];
+        let readers1: Vec<SourceReader<File>> = vec![
+            SourceReader::from(File::open(&clutter_src).unwrap()),
+            SourceReader::from(File::open(&real_src).unwrap()),
+        ];
+        writer.push_archive_entries(entries1, readers1).unwrap();
+
+        // Block 2 (solid): enables the multi-block parallel extraction path too.
+        let entries2 = vec![
+            SevenZEntry::from_path(&block2_clutter, "._extra".to_string()),
+            SevenZEntry::from_path(&block2_real, "second.txt".to_string()),
+        ];
+        let readers2: Vec<SourceReader<File>> = vec![
+            SourceReader::from(File::open(&block2_clutter).unwrap()),
+            SourceReader::from(File::open(&block2_real).unwrap()),
+        ];
+        writer.push_archive_entries(entries2, readers2).unwrap();
+        writer.finish().unwrap();
+
+        // Sequential path with wrong password must report BadPassword (not Error::Io).
+        let dest_seq = dir.join("out_seq");
+        let mut bad_seq = ExtractOptions::new(&dest_seq);
+        bad_seq.password = Some("wrong".into());
+        let err_seq = crate::formats::with_worker_threads(1, || {
+            extract(&archive_path, &bad_seq, &mut |_| true)
+        })
+        .unwrap_err();
+        assert!(
+            matches!(err_seq, Error::BadPassword),
+            "expected BadPassword on sequential skip, got {err_seq:?}"
+        );
+
+        // Parallel path with wrong password must also report BadPassword (not Error::Io).
+        let dest_par = dir.join("out_par");
+        let mut bad_par = ExtractOptions::new(&dest_par);
+        bad_par.password = Some("wrong".into());
+        let err_par = crate::formats::with_worker_threads(2, || {
+            extract(&archive_path, &bad_par, &mut |_| true)
+        })
+        .unwrap_err();
+        assert!(
+            matches!(err_par, Error::BadPassword),
+            "expected BadPassword on parallel skip, got {err_par:?}"
+        );
+
+        // Correct password skips both clutter entries and extracts only real files.
+        let dest_ok = dir.join("out_ok");
+        let mut good = ExtractOptions::new(&dest_ok);
+        good.password = Some("s3cret".into());
+        let rep = extract(&archive_path, &good, &mut |_| true).unwrap();
+        assert_eq!(rep.files_written, 2);
+        assert!(!dest_ok.join(".DS_Store").exists());
+        assert!(!dest_ok.join("._extra").exists());
+        assert_eq!(
+            std::fs::read_to_string(dest_ok.join("secret.txt")).unwrap(),
+            "actual solid encrypted payload\n"
+        );
+        assert_eq!(
+            std::fs::read_to_string(dest_ok.join("second.txt")).unwrap(),
+            "second solid block payload\n"
+        );
     }
 
     fn write_7z_var_u64(out: &mut Vec<u8>, v: u64) {

@@ -152,6 +152,10 @@ pub struct ExtractOptions {
     pub overwrite: bool,
     /// Only extract entries matching one of these patterns
     /// (empty = everything). How a pattern is compared is `match_mode`.
+    ///
+    /// By default, [`extract`] skips OS metadata/clutter entries (`__MACOSX`,
+    /// `.DS_Store`, `._*`, `Thumbs.db`, `desktop.ini`) unless explicitly
+    /// targeted here.
     pub include: Vec<String>,
     /// How `include` patterns are matched. [`MatchMode::Auto`] is the
     /// forgiving substring/glob behaviour; [`MatchMode::Exact`] extracts
@@ -190,7 +194,10 @@ impl ExtractOptions {
         }
     }
 
-    /// The entry selector these options describe.
+    /// The raw entry selector described by `include` and `match_mode`.
+    ///
+    /// Note: [`extract`] layers default OS clutter exclusion on top unless a
+    /// pattern in `include` explicitly targets a clutter entry.
     pub fn selector(&self) -> Selector {
         Selector::new(&self.include, self.match_mode)
     }
@@ -514,9 +521,19 @@ pub fn publish_no_replace(_: &Path, _: &Path) -> io::Result<()> {
 }
 
 pub fn is_clutter(name: &str) -> bool {
-    matches!(name, "__MACOSX" | ".DS_Store")
+    name.eq_ignore_ascii_case("__MACOSX")
+        || name.eq_ignore_ascii_case(".DS_Store")
+        || name.starts_with("._")
         || name.eq_ignore_ascii_case("Thumbs.db")
         || name.eq_ignore_ascii_case("desktop.ini")
+}
+
+/// Return `true` if any component of an archive entry path is OS metadata/clutter
+/// (`__MACOSX`, `.DS_Store`, `._*`, `Thumbs.db`, `desktop.ini`).
+pub fn is_clutter_path(path: &str) -> bool {
+    path.split(['/', '\\'])
+        .filter(|seg| !seg.is_empty() && *seg != ".")
+        .any(is_clutter)
 }
 
 /// Atomically publish a completed item, retrying with a numbered sibling
@@ -614,19 +631,14 @@ pub fn extract_smart_with_cancel(
         return Err(Error::Cancelled);
     }
     let mut roots = Vec::new();
-    let mut extras = Vec::new();
     for entry in std::fs::read_dir(&out)? {
         let entry = entry?;
-        if is_clutter(&entry.file_name().to_string_lossy()) {
-            extras.push(entry.path());
-        } else {
-            roots.push(entry.path());
-            if roots.len() > 1 {
-                break;
-            }
+        roots.push(entry.path());
+        if roots.len() > 1 {
+            break;
         }
     }
-    if roots.is_empty() && extras.is_empty() {
+    if roots.is_empty() {
         if !report.failed.is_empty() {
             report.dest = base.to_owned();
             return Ok(report);
@@ -651,29 +663,7 @@ pub fn extract_smart_with_cancel(
             std::fs::create_dir_all(base)?;
             base
         };
-        let dest = publish_numbered(&root, &parent.join(root.file_name().unwrap()), cancel)?;
-        let mut moved = vec![(dest.clone(), root)];
-        let extras_parent = if hoist_into_parent { &dest } else { parent };
-        for item in extras {
-            let target = extras_parent.join(item.file_name().unwrap());
-            match publish_numbered(&item, &target, cancel) {
-                Ok(published) => moved.push((published, item)),
-                Err(err) => {
-                    for (dst_path, src_path) in moved.into_iter().rev() {
-                        if let Err(rollback) = publish_no_replace(&dst_path, &src_path) {
-                            let msg = format!("{err}. {}: {rollback}", dst_path.display());
-                            return Err(if err.is_cancelled() {
-                                Error::CancelledWithCleanup(msg)
-                            } else {
-                                Error::other(msg)
-                            });
-                        }
-                    }
-                    return Err(err);
-                }
-            }
-        }
-        report.dest = dest;
+        report.dest = publish_numbered(&root, &parent.join(root.file_name().unwrap()), cancel)?;
     }
     Ok(report)
 }
@@ -700,11 +690,11 @@ pub fn single_top_level_item(entries: &[ArchiveEntry]) -> Option<String> {
     for e in entries {
         let p = e.path.replace('\\', "/");
         let p = p.trim_start_matches("./").trim_matches('/');
-        if p.is_empty() {
+        if p.is_empty() || is_clutter_path(p) {
             continue;
         }
         let first = p.split('/').next().unwrap_or("");
-        if first.is_empty() || is_clutter(first) {
+        if first.is_empty() {
             continue;
         }
         roots.insert(first.to_string());
@@ -744,7 +734,7 @@ pub fn smart_dest(
             let root_is_dir = entries.iter().any(|e| {
                 let p = e.path.replace('\\', "/");
                 let p = p.trim_start_matches("./").trim_matches('/');
-                e.is_dir || p.contains('/')
+                !p.is_empty() && !is_clutter_path(p) && (e.is_dir || p.contains('/'))
             });
             if root_is_dir && dest_name == Some(root.as_str()) {
                 if let Some(parent) = base_dest.parent() {
@@ -814,7 +804,7 @@ pub fn smart_extract_plan(
         let root_is_dir = entries.iter().any(|e| {
             let p = e.path.replace('\\', "/");
             let p = p.trim_start_matches("./").trim_matches('/');
-            e.is_dir || p.contains('/')
+            !p.is_empty() && !is_clutter_path(p) && (e.is_dir || p.contains('/'))
         });
         if root_is_dir && dest_name == Some(root.as_str()) {
             if let Some(parent) = base_dest.parent() {
@@ -889,16 +879,7 @@ pub fn finalize_smart_extract(plan: &SmartExtractPlan, report: &mut ExtractRepor
             unique_sibling_file(desired_final.clone())
         };
         if publish_no_replace(&inner_path, &final_dest).is_ok() {
-            if let (Some(parent), Ok(rest)) = (final_dest.parent(), std::fs::read_dir(&plan.dest)) {
-                for entry in rest.flatten() {
-                    let _ = publish_numbered(
-                        &entry.path(),
-                        &parent.join(entry.file_name()),
-                        &AtomicBool::new(false),
-                    );
-                }
-            }
-            let _ = std::fs::remove_dir(&plan.dest);
+            let _ = std::fs::remove_dir_all(&plan.dest);
             report.dest = final_dest;
         }
     }
@@ -1031,38 +1012,62 @@ pub fn read_entry(
 }
 
 /// Extract an archive to `opts.dest` (or a smart subfolder if `opts.smart` is set).
+///
+/// OS metadata/clutter entries (`__MACOSX`, `.DS_Store`, `._*`, `Thumbs.db`,
+/// `desktop.ini`) are skipped by default unless explicitly named in `opts.include`.
 pub fn extract(
     path: impl AsRef<Path>,
     opts: &ExtractOptions,
     progress: Option<ProgressFn<'_>>,
 ) -> Result<ExtractReport> {
-    let path = path.as_ref();
+    extract_with_clutter_policy(path.as_ref(), opts, progress, true)
+}
+
+fn extract_with_clutter_policy(
+    path: &Path,
+    opts: &ExtractOptions,
+    progress: Option<ProgressFn<'_>>,
+    exclude_clutter: bool,
+) -> Result<ExtractReport> {
     let fmt = detect(path).ok_or_else(|| Error::UnsupportedFormat(Some(path.to_path_buf())))?;
 
-    if opts.smart && opts.include.is_empty() {
+    if opts.smart && opts.include.is_empty() && exclude_clutter {
         return extract_smart_with_cancel(path, opts, progress, &AtomicBool::new(false));
     }
 
+    let selector = if exclude_clutter {
+        opts.selector().without_clutter()
+    } else {
+        opts.selector()
+    };
     let mut local = noop_progress;
     let progress: ProgressFn = progress.unwrap_or(&mut local);
     match fmt {
-        Format::Zip => formats::zip::extract(path, opts, progress),
-        Format::SevenZ => formats::sevenz::extract(path, opts, progress),
-        Format::Rar => formats::rar::extract(path, opts, progress),
+        Format::Zip => formats::zip::extract_with_selector(path, opts, &selector, progress),
+        Format::SevenZ => formats::sevenz::extract_with_selector(path, opts, &selector, progress),
+        Format::Rar => formats::rar::extract_with_selector(path, opts, &selector, progress),
         Format::Tar
         | Format::TarGz
         | Format::TarBz2
         | Format::TarXz
         | Format::TarZst
-        | Format::TarLz4 => formats::tar::extract(path, fmt, opts, progress),
+        | Format::TarLz4 => {
+            formats::tar::extract_with_selector(path, fmt, opts, &selector, progress)
+        }
         Format::Gz | Format::Bz2 | Format::Xz | Format::Zst | Format::Lz4 => {
             formats::stream::extract(path, fmt, opts, progress)
         }
-        Format::Iso => formats::iso::extract(path, opts, progress),
-        Format::Ar | Format::Deb => formats::ar::extract(path, fmt, opts, progress),
-        Format::Cpio | Format::Rpm => formats::cpio::extract(path, fmt, opts, progress),
-        Format::Cab => formats::cab::extract(path, opts, progress),
-        Format::Xar | Format::Pkg => formats::xar::extract(path, fmt, opts, progress),
+        Format::Iso => formats::iso::extract_with_selector(path, opts, &selector, progress),
+        Format::Ar | Format::Deb => {
+            formats::ar::extract_with_selector(path, fmt, opts, &selector, progress)
+        }
+        Format::Cpio | Format::Rpm => {
+            formats::cpio::extract_with_selector(path, fmt, opts, &selector, progress)
+        }
+        Format::Cab => formats::cab::extract_with_selector(path, opts, &selector, progress),
+        Format::Xar | Format::Pkg => {
+            formats::xar::extract_with_selector(path, fmt, opts, &selector, progress)
+        }
     }
 }
 
@@ -1297,7 +1302,7 @@ fn unpack_stage(
     let mut opts = ExtractOptions::new(stage.path());
     opts.overwrite = true;
     opts.password = password;
-    extract(archive, &opts, progress)?;
+    extract_with_clutter_policy(archive, &opts, progress, false)?;
     Ok(stage)
 }
 
