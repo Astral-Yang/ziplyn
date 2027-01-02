@@ -23,8 +23,10 @@ use crate::formats::is_symlink_or_reparse;
 use crate::model::{ExtractReport, Format};
 use crate::volumes::{archive_volume_files, VolumeSet};
 use crate::{
-    extract, extract_smart_with_cancel, publish_no_replace, ExtractLimits, ExtractOptions,
-    ProgressFn,
+    extract, extract_smart_with_cancel, extract_smart_with_conflict_tracked,
+    merge_overwrite_tracked, publish_no_replace, publish_numbered, ExtractConflictAction,
+    ExtractConflictPolicy, ExtractLimits, ExtractOptions, ProgressFn, SmartConflictInfo,
+    SmartExtractOutcome,
 };
 use std::collections::{HashSet, VecDeque};
 use std::fs;
@@ -294,120 +296,20 @@ fn discover_nested_candidates(files: &[PathBuf]) -> Vec<(PathBuf, Vec<PathBuf>)>
     candidates
 }
 
-fn move_stage_into_dest(
-    src: &Path,
-    dst: &Path,
-    overwrite: bool,
-    keep_broken: bool,
-    report: &mut ExtractReport,
-    produced: &mut Vec<PathBuf>,
-    cancel: &AtomicBool,
-) -> Result<()> {
-    if cancel.load(Ordering::Relaxed) {
-        return Err(Error::Cancelled);
-    }
-    let meta = fs::symlink_metadata(src)?;
-    if meta.is_dir() && !is_symlink_or_reparse(&meta) {
-        fs::create_dir_all(dst)?;
-        let mut entries: Vec<_> = fs::read_dir(src)?.collect::<std::io::Result<Vec<_>>>()?;
-        entries.sort_by_key(|e| e.file_name());
-        for entry in entries {
-            let child_src = entry.path();
-            let child_dst = dst.join(entry.file_name());
-            move_stage_into_dest(
-                &child_src,
-                &child_dst,
-                overwrite,
-                keep_broken,
-                report,
-                produced,
-                cancel,
-            )?;
-        }
-        let _ = fs::remove_dir(src);
-        return Ok(());
-    }
-
-    if let Some(parent) = dst.parent() {
-        fs::create_dir_all(parent)?;
-    }
-
-    match publish_no_replace(src, dst) {
-        Ok(()) => {
-            if !is_symlink_or_reparse(&meta) && meta.is_file() {
-                produced.push(dst.to_path_buf());
-            }
-            Ok(())
-        }
-        Err(err)
-            if err.kind() == std::io::ErrorKind::AlreadyExists
-                || dst.symlink_metadata().is_ok() =>
-        {
-            if !overwrite {
-                let msg = format!("{} already exists", dst.display());
-                if keep_broken {
-                    report.failed.push(msg);
-                    return Ok(());
-                }
-                return Err(Error::AlreadyExists {
-                    path: dst.to_owned(),
-                    hint: false,
-                });
-            }
-            if let Ok(existing_md) = fs::symlink_metadata(dst) {
-                if existing_md.is_dir() && !is_symlink_or_reparse(&existing_md) {
-                    fs::remove_dir_all(dst)?;
-                } else {
-                    fs::remove_file(dst)?;
-                }
-            }
-            publish_no_replace(src, dst)?;
-            if !is_symlink_or_reparse(&meta) && meta.is_file() {
-                produced.push(dst.to_path_buf());
-            }
-            Ok(())
-        }
-        Err(err) => Err(err.into()),
-    }
-}
-
-/// Pre-check every staged destination path before moving anything when
-/// `!overwrite && !keep_broken`, preventing partial writes into `dest`.
-fn preflight_stage_conflicts(src: &Path, dst: &Path) -> Result<()> {
-    let meta = fs::symlink_metadata(src)?;
-    if meta.is_dir() && !is_symlink_or_reparse(&meta) {
-        if let Ok(dst_md) = fs::symlink_metadata(dst) {
-            if !dst_md.is_dir() || is_symlink_or_reparse(&dst_md) {
-                return Err(Error::AlreadyExists {
-                    path: dst.to_owned(),
-                    hint: false,
-                });
-            }
-            let mut entries: Vec<_> = fs::read_dir(src)?.collect::<std::io::Result<Vec<_>>>()?;
-            entries.sort_by_key(|e| e.file_name());
-            for entry in entries {
-                preflight_stage_conflicts(&entry.path(), &dst.join(entry.file_name()))?;
-            }
-        }
-        return Ok(());
-    }
-    if fs::symlink_metadata(dst).is_ok() {
-        return Err(Error::AlreadyExists {
-            path: dst.to_owned(),
-            hint: false,
-        });
-    }
-    Ok(())
-}
-
 /// Extract the outer archive (layer 0) while returning the EXACT list of
 /// regular non-symlink files written by this extraction.
-fn extract_layer0_tracked(
+#[allow(clippy::too_many_arguments)]
+fn extract_layer0_tracked_with_conflict<F>(
     path: &Path,
     opts: &ExtractOptions,
     progress: Option<ProgressFn<'_>>,
     cancel: &AtomicBool,
-) -> Result<(ExtractReport, Vec<PathBuf>)> {
+    conflict: ExtractConflictPolicy,
+    mut on_conflict: F,
+) -> Result<(SmartExtractOutcome, Vec<PathBuf>)>
+where
+    F: FnMut(&SmartConflictInfo) -> Result<ExtractConflictAction>,
+{
     if cancel.load(Ordering::Relaxed) {
         return Err(Error::Cancelled);
     }
@@ -415,16 +317,28 @@ fn extract_layer0_tracked(
     detect(path).ok_or_else(|| Error::UnsupportedFormat(Some(path.to_owned())))?;
 
     if opts.smart {
-        let report = extract_smart_with_cancel(path, opts, progress, cancel)?;
-        // When `keep_broken = true` and the outer archive yielded zero files,
-        // `extract_smart_with_cancel` falls back `report.dest` to `base` without
-        // publishing anything. Never scan `base` for nested archives!
-        if report.files_written == 0 {
-            return Ok((report, Vec::new()));
+        let (outcome, produced) = extract_smart_with_conflict_tracked(
+            path,
+            opts,
+            progress,
+            cancel,
+            conflict,
+            on_conflict,
+            true,
+        )?;
+        match outcome {
+            SmartExtractOutcome::Skipped(p) => {
+                return Ok((SmartExtractOutcome::Skipped(p), Vec::new()));
+            }
+            SmartExtractOutcome::Extracted(report) => {
+                // When `keep_broken = true` and the outer archive yielded zero files,
+                // never scan `base` for nested archives!
+                if report.files_written == 0 {
+                    return Ok((SmartExtractOutcome::Extracted(report), Vec::new()));
+                }
+                return Ok((SmartExtractOutcome::Extracted(report), produced));
+            }
         }
-        let mut produced = Vec::new();
-        collect_regular_files(&report.dest, &mut produced);
-        return Ok((report, produced));
     }
 
     let base = if opts.dest.as_os_str().is_empty() {
@@ -433,6 +347,73 @@ fn extract_layer0_tracked(
         &opts.dest
     };
     let existed = base.try_exists()?;
+    let mut decided: Option<ExtractConflictPolicy> = match conflict {
+        ExtractConflictPolicy::Ask => None,
+        other => Some(other),
+    };
+
+    // Pre-flight check for non-smart extraction when destination already exists.
+    if existed
+        && !opts.keep_broken
+        && opts.include.is_empty()
+        && matches!(
+            conflict,
+            ExtractConflictPolicy::Ask | ExtractConflictPolicy::Skip
+        )
+    {
+        if let Ok(info) = crate::list(
+            path,
+            &crate::ListOptions {
+                password: opts.password.clone(),
+                encoding: opts.encoding.clone(),
+            },
+        ) {
+            if !info.attributes.encrypted_headers {
+                let mut seen_tops = HashSet::new();
+                for e in &info.entries {
+                    let p = e.path.replace('\\', "/");
+                    let p = p.trim_start_matches("./").trim_matches('/');
+                    if p.is_empty() || crate::is_clutter_path(p) {
+                        continue;
+                    }
+                    let top = p.split('/').next().unwrap_or("");
+                    if top.is_empty() || !seen_tops.insert(top.to_string()) {
+                        continue;
+                    }
+                    let target = base.join(top);
+                    if let Ok(md) = target.symlink_metadata() {
+                        let action = match decided {
+                            Some(ExtractConflictPolicy::Overwrite) => {
+                                ExtractConflictAction::Overwrite
+                            }
+                            Some(ExtractConflictPolicy::Skip) => ExtractConflictAction::Skip,
+                            Some(ExtractConflictPolicy::Rename) => ExtractConflictAction::Rename,
+                            Some(ExtractConflictPolicy::Ask) | None => {
+                                on_conflict(&SmartConflictInfo {
+                                    path: target.clone(),
+                                    is_dir: md.is_dir(),
+                                })?
+                            }
+                        };
+                        match action {
+                            ExtractConflictAction::Skip => {
+                                return Ok((SmartExtractOutcome::Skipped(target), Vec::new()));
+                            }
+                            ExtractConflictAction::Cancel => return Err(Error::Cancelled),
+                            ExtractConflictAction::Overwrite => {
+                                decided = Some(ExtractConflictPolicy::Overwrite);
+                            }
+                            ExtractConflictAction::Rename => {
+                                decided = Some(ExtractConflictPolicy::Rename);
+                            }
+                        }
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
     let staging_parent = if existed {
         base
     } else {
@@ -471,28 +452,103 @@ fn extract_layer0_tracked(
         // files newly moved from `stage`. Pre-existing files are never tracked.
         let mut entries: Vec<_> = fs::read_dir(&out)?.collect::<std::io::Result<Vec<_>>>()?;
         entries.sort_by_key(|e| e.file_name());
-        if !opts.overwrite && !opts.keep_broken {
+        let mut effective = decided;
+        if effective.is_none() && !opts.keep_broken {
             for entry in &entries {
-                preflight_stage_conflicts(&entry.path(), &base.join(entry.file_name()))?;
+                let target = base.join(entry.file_name());
+                if let Ok(md) = target.symlink_metadata() {
+                    let action = on_conflict(&SmartConflictInfo {
+                        path: target.clone(),
+                        is_dir: md.is_dir(),
+                    })?;
+                    match action {
+                        ExtractConflictAction::Skip => {
+                            return Ok((SmartExtractOutcome::Skipped(target), Vec::new()));
+                        }
+                        ExtractConflictAction::Cancel => return Err(Error::Cancelled),
+                        ExtractConflictAction::Overwrite => {
+                            effective = Some(ExtractConflictPolicy::Overwrite);
+                        }
+                        ExtractConflictAction::Rename => {
+                            effective = Some(ExtractConflictPolicy::Rename);
+                        }
+                    }
+                    break;
+                }
             }
         }
-        for entry in entries {
-            let child_src = entry.path();
-            let child_dst = base.join(entry.file_name());
-            move_stage_into_dest(
-                &child_src,
-                &child_dst,
-                opts.overwrite,
-                opts.keep_broken,
-                &mut report,
-                &mut produced,
-                cancel,
-            )?;
+        let fallback_policy = if opts.overwrite {
+            ExtractConflictPolicy::Overwrite
+        } else {
+            ExtractConflictPolicy::Skip
+        };
+        match effective.unwrap_or(fallback_policy) {
+            ExtractConflictPolicy::Skip | ExtractConflictPolicy::Ask
+                if effective.is_none() && opts.keep_broken && !opts.overwrite =>
+            {
+                for entry in entries {
+                    let target = base.join(entry.file_name());
+                    if target.symlink_metadata().is_ok() {
+                        report
+                            .failed
+                            .push(format!("{} already exists", target.display()));
+                        continue;
+                    }
+                    match publish_no_replace(&entry.path(), &target) {
+                        Ok(()) => collect_regular_files(&target, &mut produced),
+                        Err(e)
+                            if e.kind() == std::io::ErrorKind::AlreadyExists
+                                || target.symlink_metadata().is_ok() =>
+                        {
+                            report
+                                .failed
+                                .push(format!("{} already exists", target.display()));
+                        }
+                        Err(e) => return Err(e.into()),
+                    }
+                }
+            }
+            ExtractConflictPolicy::Skip | ExtractConflictPolicy::Ask => {
+                if let Some(first) = entries
+                    .iter()
+                    .find(|e| base.join(e.file_name()).symlink_metadata().is_ok())
+                {
+                    return Ok((
+                        SmartExtractOutcome::Skipped(base.join(first.file_name())),
+                        Vec::new(),
+                    ));
+                }
+                for entry in entries {
+                    merge_overwrite_tracked(
+                        &entry.path(),
+                        &base.join(entry.file_name()),
+                        cancel,
+                        Some(&mut produced),
+                    )?;
+                }
+            }
+            ExtractConflictPolicy::Rename => {
+                for entry in entries {
+                    let dst =
+                        publish_numbered(&entry.path(), &base.join(entry.file_name()), cancel)?;
+                    collect_regular_files(&dst, &mut produced);
+                }
+            }
+            ExtractConflictPolicy::Overwrite => {
+                for entry in entries {
+                    merge_overwrite_tracked(
+                        &entry.path(),
+                        &base.join(entry.file_name()),
+                        cancel,
+                        Some(&mut produced),
+                    )?;
+                }
+            }
         }
         report.dest = base.to_path_buf();
     }
 
-    Ok((report, produced))
+    Ok((SmartExtractOutcome::Extracted(report), produced))
 }
 
 /// Extract `path` and recursively unpack any newly produced nested pure archives
@@ -508,18 +564,70 @@ pub fn extract_recursive_with_cancel(
     cancel: &AtomicBool,
     on_password: Option<NestedPasswordFn<'_>>,
 ) -> Result<ExtractReport> {
+    let policy = if opts.smart && !opts.overwrite {
+        ExtractConflictPolicy::Rename
+    } else if opts.overwrite {
+        ExtractConflictPolicy::Overwrite
+    } else {
+        ExtractConflictPolicy::Ask
+    };
+    let outcome = extract_recursive_with_conflict(
+        path,
+        opts,
+        recursive,
+        progress,
+        cancel,
+        on_password,
+        policy,
+        |info| {
+            Err(Error::AlreadyExists {
+                path: info.path.clone(),
+                hint: false,
+            })
+        },
+    )?;
+    match outcome {
+        SmartExtractOutcome::Extracted(report) => Ok(report),
+        SmartExtractOutcome::Skipped(path) => Err(Error::AlreadyExists { path, hint: false }),
+    }
+}
+
+/// Extract `path` with explicit conflict handling and recursively unpack any
+/// newly produced nested pure archives up to `recursive.max_depth` layers.
+///
+/// When layer 0 is skipped ([`SmartExtractOutcome::Skipped`]), returns
+/// immediately without scanning existing files in the destination directory.
+#[allow(clippy::too_many_arguments)]
+pub fn extract_recursive_with_conflict<F>(
+    path: &Path,
+    opts: &ExtractOptions,
+    recursive: &RecursiveOptions,
+    progress: Option<ProgressFn<'_>>,
+    cancel: &AtomicBool,
+    on_password: Option<NestedPasswordFn<'_>>,
+    conflict: ExtractConflictPolicy,
+    on_conflict: F,
+) -> Result<SmartExtractOutcome>
+where
+    F: FnMut(&SmartConflictInfo) -> Result<ExtractConflictAction>,
+{
     if cancel.load(Ordering::Relaxed) {
         return Err(Error::Cancelled);
     }
 
     // Selective/partial extraction never auto-expands nested archives.
     if !opts.include.is_empty() {
-        return extract(path, opts, progress);
+        return extract(path, opts, progress).map(SmartExtractOutcome::Extracted);
     }
 
-    let (mut report, produced) = extract_layer0_tracked(path, opts, progress, cancel)?;
+    let (outcome, produced) =
+        extract_layer0_tracked_with_conflict(path, opts, progress, cancel, conflict, on_conflict)?;
+    let mut report = match outcome {
+        SmartExtractOutcome::Skipped(p) => return Ok(SmartExtractOutcome::Skipped(p)),
+        SmartExtractOutcome::Extracted(r) => r,
+    };
     if recursive.max_depth == 0 {
-        return Ok(report);
+        return Ok(SmartExtractOutcome::Extracted(report));
     }
 
     let mut remaining = opts.limits;
@@ -549,7 +657,7 @@ pub fn extract_recursive_with_cancel(
         on_password,
     )?;
 
-    Ok(report)
+    Ok(SmartExtractOutcome::Extracted(report))
 }
 
 /// Run the BFS nested-archive extraction loop starting from an already-extracted

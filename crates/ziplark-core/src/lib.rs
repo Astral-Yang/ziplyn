@@ -43,7 +43,8 @@ pub use model::{
     HashAlgorithm, HashReport, Progress, RemoveReport, RenameReport, TestReport,
 };
 pub use recursive::{
-    extract_recursive_from_produced, extract_recursive_with_cancel, is_recursive_archive_candidate,
+    extract_recursive_from_produced, extract_recursive_with_cancel,
+    extract_recursive_with_conflict, is_recursive_archive_candidate,
     is_recursive_archive_extension, NestedPasswordDecision, NestedPasswordFn,
     NestedPasswordRequest, RecursiveOptions, MAX_RECURSIVE_DEPTH,
 };
@@ -580,20 +581,324 @@ fn numbered_path(path: &Path, is_dir: bool, n: usize) -> PathBuf {
     path.with_file_name(name)
 }
 
-/// Extract a whole archive into a private directory on the target volume.
-/// Use actual sanitized names to decide what to publish. Filters bypass Smart.
-pub fn extract_smart_with_cancel(
+/// Policy deciding how extraction handles an existing destination path.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub enum ExtractConflictPolicy {
+    /// Ask the caller via an `on_conflict` callback before extracting/publishing.
+    Ask,
+    /// Overwrite colliding files; for directories, merge and overwrite colliding
+    /// child files while preserving unrelated existing files.
+    Overwrite,
+    /// Skip extraction without creating staging directories or decompressing bytes.
+    Skip,
+    /// Publish alongside the existing item using a numbered sibling (`name (2)`).
+    #[default]
+    Rename,
+}
+
+/// Decision returned by a conflict callback during extraction.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ExtractConflictAction {
+    Overwrite,
+    Skip,
+    Rename,
+    Cancel,
+}
+
+/// Information about a destination path conflict detected before or during publishing.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SmartConflictInfo {
+    pub path: PathBuf,
+    pub is_dir: bool,
+}
+
+/// Outcome of a conflict-aware extraction.
+#[derive(Debug, Clone)]
+pub enum SmartExtractOutcome {
+    Extracted(ExtractReport),
+    Skipped(PathBuf),
+}
+
+fn replace_file_item(src: &Path, dst: &Path) -> io::Result<()> {
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::Storage::FileSystem::{MoveFileExW, MOVEFILE_REPLACE_EXISTING};
+        let src_w = long_path_wide(src);
+        let dst_w = long_path_wide(dst);
+        if unsafe { MoveFileExW(src_w.as_ptr(), dst_w.as_ptr(), MOVEFILE_REPLACE_EXISTING) } == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(())
+    }
+    #[cfg(not(windows))]
+    {
+        std::fs::rename(src, dst)
+    }
+}
+
+fn collect_regular_files_for_merge(path: &Path, out: &mut Vec<PathBuf>) {
+    let Ok(md) = std::fs::symlink_metadata(path) else {
+        return;
+    };
+    if formats::is_symlink_or_reparse(&md) {
+        return;
+    }
+    if md.is_file() {
+        out.push(path.to_path_buf());
+    } else if md.is_dir() {
+        if let Ok(rd) = std::fs::read_dir(path) {
+            let mut entries: Vec<PathBuf> = rd.flatten().map(|e| e.path()).collect();
+            entries.sort();
+            for p in entries {
+                collect_regular_files_for_merge(&p, out);
+            }
+        }
+    }
+}
+
+/// Recursively merge `src` into `dst`, overwriting colliding files while
+/// preserving unrelated existing files inside `dst`. Never calls
+/// `remove_dir_all` on `dst`.
+pub fn merge_overwrite(src: &Path, dst: &Path, cancel: &AtomicBool) -> Result<()> {
+    merge_overwrite_tracked(src, dst, cancel, None)
+}
+
+/// Same as [`merge_overwrite`], additionally recording every newly written or
+/// replaced regular file into `produced` (never pre-existing unrelated files).
+pub fn merge_overwrite_collect(
+    src: &Path,
+    dst: &Path,
+    cancel: &AtomicBool,
+    produced: &mut Vec<PathBuf>,
+) -> Result<()> {
+    merge_overwrite_tracked(src, dst, cancel, Some(produced))
+}
+
+pub(crate) fn merge_overwrite_tracked(
+    src: &Path,
+    dst: &Path,
+    cancel: &AtomicBool,
+    mut produced: Option<&mut Vec<PathBuf>>,
+) -> Result<()> {
+    if cancel.load(Ordering::Relaxed) {
+        return Err(Error::Cancelled);
+    }
+    let src_md = std::fs::symlink_metadata(src)?;
+    let dst_md = match dst.symlink_metadata() {
+        Ok(md) => md,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+            publish_no_replace(src, dst)?;
+            if let Some(out) = produced.as_deref_mut() {
+                collect_regular_files_for_merge(dst, out);
+            }
+            return Ok(());
+        }
+        Err(e) => return Err(e.into()),
+    };
+
+    let src_is_real_dir = src_md.is_dir() && !formats::is_symlink_or_reparse(&src_md);
+    let dst_is_real_dir = dst_md.is_dir() && !formats::is_symlink_or_reparse(&dst_md);
+
+    match (src_is_real_dir, dst_is_real_dir) {
+        (true, true) => {
+            for entry in std::fs::read_dir(src)? {
+                let entry = entry?;
+                merge_overwrite_tracked(
+                    &entry.path(),
+                    &dst.join(entry.file_name()),
+                    cancel,
+                    produced.as_deref_mut(),
+                )?;
+            }
+            let _ = std::fs::remove_dir(src);
+            Ok(())
+        }
+        (false, false) => {
+            replace_file_item(src, dst)?;
+            if !formats::is_symlink_or_reparse(&src_md) && src_md.is_file() {
+                if let Some(out) = produced.as_deref_mut() {
+                    out.push(dst.to_path_buf());
+                }
+            }
+            Ok(())
+        }
+        (true, false) => {
+            std::fs::remove_file(dst)?;
+            publish_no_replace(src, dst)?;
+            if let Some(out) = produced.as_deref_mut() {
+                collect_regular_files_for_merge(dst, out);
+            }
+            Ok(())
+        }
+        (false, true) => {
+            let is_empty = std::fs::read_dir(dst)?.next().is_none();
+            if !is_empty {
+                return Err(Error::other(format!(
+                    "Cannot replace non-empty directory '{}' with a file",
+                    dst.display()
+                )));
+            }
+            std::fs::remove_dir(dst)?;
+            publish_no_replace(src, dst)?;
+            if !formats::is_symlink_or_reparse(&src_md) && src_md.is_file() {
+                if let Some(out) = produced.as_deref_mut() {
+                    out.push(dst.to_path_buf());
+                }
+            }
+            Ok(())
+        }
+    }
+}
+
+/// Lightweight pre-flight check predicting whether a smart extraction of `path`
+/// will collide with an existing top-level path in `opts.dest`.
+///
+/// Ignores OS metadata/clutter entries (`__MACOSX`, `.DS_Store`, `._*`,
+/// `Thumbs.db`, `desktop.ini`). Returns `Ok(None)` when `opts.include` is
+/// non-empty, when headers are encrypted, when `list()` fails, or when no
+/// existing target collides.
+pub fn predict_smart_target(
+    path: &Path,
+    opts: &ExtractOptions,
+) -> Result<Option<SmartConflictInfo>> {
+    if !opts.include.is_empty() {
+        return Ok(None);
+    }
+    let list_opts = ListOptions {
+        password: opts.password.clone(),
+        encoding: opts.encoding.clone(),
+    };
+    let Ok(info) = list(path, &list_opts) else {
+        return Ok(None);
+    };
+    if info.attributes.encrypted_headers {
+        return Ok(None);
+    }
+    let has_content = info.entries.iter().any(|e| {
+        let p = e.path.replace('\\', "/");
+        let p = p.trim_start_matches("./").trim_matches('/');
+        !p.is_empty() && !is_clutter_path(p)
+    });
+    if !has_content {
+        return Ok(None);
+    }
+
+    let base = if opts.dest.as_os_str().is_empty() {
+        Path::new(".")
+    } else {
+        &opts.dest
+    };
+    let existed = base.try_exists().unwrap_or(false);
+    let stem = smart_stem(path);
+
+    let target = match single_top_level_item(&info.entries) {
+        None => {
+            if !existed && base.file_name().is_some_and(|name| name == stem.as_str()) {
+                return Ok(None);
+            }
+            base.join(stem)
+        }
+        Some(root) => {
+            let root_is_dir = info.entries.iter().any(|e| {
+                let p = e.path.replace('\\', "/");
+                let p = p.trim_start_matches("./").trim_matches('/');
+                !p.is_empty() && !is_clutter_path(p) && (e.is_dir || p.contains('/'))
+            });
+            if !existed && root_is_dir && base.file_name().is_some_and(|name| name == root.as_str())
+            {
+                return Ok(None);
+            }
+            base.join(root)
+        }
+    };
+
+    match target.symlink_metadata() {
+        Ok(md) => Ok(Some(SmartConflictInfo {
+            path: target,
+            is_dir: md.is_dir(),
+        })),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e.into()),
+    }
+}
+
+/// Extract a whole archive with smart anti-tarbomb layout and conflict handling.
+///
+/// Runs [`predict_smart_target`] before staging or decompressing when
+/// `conflict` is [`ExtractConflictPolicy::Ask`] or
+/// [`ExtractConflictPolicy::Skip`], so choosing `Skip` performs zero
+/// decompression, creates no temporary directory, and never calls `progress`.
+/// If a conflict only becomes visible after staging (e.g. encrypted headers,
+/// sanitized filenames, case-insensitive collisions, or TOCTOU races),
+/// `on_conflict` is consulted once before publishing.
+pub fn extract_smart_with_conflict<F>(
     path: &Path,
     opts: &ExtractOptions,
     progress: Option<ProgressFn<'_>>,
     cancel: &AtomicBool,
-) -> Result<ExtractReport> {
+    conflict: ExtractConflictPolicy,
+    on_conflict: F,
+) -> Result<SmartExtractOutcome>
+where
+    F: FnMut(&SmartConflictInfo) -> Result<ExtractConflictAction>,
+{
+    extract_smart_with_conflict_tracked(path, opts, progress, cancel, conflict, on_conflict, false)
+        .map(|(outcome, _)| outcome)
+}
+
+pub(crate) fn extract_smart_with_conflict_tracked<F>(
+    path: &Path,
+    opts: &ExtractOptions,
+    progress: Option<ProgressFn<'_>>,
+    cancel: &AtomicBool,
+    conflict: ExtractConflictPolicy,
+    mut on_conflict: F,
+    track_produced: bool,
+) -> Result<(SmartExtractOutcome, Vec<PathBuf>)>
+where
+    F: FnMut(&SmartConflictInfo) -> Result<ExtractConflictAction>,
+{
     if cancel.load(Ordering::Relaxed) {
         return Err(Error::Cancelled);
     }
     if !opts.include.is_empty() {
-        return extract(path, opts, progress);
+        let report = extract(path, opts, progress)?;
+        return Ok((SmartExtractOutcome::Extracted(report), Vec::new()));
     }
+
+    let mut decided: Option<ExtractConflictPolicy> = match conflict {
+        ExtractConflictPolicy::Ask => None,
+        other => Some(other),
+    };
+
+    if matches!(
+        conflict,
+        ExtractConflictPolicy::Ask | ExtractConflictPolicy::Skip
+    ) {
+        if let Some(info) = predict_smart_target(path, opts)? {
+            let action = match decided {
+                Some(ExtractConflictPolicy::Overwrite) => ExtractConflictAction::Overwrite,
+                Some(ExtractConflictPolicy::Skip) => ExtractConflictAction::Skip,
+                Some(ExtractConflictPolicy::Rename) => ExtractConflictAction::Rename,
+                Some(ExtractConflictPolicy::Ask) | None => on_conflict(&info)?,
+            };
+            match action {
+                ExtractConflictAction::Skip => {
+                    return Ok((SmartExtractOutcome::Skipped(info.path), Vec::new()));
+                }
+                ExtractConflictAction::Cancel => {
+                    return Err(Error::Cancelled);
+                }
+                ExtractConflictAction::Overwrite => {
+                    decided = Some(ExtractConflictPolicy::Overwrite);
+                }
+                ExtractConflictAction::Rename => {
+                    decided = Some(ExtractConflictPolicy::Rename);
+                }
+            }
+        }
+    }
+
     let base = if opts.dest.as_os_str().is_empty() {
         Path::new(".")
     } else {
@@ -641,19 +946,19 @@ pub fn extract_smart_with_cancel(
     if roots.is_empty() {
         if !report.failed.is_empty() {
             report.dest = base.to_owned();
-            return Ok(report);
+            return Ok((SmartExtractOutcome::Extracted(report), Vec::new()));
         }
         return Err(Error::other("No extractable content"));
     }
     let stem = smart_stem(path);
-    if roots.len() != 1 {
+    let (source, target) = if roots.len() != 1 {
         let target = if !existed && base.file_name().is_some_and(|name| name == stem.as_str()) {
             base.to_owned()
         } else {
             std::fs::create_dir_all(base)?;
             base.join(stem)
         };
-        report.dest = publish_numbered(&out, &target, cancel)?;
+        (out, target)
     } else {
         let root = roots.pop().unwrap();
         let hoist_into_parent = !existed && root.is_dir() && root.file_name() == base.file_name();
@@ -663,9 +968,97 @@ pub fn extract_smart_with_cancel(
             std::fs::create_dir_all(base)?;
             base
         };
-        report.dest = publish_numbered(&root, &parent.join(root.file_name().unwrap()), cancel)?;
+        let target = parent.join(root.file_name().unwrap());
+        (root, target)
+    };
+
+    let mut produced = Vec::new();
+    let resolve_and_publish = |decided: &mut Option<ExtractConflictPolicy>,
+                               on_conflict: &mut F,
+                               produced: &mut Vec<PathBuf>|
+     -> Result<Option<PathBuf>> {
+        let existing_md = target.symlink_metadata()?;
+        let action = match *decided {
+            Some(ExtractConflictPolicy::Overwrite) => ExtractConflictAction::Overwrite,
+            Some(ExtractConflictPolicy::Skip) => ExtractConflictAction::Skip,
+            Some(ExtractConflictPolicy::Rename) => ExtractConflictAction::Rename,
+            Some(ExtractConflictPolicy::Ask) | None => on_conflict(&SmartConflictInfo {
+                path: target.clone(),
+                is_dir: existing_md.is_dir(),
+            })?,
+        };
+        match action {
+            ExtractConflictAction::Skip => Ok(None),
+            ExtractConflictAction::Cancel => Err(Error::Cancelled),
+            ExtractConflictAction::Rename => {
+                *decided = Some(ExtractConflictPolicy::Rename);
+                let dest = publish_numbered(&source, &target, cancel)?;
+                if track_produced {
+                    collect_regular_files_for_merge(&dest, produced);
+                }
+                Ok(Some(dest))
+            }
+            ExtractConflictAction::Overwrite => {
+                *decided = Some(ExtractConflictPolicy::Overwrite);
+                let out_slot = track_produced.then_some(produced);
+                merge_overwrite_tracked(&source, &target, cancel, out_slot)?;
+                Ok(Some(target.clone()))
+            }
+        }
+    };
+
+    let published = match target.symlink_metadata() {
+        Ok(_) => resolve_and_publish(&mut decided, &mut on_conflict, &mut produced)?,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => match publish_no_replace(&source, &target)
+        {
+            Ok(()) => {
+                if track_produced {
+                    collect_regular_files_for_merge(&target, &mut produced);
+                }
+                Some(target.clone())
+            }
+            Err(err)
+                if err.kind() == io::ErrorKind::AlreadyExists
+                    || target.symlink_metadata().is_ok() =>
+            {
+                resolve_and_publish(&mut decided, &mut on_conflict, &mut produced)?
+            }
+            Err(err) => return Err(err.into()),
+        },
+        Err(e) => return Err(e.into()),
+    };
+
+    match published {
+        Some(dest) => {
+            report.dest = dest;
+            Ok((SmartExtractOutcome::Extracted(report), produced))
+        }
+        None => Ok((SmartExtractOutcome::Skipped(target), Vec::new())),
     }
-    Ok(report)
+}
+
+/// Extract a whole archive into a private directory on the target volume.
+/// Use actual sanitized names to decide what to publish. Filters bypass Smart.
+pub fn extract_smart_with_cancel(
+    path: &Path,
+    opts: &ExtractOptions,
+    progress: Option<ProgressFn<'_>>,
+    cancel: &AtomicBool,
+) -> Result<ExtractReport> {
+    match extract_smart_with_conflict(
+        path,
+        opts,
+        progress,
+        cancel,
+        ExtractConflictPolicy::Rename,
+        |_| Ok(ExtractConflictAction::Rename),
+    )? {
+        SmartExtractOutcome::Extracted(report) => Ok(report),
+        SmartExtractOutcome::Skipped(dest) => Err(Error::AlreadyExists {
+            path: dest,
+            hint: true,
+        }),
+    }
 }
 
 pub fn smart_stem(path: &Path) -> String {

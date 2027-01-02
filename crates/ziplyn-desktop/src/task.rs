@@ -11,7 +11,7 @@ use std::fmt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 use zeroize::Zeroizing;
@@ -492,6 +492,7 @@ pub struct ExtractRequest {
     pub password: Option<String>,
     pub encoding: Option<String>,
     pub overwrite: bool,
+    pub conflict: ziplark_core::ExtractConflictPolicy,
     pub include: Vec<String>,
     pub exact: bool,
     pub keep_broken: bool,
@@ -499,6 +500,13 @@ pub struct ExtractRequest {
     pub recursive: bool,
     pub delete_after: crate::preferences::PostExtractDelete,
     pub open_after: bool,
+}
+
+/// Reply sent from the UI back to a worker waiting on an extraction conflict prompt.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ExtractConflictReply {
+    pub action: ziplark_core::ExtractConflictAction,
+    pub apply_to_all: bool,
 }
 
 /// Reply sent from the UI back to a worker waiting on a nested archive password prompt.
@@ -644,6 +652,19 @@ pub enum TaskEvent {
     Extracted {
         id: u64,
         report: ExtractReport,
+    },
+    ExtractConflict {
+        id: u64,
+        archive: PathBuf,
+        path: PathBuf,
+        is_dir: bool,
+        multi: bool,
+        allow_rename: bool,
+        reply: Sender<ExtractConflictReply>,
+    },
+    ExtractSkipped {
+        id: u64,
+        path: PathBuf,
     },
     Verified {
         id: u64,
@@ -1043,6 +1064,12 @@ impl TaskRunner {
         let nested_cfg = self.take_nested_password_config(req.recursive);
         let probe_multi = plan.candidates.len() > 1 || plan.try_clipboard;
         let clean_enc = clean_encoding(req.encoding);
+        let initial_policy = if req.overwrite {
+            ziplark_core::ExtractConflictPolicy::Overwrite
+        } else {
+            req.conflict
+        };
+        let decided_conflict = Arc::new(Mutex::new(None));
 
         thread::spawn(move || {
             let outcome = run_with_candidates(id, plan, &cancel, &skip_auto, &tx, &waker, |pw| {
@@ -1065,7 +1092,24 @@ impl TaskRunner {
                     limits: ExtractLimits::default(),
                 };
                 let mut on_progress = make_progress_cb(id, &cancel, &tx, &waker);
-                if nested_cfg.enabled && opts.include.is_empty() {
+                if !opts.include.is_empty() {
+                    return core_extract(&req.archive, &opts, Some(&mut on_progress))
+                        .map(ziplark_core::SmartExtractOutcome::Extracted);
+                }
+                let effective_policy =
+                    (*decided_conflict.lock().unwrap()).unwrap_or(initial_policy);
+                let mut on_conflict = make_extract_conflict_resolver(
+                    id,
+                    req.archive.clone(),
+                    false,
+                    true,
+                    Arc::clone(&decided_conflict),
+                    None,
+                    cancel.clone(),
+                    tx.clone(),
+                    waker.clone(),
+                );
+                if nested_cfg.enabled {
                     let mut resolver = make_nested_password_resolver(
                         id,
                         nested_cfg.clone(),
@@ -1074,23 +1118,58 @@ impl TaskRunner {
                         tx.clone(),
                         waker.clone(),
                     );
-                    ziplark_core::extract_recursive_with_cancel(
+                    ziplark_core::extract_recursive_with_conflict(
                         &req.archive,
                         &opts,
                         &ziplark_core::RecursiveOptions::default(),
                         Some(&mut on_progress),
                         &cancel,
                         Some(&mut resolver),
+                        effective_policy,
+                        &mut on_conflict,
+                    )
+                } else if opts.smart {
+                    ziplark_core::detect(&req.archive)
+                        .ok_or_else(|| Error::UnsupportedFormat(Some(req.archive.clone())))?;
+                    ziplark_core::extract_smart_with_conflict(
+                        &req.archive,
+                        &opts,
+                        Some(&mut on_progress),
+                        &cancel,
+                        effective_policy,
+                        &mut on_conflict,
                     )
                 } else {
-                    extract_request(&req.archive, &opts, &mut on_progress, &cancel)
+                    ziplark_core::extract_recursive_with_conflict(
+                        &req.archive,
+                        &opts,
+                        &ziplark_core::RecursiveOptions {
+                            max_depth: 0,
+                            delete_nested: false,
+                        },
+                        Some(&mut on_progress),
+                        &cancel,
+                        None,
+                        effective_policy,
+                        &mut on_conflict,
+                    )
                 }
             });
 
             let event = match outcome {
-                CandidateRunOutcome::Ok(report, matched) => {
+                CandidateRunOutcome::Ok(
+                    ziplark_core::SmartExtractOutcome::Extracted(report),
+                    matched,
+                ) => {
                     send_matched(&tx, &waker, id, matched);
                     TaskEvent::Extracted { id, report }
+                }
+                CandidateRunOutcome::Ok(
+                    ziplark_core::SmartExtractOutcome::Skipped(path),
+                    matched,
+                ) => {
+                    send_matched(&tx, &waker, id, matched);
+                    TaskEvent::ExtractSkipped { id, path }
                 }
                 CandidateRunOutcome::PasswordExhausted {
                     bad_password,
@@ -1115,6 +1194,7 @@ impl TaskRunner {
         password: Option<String>,
         encoding: Option<String>,
         keep_broken: bool,
+        conflict: ziplark_core::ExtractConflictPolicy,
     ) -> ActiveTask {
         let (task, cancel, tx, waker) =
             self.alloc_task(TaskKind::ExtractHere, TaskKind::ExtractHere.default_label());
@@ -1124,6 +1204,7 @@ impl TaskRunner {
         let nested_cfg = self.pending_nested_cfg.take().unwrap_or_default();
         let probe_multi = plan.candidates.len() > 1 || plan.try_clipboard;
         let clean_enc = clean_encoding(encoding);
+        let decided_conflict = Arc::new(Mutex::new(None));
 
         thread::spawn(move || {
             let parent = archive
@@ -1143,6 +1224,18 @@ impl TaskRunner {
                     ..ExtractOptions::new(&parent)
                 };
                 let mut on_progress = make_progress_cb(id, &cancel, &tx, &waker);
+                let effective_policy = (*decided_conflict.lock().unwrap()).unwrap_or(conflict);
+                let mut on_conflict = make_extract_conflict_resolver(
+                    id,
+                    archive.clone(),
+                    false,
+                    true,
+                    Arc::clone(&decided_conflict),
+                    None,
+                    cancel.clone(),
+                    tx.clone(),
+                    waker.clone(),
+                );
                 if nested_cfg.enabled {
                     let mut resolver = make_nested_password_resolver(
                         id,
@@ -1152,28 +1245,42 @@ impl TaskRunner {
                         tx.clone(),
                         waker.clone(),
                     );
-                    ziplark_core::extract_recursive_with_cancel(
+                    ziplark_core::extract_recursive_with_conflict(
                         &archive,
                         &opts,
                         &ziplark_core::RecursiveOptions::default(),
                         Some(&mut on_progress),
                         &cancel,
                         Some(&mut resolver),
+                        effective_policy,
+                        &mut on_conflict,
                     )
                 } else {
-                    ziplark_core::extract_smart_with_cancel(
+                    ziplark_core::extract_smart_with_conflict(
                         &archive,
                         &opts,
                         Some(&mut on_progress),
                         &cancel,
+                        effective_policy,
+                        &mut on_conflict,
                     )
                 }
             });
 
             let event = match outcome {
-                CandidateRunOutcome::Ok(report, matched) => {
+                CandidateRunOutcome::Ok(
+                    ziplark_core::SmartExtractOutcome::Extracted(report),
+                    matched,
+                ) => {
                     send_matched(&tx, &waker, id, matched);
                     TaskEvent::Extracted { id, report }
+                }
+                CandidateRunOutcome::Ok(
+                    ziplark_core::SmartExtractOutcome::Skipped(path),
+                    matched,
+                ) => {
+                    send_matched(&tx, &waker, id, matched);
+                    TaskEvent::ExtractSkipped { id, path }
                 }
                 CandidateRunOutcome::PasswordExhausted {
                     bad_password,
@@ -1976,6 +2083,97 @@ pub(crate) fn apply_nested_password_accepted(
 /// passwords → clipboard (if enabled) → `vault.last_matched` → session
 /// passwords → frequency-sorted saved vault entries, then pauses and prompts
 /// the UI via a bidirectional channel if all automatic candidates miss.
+/// Build a conflict callback that pauses the worker and asks the UI via
+/// [`TaskEvent::ExtractConflict`], honoring cancellation without deadlocking.
+///
+/// Reuses `decided_for_archive` across retries of the same archive (e.g. after
+/// password re-entry), and updates `batch_policy` when the user checks
+/// "apply to all".
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn make_extract_conflict_resolver(
+    id: u64,
+    archive: PathBuf,
+    multi: bool,
+    allow_rename: bool,
+    decided_for_archive: Arc<Mutex<Option<ziplark_core::ExtractConflictPolicy>>>,
+    batch_policy: Option<Arc<Mutex<Option<ziplark_core::ExtractConflictPolicy>>>>,
+    cancel: Arc<AtomicBool>,
+    tx: Sender<TaskEvent>,
+    waker: Option<Waker>,
+) -> impl FnMut(
+    &ziplark_core::SmartConflictInfo,
+) -> ziplark_core::Result<ziplark_core::ExtractConflictAction> {
+    use ziplark_core::{ExtractConflictAction, ExtractConflictPolicy};
+
+    move |info| {
+        if cancel.load(Ordering::Relaxed) {
+            return Err(Error::Cancelled);
+        }
+        if let Some(policy) = *decided_for_archive.lock().unwrap() {
+            return match policy {
+                ExtractConflictPolicy::Overwrite => Ok(ExtractConflictAction::Overwrite),
+                ExtractConflictPolicy::Skip => Ok(ExtractConflictAction::Skip),
+                ExtractConflictPolicy::Rename => Ok(ExtractConflictAction::Rename),
+                ExtractConflictPolicy::Ask => Err(Error::Cancelled),
+            };
+        }
+        if let Some(shared) = &batch_policy {
+            if let Some(policy) = *shared.lock().unwrap() {
+                *decided_for_archive.lock().unwrap() = Some(policy);
+                return match policy {
+                    ExtractConflictPolicy::Overwrite => Ok(ExtractConflictAction::Overwrite),
+                    ExtractConflictPolicy::Skip => Ok(ExtractConflictAction::Skip),
+                    ExtractConflictPolicy::Rename => Ok(ExtractConflictAction::Rename),
+                    ExtractConflictPolicy::Ask => Err(Error::Cancelled),
+                };
+            }
+        }
+        let (reply, rx) = mpsc::channel();
+        send_and_wake(
+            &tx,
+            &waker,
+            TaskEvent::ExtractConflict {
+                id,
+                archive: archive.clone(),
+                path: info.path.clone(),
+                is_dir: info.is_dir,
+                multi,
+                allow_rename,
+                reply,
+            },
+        );
+        let mut received = None;
+        while !cancel.load(Ordering::Relaxed) {
+            match rx.recv_timeout(PROGRESS_INTERVAL) {
+                Ok(choice) => {
+                    received = Some(choice);
+                    break;
+                }
+                Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                Err(mpsc::RecvTimeoutError::Timeout) => continue,
+            }
+        }
+        let Some(choice) = received else {
+            return Err(Error::Cancelled);
+        };
+        let policy = match choice.action {
+            ExtractConflictAction::Overwrite => Some(ExtractConflictPolicy::Overwrite),
+            ExtractConflictAction::Skip => Some(ExtractConflictPolicy::Skip),
+            ExtractConflictAction::Rename => Some(ExtractConflictPolicy::Rename),
+            ExtractConflictAction::Cancel => return Err(Error::Cancelled),
+        };
+        if let Some(p) = policy {
+            *decided_for_archive.lock().unwrap() = Some(p);
+            if choice.apply_to_all {
+                if let Some(shared) = &batch_policy {
+                    *shared.lock().unwrap() = Some(p);
+                }
+            }
+        }
+        Ok(choice.action)
+    }
+}
+
 pub(crate) fn make_nested_password_resolver(
     id: u64,
     cfg: NestedPasswordConfig,
@@ -2327,6 +2525,7 @@ pub(crate) fn make_nested_password_resolver(
     }
 }
 
+#[cfg(test)]
 fn extract_request(
     path: &Path,
     opts: &ExtractOptions,
@@ -2553,6 +2752,7 @@ mod tests {
             password: None,
             encoding: None,
             overwrite: true,
+            conflict: ziplark_core::ExtractConflictPolicy::Overwrite,
             include: Vec::new(),
             exact: false,
             keep_broken: false,
@@ -2594,6 +2794,7 @@ mod tests {
             password: None,
             encoding: None,
             overwrite: true,
+            conflict: ziplark_core::ExtractConflictPolicy::Overwrite,
             include: Vec::new(),
             exact: false,
             keep_broken: false,
@@ -2673,6 +2874,7 @@ mod tests {
             password: None,
             encoding: None,
             overwrite: true,
+            conflict: ziplark_core::ExtractConflictPolicy::Overwrite,
             include: Vec::new(),
             exact: false,
             keep_broken: false,
@@ -2706,7 +2908,13 @@ mod tests {
             "expected Extract Cancelled event, got {ev1:?}"
         );
 
-        let mut t2 = runner.spawn_extract_here(archive, None, None, false);
+        let mut t2 = runner.spawn_extract_here(
+            archive,
+            None,
+            None,
+            false,
+            ziplark_core::ExtractConflictPolicy::Rename,
+        );
         t2.request_cancel();
         let mut ev2 = None;
         for _ in 0..300 {
@@ -3357,6 +3565,7 @@ mod tests {
             password: None,
             encoding: None,
             overwrite: true,
+            conflict: ziplark_core::ExtractConflictPolicy::Overwrite,
             include: Vec::new(),
             exact: false,
             keep_broken: false,
@@ -3433,6 +3642,7 @@ mod tests {
             password: None,
             encoding: None,
             overwrite: false,
+            conflict: ziplark_core::ExtractConflictPolicy::Rename,
             include: Vec::new(),
             exact: false,
             keep_broken: false,
@@ -3500,6 +3710,7 @@ mod tests {
             password: None,
             encoding: None,
             overwrite: false,
+            conflict: ziplark_core::ExtractConflictPolicy::Rename,
             include: Vec::new(),
             exact: false,
             keep_broken: false,
@@ -3568,6 +3779,7 @@ mod tests {
             password: None,
             encoding: None,
             overwrite: false,
+            conflict: ziplark_core::ExtractConflictPolicy::Rename,
             include: Vec::new(),
             exact: false,
             keep_broken: false,
@@ -3707,6 +3919,7 @@ mod tests {
             password: Some("pw-outer".into()),
             encoding: None,
             overwrite: false,
+            conflict: ziplark_core::ExtractConflictPolicy::Rename,
             include: Vec::new(),
             exact: false,
             keep_broken: false,

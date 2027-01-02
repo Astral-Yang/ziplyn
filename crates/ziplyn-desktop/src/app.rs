@@ -428,6 +428,20 @@ pub(crate) struct ExtractDialogState {
     pub smart: bool,
     pub open_after: bool,
     pub delete_to_trash: bool,
+    pub conflict: crate::preferences::ExtractConflictPreference,
+}
+
+/// Active extraction conflict waiting for a user decision in `DLG_OVERWRITE`.
+pub(crate) struct PendingExtractConflict {
+    pub archive: PathBuf,
+    pub path: PathBuf,
+    pub is_dir: bool,
+    pub multi: bool,
+    pub allow_rename: bool,
+    pub apply_to_all: bool,
+    /// `Some(reply)` when paused mid-task on `TaskEvent::ExtractConflict`;
+    /// `None` when retrying from a fallback `TaskError::AlreadyExists`.
+    pub reply: Option<std::sync::mpsc::Sender<crate::task::ExtractConflictReply>>,
 }
 
 /// Metadata captured when an extraction task starts so post-extract deletion
@@ -866,6 +880,7 @@ pub struct ZiplynApp {
         usize,
         std::sync::mpsc::Sender<crate::task::NestedPasswordReply>,
     )>,
+    pub(crate) pending_extract_conflict: Option<(u64, PendingExtractConflict)>,
     task_started_during_vault_init: Option<u64>,
     pending_vault_retry: Option<(PasswordRetry, bool)>,
 
@@ -1004,6 +1019,7 @@ impl ZiplynApp {
             need_open_password_dialog: false,
             pending_extract_ctx: None,
             pending_nested_password: None,
+            pending_extract_conflict: None,
             task_started_during_vault_init: None,
             pending_vault_retry: None,
             overwrite_prompt_msg: String::new(),
@@ -1156,6 +1172,14 @@ impl ZiplynApp {
     }
 
     pub fn cancel_active_task(&mut self) {
+        if let Some((_, conflict)) = self.pending_extract_conflict.take() {
+            if let Some(reply) = conflict.reply {
+                let _ = reply.send(crate::task::ExtractConflictReply {
+                    action: ziplark_core::ExtractConflictAction::Cancel,
+                    apply_to_all: false,
+                });
+            }
+        }
         if let Some((_, _, _, reply)) = self.pending_nested_password.take() {
             let _ = reply.send(crate::task::NestedPasswordReply::Cancel);
         }
@@ -2693,9 +2717,13 @@ impl ZiplynApp {
             self.lang,
         );
         self.runner.set_nested_password_config(nested_cfg);
-        let task = self
-            .runner
-            .spawn_extract_here(path.clone(), password, encoding, keep_broken);
+        let task = self.runner.spawn_extract_here(
+            path.clone(),
+            password,
+            encoding,
+            keep_broken,
+            self.preferences.extract_conflict.into(),
+        );
         self.pending_extract_ctx = Some((
             task.id,
             PendingExtractContext {
@@ -3071,7 +3099,12 @@ impl ZiplynApp {
         }
         for ev in self.runner.drain_events() {
             if self.wait_for_preferences
-                && matches!(ev, TaskEvent::Extracted { .. } | TaskEvent::Created { .. })
+                && matches!(
+                    ev,
+                    TaskEvent::Extracted { .. }
+                        | TaskEvent::ExtractSkipped { .. }
+                        | TaskEvent::Created { .. }
+                )
             {
                 self.pending_completion = Some(ev);
                 continue;
@@ -3124,6 +3157,13 @@ impl ZiplynApp {
                 let tried_clip_manual = self.password_tried_clipboard_manual;
                 let started_during_init = self.task_started_during_vault_init == Some(id);
                 self.clear_active_task(id);
+                if self
+                    .pending_extract_conflict
+                    .as_ref()
+                    .is_some_and(|(tid, _)| *tid == id)
+                {
+                    self.pending_extract_conflict = None;
+                }
                 self.clear_pending_save_password();
                 if let Some(retry) = self.last_retry_context.clone() {
                     if started_during_init
@@ -3227,6 +3267,13 @@ impl ZiplynApp {
             }
             TaskEvent::Extracted { id, report } => {
                 self.clear_active_task(id);
+                if self
+                    .pending_extract_conflict
+                    .as_ref()
+                    .is_some_and(|(tid, _)| *tid == id)
+                {
+                    self.pending_extract_conflict = None;
+                }
                 if self
                     .pending_nested_password
                     .as_ref()
@@ -3375,6 +3422,62 @@ impl ZiplynApp {
                     body: format!("{summary} → {}", report.dest.display()),
                     reveal_path: Some(report.dest),
                 });
+            }
+            TaskEvent::ExtractConflict {
+                id,
+                archive,
+                path,
+                is_dir,
+                multi,
+                allow_rename,
+                reply,
+            } => {
+                if self.active_task.as_ref().is_some_and(|t| t.id == id) {
+                    self.pending_extract_conflict = Some((
+                        id,
+                        PendingExtractConflict {
+                            archive,
+                            path,
+                            is_dir,
+                            multi,
+                            allow_rename,
+                            apply_to_all: false,
+                            reply: Some(reply),
+                        },
+                    ));
+                    self.need_open_overwrite_dialog = true;
+                }
+            }
+            TaskEvent::ExtractSkipped { id, path } => {
+                self.clear_active_task(id);
+                if self
+                    .pending_extract_conflict
+                    .as_ref()
+                    .is_some_and(|(tid, _)| *tid == id)
+                {
+                    self.pending_extract_conflict = None;
+                }
+                if self
+                    .pending_nested_password
+                    .as_ref()
+                    .is_some_and(|(tid, ..)| *tid == id)
+                {
+                    self.pending_nested_password = None;
+                }
+                // Safety invariant: never delete source archive or auto-open folder on Skip.
+                if self
+                    .pending_extract_ctx
+                    .as_ref()
+                    .is_some_and(|(tid, _)| *tid == id)
+                {
+                    self.pending_extract_ctx = None;
+                }
+                self.clear_pending_save_password();
+                let msg = self.lang.pick(
+                    "已跳过解压（目标已存在）",
+                    "Extraction skipped (already exists)",
+                );
+                self.push_toast(ToastKind::Info, msg, Some(path.display().to_string()));
             }
             TaskEvent::Verified { id, report } => {
                 self.clear_active_task(id);
@@ -3783,6 +3886,13 @@ impl ZiplynApp {
             } => {
                 self.clear_active_task(id);
                 if self
+                    .pending_extract_conflict
+                    .as_ref()
+                    .is_some_and(|(tid, _)| *tid == id)
+                {
+                    self.pending_extract_conflict = None;
+                }
+                if self
                     .pending_nested_password
                     .as_ref()
                     .is_some_and(|(tid, ..)| *tid == id)
@@ -3830,6 +3940,13 @@ impl ZiplynApp {
             }
             TaskEvent::Failed { id, kind, error } => {
                 self.clear_active_task(id);
+                if self
+                    .pending_extract_conflict
+                    .as_ref()
+                    .is_some_and(|(tid, _)| *tid == id)
+                {
+                    self.pending_extract_conflict = None;
+                }
                 if self
                     .pending_nested_password
                     .as_ref()
@@ -3957,11 +4074,29 @@ impl ZiplynApp {
             }
             err @ TaskError::AlreadyExists(_) if kind == TaskKind::Extract => {
                 let msg = err.message(self.lang);
-                if let Some(mut req) = self.last_extract_req.clone() {
+                let conflict_path = match &err {
+                    TaskError::AlreadyExists(p) => p.clone(),
+                    _ => PathBuf::new(),
+                };
+                let is_dir = conflict_path.symlink_metadata().is_ok_and(|m| m.is_dir());
+                if let Some(req) = self.last_extract_req.clone() {
                     if !req.overwrite {
-                        req.overwrite = true;
+                        let archive = req.archive.clone();
+                        let allow_rename = req.include.is_empty();
                         self.overwrite_prompt_msg = msg;
                         self.overwrite_retry = Some(req);
+                        self.pending_extract_conflict = Some((
+                            0,
+                            PendingExtractConflict {
+                                archive,
+                                path: conflict_path,
+                                is_dir,
+                                multi: false,
+                                allow_rename,
+                                apply_to_all: false,
+                                reply: None,
+                            },
+                        ));
                         self.need_open_overwrite_dialog = true;
                         return;
                     }
@@ -4175,9 +4310,13 @@ impl ZiplynApp {
                     self.lang,
                 );
                 self.runner.set_nested_password_config(nested_cfg);
-                let task =
-                    self.runner
-                        .spawn_extract_here(path.clone(), Some(pw), encoding, keep_broken);
+                let task = self.runner.spawn_extract_here(
+                    path.clone(),
+                    Some(pw),
+                    encoding,
+                    keep_broken,
+                    self.preferences.extract_conflict.into(),
+                );
                 self.pending_extract_ctx = Some((
                     task.id,
                     PendingExtractContext {
@@ -4430,6 +4569,7 @@ impl ZiplynApp {
                         password: arc.password.clone(),
                         encoding: arc.encoding.as_core_param(),
                         overwrite: false,
+                        conflict: self.preferences.extract_conflict.into(),
                         include,
                         exact: only_selected,
                         keep_broken,
@@ -4456,6 +4596,7 @@ impl ZiplynApp {
                     password: arc.password.clone(),
                     encoding: arc.encoding.as_core_param(),
                     overwrite: false,
+                    conflict: self.preferences.extract_conflict.into(),
                     include: vec![prev],
                     exact: true,
                     keep_broken: false,
@@ -6443,5 +6584,97 @@ mod tests {
             false,
         );
         assert!(app.password_picker_revealed.is_empty());
+    }
+
+    #[test]
+    fn extract_conflict_cancel_clears_state_and_unblocks_worker() {
+        let mut app = ZiplynApp::default();
+        let (tx, rx) = std::sync::mpsc::channel();
+        app.pending_extract_conflict = Some((
+            42,
+            PendingExtractConflict {
+                archive: PathBuf::from("a.zip"),
+                path: PathBuf::from("out/a"),
+                is_dir: true,
+                multi: false,
+                allow_rename: true,
+                apply_to_all: false,
+                reply: Some(tx),
+            },
+        ));
+        app.cancel_active_task();
+        assert!(app.pending_extract_conflict.is_none());
+        let reply = rx.recv_timeout(std::time::Duration::from_secs(1)).unwrap();
+        assert_eq!(reply.action, ziplark_core::ExtractConflictAction::Cancel);
+        assert!(!reply.apply_to_all);
+    }
+
+    #[test]
+    fn extract_skipped_event_clears_context_without_deleting_or_failing() {
+        let mut app = ZiplynApp::default();
+        app.set_lang(Lang::ZhCn);
+        app.pending_extract_ctx = Some((
+            7,
+            PendingExtractContext {
+                source: PathBuf::from("never-delete.zip"),
+                is_full_extract: true,
+                is_nested_session: false,
+                delete_mode: crate::preferences::PostExtractDelete::Permanent,
+                open_after: true,
+            },
+        ));
+        app.handle_task_event(TaskEvent::ExtractSkipped {
+            id: 7,
+            path: PathBuf::from("out/dir"),
+        });
+        assert!(app.pending_extract_ctx.is_none());
+        assert!(app.pending_extract_conflict.is_none());
+        let toast = app.toasts.pop_front().expect("expected skip toast");
+        assert!(matches!(toast.kind, ToastKind::Info));
+        assert!(toast.title.contains("跳过"));
+    }
+
+    #[test]
+    fn already_exists_fallback_disables_rename_for_partial_extract() {
+        let dir = tempfile::tempdir().unwrap();
+        let existing = dir.path().join("item.txt");
+        std::fs::write(&existing, b"keep").unwrap();
+
+        let mut app = ZiplynApp::default();
+        app.last_extract_req = Some(ExtractRequest {
+            archive: dir.path().join("a.zip"),
+            dest: dir.path().to_path_buf(),
+            password: None,
+            encoding: None,
+            overwrite: false,
+            conflict: ziplark_core::ExtractConflictPolicy::Ask,
+            include: vec!["item.txt".into()],
+            exact: true,
+            keep_broken: false,
+            smart: false,
+            recursive: false,
+            delete_after: crate::preferences::PostExtractDelete::None,
+            open_after: false,
+        });
+        app.handle_task_failure(
+            TaskKind::Extract,
+            TaskError::AlreadyExists(existing.clone()),
+        );
+        let (_, conflict) = app
+            .pending_extract_conflict
+            .take()
+            .expect("expected conflict state");
+        assert!(!conflict.allow_rename);
+
+        // Full-archive fallback still permits rename.
+        if let Some(req) = app.last_extract_req.as_mut() {
+            req.include.clear();
+        }
+        app.handle_task_failure(TaskKind::Extract, TaskError::AlreadyExists(existing));
+        let (_, conflict) = app
+            .pending_extract_conflict
+            .take()
+            .expect("expected conflict state");
+        assert!(conflict.allow_rename);
     }
 }

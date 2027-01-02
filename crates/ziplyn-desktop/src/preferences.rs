@@ -20,6 +20,38 @@ pub enum PostExtractDelete {
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "lowercase")]
+pub enum ExtractConflictPreference {
+    #[default]
+    Ask,
+    Overwrite,
+    Skip,
+    Rename,
+}
+
+impl From<ExtractConflictPreference> for ziplark_core::ExtractConflictPolicy {
+    fn from(pref: ExtractConflictPreference) -> Self {
+        match pref {
+            ExtractConflictPreference::Ask => Self::Ask,
+            ExtractConflictPreference::Overwrite => Self::Overwrite,
+            ExtractConflictPreference::Skip => Self::Skip,
+            ExtractConflictPreference::Rename => Self::Rename,
+        }
+    }
+}
+
+impl From<ziplark_core::ExtractConflictPolicy> for ExtractConflictPreference {
+    fn from(policy: ziplark_core::ExtractConflictPolicy) -> Self {
+        match policy {
+            ziplark_core::ExtractConflictPolicy::Ask => Self::Ask,
+            ziplark_core::ExtractConflictPolicy::Overwrite => Self::Overwrite,
+            ziplark_core::ExtractConflictPolicy::Skip => Self::Skip,
+            ziplark_core::ExtractConflictPolicy::Rename => Self::Rename,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
 pub enum Density {
     Compact,
     #[default]
@@ -177,6 +209,7 @@ pub struct Settings {
     pub auto_try_clipboard_password: bool,
     pub password_save_mode: PasswordSaveMode,
     pub recursive_extract: bool,
+    pub extract_conflict: ExtractConflictPreference,
     pub auto_check_updates: bool,
     pub compression_filter: CompressionFilterSettings,
     pub custom_split_size: String,
@@ -195,6 +228,7 @@ impl Default for Settings {
             auto_try_clipboard_password: true,
             password_save_mode: PasswordSaveMode::Session,
             recursive_extract: true,
+            extract_conflict: ExtractConflictPreference::Ask,
             auto_check_updates: true,
             compression_filter: CompressionFilterSettings::default(),
             custom_split_size: DEFAULT_CUSTOM_SPLIT_SIZE.to_string(),
@@ -275,6 +309,8 @@ impl Preferences {
                 recursive_extract: settings["recursive_extract"]
                     .as_bool()
                     .unwrap_or(defaults.recursive_extract),
+                extract_conflict: serde_json::from_value(settings["extract_conflict"].clone())
+                    .unwrap_or(defaults.extract_conflict),
                 auto_check_updates: settings["auto_check_updates"]
                     .as_bool()
                     .unwrap_or(defaults.auto_check_updates),
@@ -372,6 +408,9 @@ fn save_changes(file: &Path, before: Preferences, after: Preferences) -> io::Res
     }
     if old.recursive_extract != new.recursive_extract {
         latest.settings.recursive_extract = new.recursive_extract;
+    }
+    if old.extract_conflict != new.extract_conflict {
+        latest.settings.extract_conflict = new.extract_conflict;
     }
     if old.auto_check_updates != new.auto_check_updates {
         latest.settings.auto_check_updates = new.auto_check_updates;
@@ -482,6 +521,7 @@ mod tests {
         desktop.settings.auto_try_clipboard_password = false;
         desktop.settings.compression_filter.exclude_frontend = true;
         desktop.settings.compression_filter.custom_excludes = "*.log".into();
+        desktop.settings.extract_conflict = ExtractConflictPreference::Overwrite;
         desktop.appearance = Appearance::Dark;
         let mut quick = initial.clone();
         quick.settings.auto_close_progress = true;
@@ -541,6 +581,7 @@ mod tests {
                 auto_try_clipboard_password: false,
                 password_save_mode: PasswordSaveMode::Permanent,
                 recursive_extract: false,
+                extract_conflict: ExtractConflictPreference::Skip,
                 auto_check_updates: false,
                 compression_filter: CompressionFilterSettings {
                     respect_gitignore: true,
@@ -593,6 +634,10 @@ mod tests {
         assert!(old.settings.auto_try_clipboard_password);
         assert_eq!(old.settings.password_save_mode, PasswordSaveMode::Session);
         assert!(old.settings.recursive_extract);
+        assert_eq!(
+            old.settings.extract_conflict,
+            ExtractConflictPreference::Ask
+        );
         assert!(old.settings.auto_check_updates);
     }
 
@@ -618,6 +663,7 @@ mod tests {
             "password_save_mode":"invalid","auto_try_saved_passwords":"yes",
             "auto_try_clipboard_password":"no",
             "recursive_extract":"false","delete_archive_after_extract":"shred",
+            "extract_conflict":"invalid",
             "auto_check_updates":"no",
             "open_after_extract":false,"auto_close_progress":true
         }}"#,
@@ -628,6 +674,10 @@ mod tests {
         assert!(prefs.settings.auto_try_clipboard_password);
         assert_eq!(prefs.settings.password_save_mode, PasswordSaveMode::Session);
         assert!(prefs.settings.recursive_extract);
+        assert_eq!(
+            prefs.settings.extract_conflict,
+            ExtractConflictPreference::Ask
+        );
         assert!(prefs.settings.auto_check_updates);
         assert!(!prefs.settings.open_after_extract);
         assert!(prefs.settings.auto_close_progress);

@@ -1074,6 +1074,34 @@ fn render_settings_sheet(app: &mut ZiplynApp, ui: &mut Ui<'_>) {
                             ui.text(app.lang.s("settings_recursive_extract_desc"))
                                 .muted()
                                 .text_sm();
+                            let lbl_conflict = app.lang.s("settings_extract_conflict");
+                            let lbl_conflict_desc = app.lang.s("settings_extract_conflict_desc");
+                            let conflict_opts = [
+                                (
+                                    crate::preferences::ExtractConflictPreference::Ask,
+                                    app.lang.s("conflict_ask"),
+                                ),
+                                (
+                                    crate::preferences::ExtractConflictPreference::Overwrite,
+                                    app.lang.s("conflict_overwrite"),
+                                ),
+                                (
+                                    crate::preferences::ExtractConflictPreference::Skip,
+                                    app.lang.s("conflict_skip"),
+                                ),
+                                (
+                                    crate::preferences::ExtractConflictPreference::Rename,
+                                    app.lang.s("conflict_rename"),
+                                ),
+                            ];
+                            ui.row().w_fill().gap(12).items_center().children(|ui| {
+                                ui.text(lbl_conflict).text_sm();
+                                ui.spacer();
+                                ui.key("settings-extract-conflict", |ui| {
+                                    ui.select(&mut app.preferences.extract_conflict, &conflict_opts);
+                                });
+                            });
+                            ui.text(lbl_conflict_desc).muted().text_sm();
                             ui.separator();
                             ui.switch(
                                 &mut app.preferences.auto_try_saved_passwords,
@@ -1843,6 +1871,32 @@ fn render_extract_dialog(app: &mut ZiplynApp, ui: &mut Ui<'_>) {
             ui.column().w_fill().gap(8).children(|ui| {
                 ui.checkbox(&mut app.extract_dialog.smart, lbl_smart);
                 ui.checkbox(&mut app.extract_dialog.open_after, lbl_open_after);
+                let lbl_conflict = app.lang.s("lbl_extract_conflict");
+                let conflict_opts = [
+                    (
+                        crate::preferences::ExtractConflictPreference::Ask,
+                        app.lang.s("conflict_ask"),
+                    ),
+                    (
+                        crate::preferences::ExtractConflictPreference::Overwrite,
+                        app.lang.s("conflict_overwrite"),
+                    ),
+                    (
+                        crate::preferences::ExtractConflictPreference::Skip,
+                        app.lang.s("conflict_skip"),
+                    ),
+                    (
+                        crate::preferences::ExtractConflictPreference::Rename,
+                        app.lang.s("conflict_rename"),
+                    ),
+                ];
+                ui.row().w_fill().gap(10).items_center().children(|ui| {
+                    ui.text(lbl_conflict).text_sm();
+                    ui.spacer();
+                    ui.key("extract-dialog-conflict", |ui| {
+                        ui.select(&mut app.extract_dialog.conflict, &conflict_opts);
+                    });
+                });
                 ui.column().w_fill().gap(2).children(|ui| {
                     if is_nested {
                         app.extract_dialog.delete_to_trash = false;
@@ -1893,6 +1947,7 @@ fn render_extract_dialog(app: &mut ZiplynApp, ui: &mut Ui<'_>) {
         if !dest_str.is_empty() && has_archive && !busy {
             let smart = app.extract_dialog.smart;
             let open_after = app.extract_dialog.open_after;
+            let conflict = app.extract_dialog.conflict.into();
             let delete_after = if app.extract_dialog.delete_to_trash && !is_nested {
                 crate::preferences::PostExtractDelete::Trash
             } else {
@@ -1907,6 +1962,7 @@ fn render_extract_dialog(app: &mut ZiplynApp, ui: &mut Ui<'_>) {
                     password: arc.password.clone(),
                     encoding: arc.encoding.as_core_param(),
                     overwrite: false,
+                    conflict,
                     include: Vec::new(),
                     exact: false,
                     keep_broken: false,
@@ -3813,25 +3869,151 @@ fn render_alert_dialogs(app: &mut ZiplynApp, ui: &mut Ui<'_>) {
     let add_confirm = app.t("btn_add_files");
     let zh = app.lang == Lang::ZhCn;
 
-    // 1. Overwrite confirmation
-    let overwrite_msg = format!(
-        "{}\n\n{}",
-        app.overwrite_prompt_msg,
-        app.lang
-            .tr("Replace existing files in this destination folder?")
-    );
-    if ui
-        .alert_dialog(DLG_OVERWRITE, ov_title)
-        .description(overwrite_msg)
-        .confirm(ov_confirm)
-        .danger()
-        .confirmed()
+    // 1. Extract destination conflict confirmation (Overwrite / Skip / Rename / Cancel)
+    let mut conflict_choice: Option<ziplark_core::ExtractConflictAction> = None;
+    let conflict_dismissed = ui.dialog_dismissed(DLG_OVERWRITE);
+    if app.pending_extract_conflict.is_none()
+        && app.overwrite_retry.is_none()
+        && ui.is_dialog_open(DLG_OVERWRITE)
     {
-        if let Some(req) = app.overwrite_retry.take() {
-            app.start_extract(req);
+        ui.close_dialog(DLG_OVERWRITE);
+    }
+    if let Some((_, conflict)) = app.pending_extract_conflict.as_mut() {
+        let arc_name = conflict
+            .archive
+            .file_name()
+            .unwrap_or_default()
+            .to_string_lossy()
+            .into_owned();
+        let target_str = conflict.path.display().to_string();
+        let is_dir = conflict.is_dir;
+        let multi = conflict.multi;
+        let allow_rename = conflict.allow_rename;
+        let lbl_overwrite = if is_dir {
+            app.lang.s("btn_overwrite_merge")
+        } else {
+            ov_confirm
+        };
+        let lbl_skip = app.lang.s("btn_skip");
+        let lbl_rename = app.lang.s("btn_rename_numbered");
+        let lbl_cancel = app.lang.s("btn_cancel");
+        let lbl_dir_note = app.lang.s("dlg_extract_conflict_dir_note");
+        let lbl_apply_all = app.lang.s("dlg_extract_conflict_apply_all");
+
+        ui.dialog(DLG_OVERWRITE).title(ov_title).children(|ui| {
+            ui.column().w(440).gap(12).children(|ui| {
+                if !arc_name.is_empty() {
+                    ui.text(arc_name).muted().text_sm();
+                }
+                if !target_str.is_empty() {
+                    ui.text(target_str).text_sm();
+                } else if !app.overwrite_prompt_msg.is_empty() {
+                    ui.text(&app.overwrite_prompt_msg).text_sm();
+                }
+                ui.text(if is_dir {
+                    lbl_dir_note
+                } else {
+                    app.lang
+                        .tr("Replace existing files in this destination folder?")
+                })
+                .muted()
+                .text_sm();
+                if multi {
+                    ui.checkbox(&mut conflict.apply_to_all, lbl_apply_all);
+                }
+                ui.separator();
+                ui.row().w_fill().gap(8).items_center().children(|ui| {
+                    if ui.button(lbl_overwrite).danger().small().clicked() {
+                        conflict_choice = Some(ziplark_core::ExtractConflictAction::Overwrite);
+                    }
+                    if ui.button(lbl_skip).outline().small().clicked() {
+                        conflict_choice = Some(ziplark_core::ExtractConflictAction::Skip);
+                    }
+                    if allow_rename && ui.button(lbl_rename).outline().small().clicked() {
+                        conflict_choice = Some(ziplark_core::ExtractConflictAction::Rename);
+                    }
+                    ui.spacer();
+                    if ui.button(lbl_cancel).ghost().small().clicked() {
+                        conflict_choice = Some(ziplark_core::ExtractConflictAction::Cancel);
+                    }
+                });
+            });
+        });
+    } else if !app.overwrite_prompt_msg.is_empty() && app.overwrite_retry.is_some() {
+        let overwrite_msg = format!(
+            "{}\n\n{}",
+            app.overwrite_prompt_msg,
+            app.lang
+                .tr("Replace existing files in this destination folder?")
+        );
+        if ui
+            .alert_dialog(DLG_OVERWRITE, ov_title)
+            .description(overwrite_msg)
+            .confirm(ov_confirm)
+            .danger()
+            .confirmed()
+        {
+            conflict_choice = Some(ziplark_core::ExtractConflictAction::Overwrite);
+        } else if conflict_dismissed {
+            conflict_choice = Some(ziplark_core::ExtractConflictAction::Cancel);
         }
-    } else if ui.dialog_dismissed(DLG_OVERWRITE) {
-        app.overwrite_retry = None;
+    }
+
+    if conflict_dismissed && conflict_choice.is_none() {
+        conflict_choice = Some(ziplark_core::ExtractConflictAction::Cancel);
+    }
+
+    if let Some(action) = conflict_choice {
+        ui.close_dialog(DLG_OVERWRITE);
+        if let Some((_, conflict)) = app.pending_extract_conflict.take() {
+            let apply_to_all = conflict.multi && conflict.apply_to_all;
+            if let Some(reply) = conflict.reply {
+                let _ = reply.send(crate::task::ExtractConflictReply {
+                    action,
+                    apply_to_all,
+                });
+                if action == ziplark_core::ExtractConflictAction::Cancel {
+                    app.cancel_active_task();
+                }
+            } else {
+                match action {
+                    ziplark_core::ExtractConflictAction::Overwrite => {
+                        if let Some(mut req) = app.overwrite_retry.take() {
+                            req.overwrite = true;
+                            req.conflict = ziplark_core::ExtractConflictPolicy::Overwrite;
+                            app.start_extract(req);
+                        }
+                    }
+                    ziplark_core::ExtractConflictAction::Rename => {
+                        if let Some(mut req) = app.overwrite_retry.take() {
+                            req.overwrite = false;
+                            req.conflict = ziplark_core::ExtractConflictPolicy::Rename;
+                            app.start_extract(req);
+                        }
+                    }
+                    ziplark_core::ExtractConflictAction::Skip => {
+                        app.overwrite_retry = None;
+                        app.push_toast(
+                            crate::app::ToastKind::Info,
+                            app.lang.pick(
+                                "已跳过解压（目标已存在）",
+                                "Extraction skipped (already exists)",
+                            ),
+                            Some(conflict.path.display().to_string()),
+                        );
+                    }
+                    ziplark_core::ExtractConflictAction::Cancel => {
+                        app.overwrite_retry = None;
+                    }
+                }
+            }
+        } else if let Some(mut req) = app.overwrite_retry.take() {
+            if action == ziplark_core::ExtractConflictAction::Overwrite {
+                req.overwrite = true;
+                req.conflict = ziplark_core::ExtractConflictPolicy::Overwrite;
+                app.start_extract(req);
+            }
+        }
     }
 
     // 2. Salvage damaged archive confirmation
@@ -4822,7 +5004,7 @@ mod association_tests {
             load_error: None,
         });
         let mut h = Harness::with(
-            cpui_test::Setup::new().size(900, 820),
+            cpui_test::Setup::new().size(900, 960),
             Host {
                 app,
                 opened_settings: false,

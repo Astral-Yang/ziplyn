@@ -165,6 +165,7 @@ pub fn run_with_delete(
                 s.save_mode = prefs.settings.password_save_mode;
                 s
             },
+            conflict_state: QuickConflictState::default(),
         },
     )
 }
@@ -265,8 +266,35 @@ fn collect_new_regular_files(path: &Path, out: &mut Vec<PathBuf>) {
     }
 }
 
+fn resolve_explicit_conflict<F>(
+    target: &Path,
+    is_dir: bool,
+    decided: &mut Option<core::ExtractConflictPolicy>,
+    on_conflict: &mut F,
+) -> core::Result<core::ExtractConflictAction>
+where
+    F: FnMut(&core::SmartConflictInfo) -> core::Result<core::ExtractConflictAction>,
+{
+    use core::{ExtractConflictAction, ExtractConflictPolicy};
+    let action = match *decided {
+        Some(ExtractConflictPolicy::Overwrite) => ExtractConflictAction::Overwrite,
+        Some(ExtractConflictPolicy::Skip) => ExtractConflictAction::Skip,
+        Some(ExtractConflictPolicy::Rename) => ExtractConflictAction::Rename,
+        Some(ExtractConflictPolicy::Ask) | None => on_conflict(&core::SmartConflictInfo {
+            path: target.to_owned(),
+            is_dir,
+        })?,
+    };
+    match action {
+        ExtractConflictAction::Overwrite => *decided = Some(ExtractConflictPolicy::Overwrite),
+        ExtractConflictAction::Rename => *decided = Some(ExtractConflictPolicy::Rename),
+        ExtractConflictAction::Skip | ExtractConflictAction::Cancel => {}
+    }
+    Ok(action)
+}
+
 #[allow(clippy::too_many_arguments)]
-fn extract_explicit(
+fn extract_explicit<F>(
     lang: Lang,
     archive: &Path,
     target: &Path,
@@ -276,10 +304,88 @@ fn extract_explicit(
     cancel: &AtomicBool,
     progress: core::ProgressFn<'_>,
     on_nested_password: Option<core::NestedPasswordFn<'_>>,
-) -> core::Result<core::ExtractReport> {
+    conflict: core::ExtractConflictPolicy,
+    mut on_conflict: F,
+) -> core::Result<core::SmartExtractOutcome>
+where
+    F: FnMut(&core::SmartConflictInfo) -> core::Result<core::ExtractConflictAction>,
+{
+    use core::{ExtractConflictAction, ExtractConflictPolicy, SmartExtractOutcome};
     if cancel.load(Ordering::Relaxed) {
         return Err(Error::Cancelled);
     }
+
+    let mut decided: Option<ExtractConflictPolicy> = match conflict {
+        ExtractConflictPolicy::Ask => None,
+        other => Some(other),
+    };
+
+    // Lightweight pre-flight check before creating any staging directory or
+    // decompressing any bytes.
+    if matches!(
+        conflict,
+        ExtractConflictPolicy::Ask | ExtractConflictPolicy::Skip
+    ) {
+        let stem = core::smart_stem(archive);
+        if named {
+            let candidate = target.join(&stem);
+            if let Ok(md) = candidate.symlink_metadata() {
+                match resolve_explicit_conflict(
+                    &candidate,
+                    md.is_dir(),
+                    &mut decided,
+                    &mut on_conflict,
+                )? {
+                    ExtractConflictAction::Skip => {
+                        return Ok(SmartExtractOutcome::Skipped(candidate));
+                    }
+                    ExtractConflictAction::Cancel => return Err(Error::Cancelled),
+                    ExtractConflictAction::Overwrite | ExtractConflictAction::Rename => {}
+                }
+            }
+        } else if target.exists() {
+            if let Ok(info) = core::list(
+                archive,
+                &core::ListOptions {
+                    password: password.clone(),
+                    encoding: None,
+                },
+            ) {
+                if !info.attributes.encrypted_headers {
+                    let mut seen_tops = std::collections::HashSet::new();
+                    for e in &info.entries {
+                        let p = e.path.replace('\\', "/");
+                        let p = p.trim_start_matches("./").trim_matches('/');
+                        if p.is_empty() || core::is_clutter_path(p) {
+                            continue;
+                        }
+                        let top = p.split('/').next().unwrap_or("");
+                        if top.is_empty() || !seen_tops.insert(top.to_string()) {
+                            continue;
+                        }
+                        let candidate = target.join(top);
+                        if let Ok(md) = candidate.symlink_metadata() {
+                            match resolve_explicit_conflict(
+                                &candidate,
+                                md.is_dir(),
+                                &mut decided,
+                                &mut on_conflict,
+                            )? {
+                                ExtractConflictAction::Skip => {
+                                    return Ok(SmartExtractOutcome::Skipped(candidate));
+                                }
+                                ExtractConflictAction::Cancel => return Err(Error::Cancelled),
+                                ExtractConflictAction::Overwrite
+                                | ExtractConflictAction::Rename => {}
+                            }
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     std::fs::create_dir_all(target)?;
     let stage = tempfile::Builder::new()
         .prefix(".ziplyn-")
@@ -291,11 +397,15 @@ fn extract_explicit(
         ..ExtractOptions::new(&out)
     };
     let mut report = core::extract(archive, &opts, Some(progress))?;
+    if cancel.load(Ordering::Relaxed) {
+        return Err(Error::Cancelled);
+    }
     let entries = std::fs::read_dir(&out)?.collect::<std::io::Result<Vec<_>>>()?;
     if entries.is_empty() {
         return Err(Error::other(lang.tr("No extractable content")));
     }
-    let (published_dest, produced_files) = if named {
+    let mut produced_files = Vec::new();
+    let published_dest = if named {
         let stem = core::smart_stem(archive);
         let stem_matches = |name: &std::ffi::OsStr| {
             let s = name.to_string_lossy();
@@ -317,52 +427,112 @@ fn extract_explicit(
         } else {
             out
         };
-        let dest = core::publish_numbered(&source, &target.join(stem), cancel)?;
-        let mut produced = Vec::new();
-        collect_new_regular_files(&dest, &mut produced);
-        (dest, produced)
-    } else {
-        // Check the whole set before moving anything. Atomic no-replace also
-        // handles a new collision appearing after this preflight.
-        for entry in &entries {
-            let path = target.join(entry.file_name());
-            if path.symlink_metadata().is_ok() {
-                return Err(Error::other(format!(
-                    "{} · {}",
-                    path.display(),
-                    lang.tr("Already exists. Choose another destination.")
-                )));
-            }
-        }
-        let mut moved: Vec<(PathBuf, PathBuf)> = Vec::with_capacity(entries.len());
-        for entry in &entries {
-            let src = entry.path();
-            let dst = target.join(entry.file_name());
-            let failure = if cancel.load(Ordering::Relaxed) {
-                Some(Error::Cancelled)
-            } else {
-                core::publish_no_replace(&src, &dst).err().map(Error::from)
-            };
-            if let Some(err) = failure {
-                for (moved_dst, moved_src) in moved.into_iter().rev() {
-                    if let Err(rollback) = core::publish_no_replace(&moved_dst, &moved_src) {
-                        let msg = format!("{err}. {}: {rollback}", moved_dst.display());
-                        return Err(if err.is_cancelled() {
-                            Error::CancelledWithCleanup(msg)
-                        } else {
-                            Error::other(msg)
-                        });
-                    }
+        let wanted = target.join(stem);
+        let publish_named = |decided: &mut Option<ExtractConflictPolicy>,
+                             on_conflict: &mut F,
+                             produced: &mut Vec<PathBuf>|
+         -> core::Result<Option<PathBuf>> {
+            let md = wanted.symlink_metadata()?;
+            match resolve_explicit_conflict(&wanted, md.is_dir(), decided, on_conflict)? {
+                ExtractConflictAction::Skip => Ok(None),
+                ExtractConflictAction::Cancel => Err(Error::Cancelled),
+                ExtractConflictAction::Rename => {
+                    let dest = core::publish_numbered(&source, &wanted, cancel)?;
+                    collect_new_regular_files(&dest, produced);
+                    Ok(Some(dest))
                 }
-                return Err(err);
+                ExtractConflictAction::Overwrite => {
+                    core::merge_overwrite_collect(&source, &wanted, cancel, produced)?;
+                    Ok(Some(wanted.clone()))
+                }
             }
-            moved.push((dst, src));
+        };
+        let maybe_dest = match wanted.symlink_metadata() {
+            Ok(_) => publish_named(&mut decided, &mut on_conflict, &mut produced_files)?,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                match core::publish_no_replace(&source, &wanted) {
+                    Ok(()) => {
+                        collect_new_regular_files(&wanted, &mut produced_files);
+                        Some(wanted.clone())
+                    }
+                    Err(err)
+                        if err.kind() == std::io::ErrorKind::AlreadyExists
+                            || wanted.symlink_metadata().is_ok() =>
+                    {
+                        publish_named(&mut decided, &mut on_conflict, &mut produced_files)?
+                    }
+                    Err(err) => return Err(err.into()),
+                }
+            }
+            Err(e) => return Err(e.into()),
+        };
+        match maybe_dest {
+            Some(dest) => dest,
+            None => return Ok(SmartExtractOutcome::Skipped(wanted)),
         }
-        let mut produced = Vec::new();
-        for (dst, _) in &moved {
-            collect_new_regular_files(dst, &mut produced);
+    } else {
+        // Check for collisions across the whole set before publishing anything.
+        if decided.is_none() {
+            for entry in &entries {
+                let path = target.join(entry.file_name());
+                if let Ok(md) = path.symlink_metadata() {
+                    match resolve_explicit_conflict(
+                        &path,
+                        md.is_dir(),
+                        &mut decided,
+                        &mut on_conflict,
+                    )? {
+                        ExtractConflictAction::Skip => {
+                            return Ok(SmartExtractOutcome::Skipped(path));
+                        }
+                        ExtractConflictAction::Cancel => return Err(Error::Cancelled),
+                        ExtractConflictAction::Overwrite | ExtractConflictAction::Rename => {}
+                    }
+                    break;
+                }
+            }
         }
-        (target.to_owned(), produced)
+        match decided.unwrap_or(ExtractConflictPolicy::Overwrite) {
+            ExtractConflictPolicy::Skip => {
+                if let Some(first) = entries
+                    .iter()
+                    .find(|e| target.join(e.file_name()).symlink_metadata().is_ok())
+                {
+                    return Ok(SmartExtractOutcome::Skipped(target.join(first.file_name())));
+                }
+                for entry in &entries {
+                    let dst = target.join(entry.file_name());
+                    core::merge_overwrite_collect(
+                        &entry.path(),
+                        &dst,
+                        cancel,
+                        &mut produced_files,
+                    )?;
+                }
+            }
+            ExtractConflictPolicy::Rename => {
+                for entry in &entries {
+                    let dst = core::publish_numbered(
+                        &entry.path(),
+                        &target.join(entry.file_name()),
+                        cancel,
+                    )?;
+                    collect_new_regular_files(&dst, &mut produced_files);
+                }
+            }
+            ExtractConflictPolicy::Overwrite | ExtractConflictPolicy::Ask => {
+                for entry in &entries {
+                    let dst = target.join(entry.file_name());
+                    core::merge_overwrite_collect(
+                        &entry.path(),
+                        &dst,
+                        cancel,
+                        &mut produced_files,
+                    )?;
+                }
+            }
+        }
+        target.to_owned()
     };
     report.dest = published_dest;
     if recursive {
@@ -384,7 +554,7 @@ fn extract_explicit(
             on_nested_password,
         )?;
     }
-    Ok(report)
+    Ok(SmartExtractOutcome::Extracted(report))
 }
 
 #[cfg(test)]
@@ -394,12 +564,28 @@ fn execute(
     cancel: &AtomicBool,
     progress: core::ProgressFn<'_>,
 ) -> core::Result<PathBuf> {
-    execute_with_password(Lang::En, paths, mode, None, false, cancel, progress, None)
-        .map(|r| r.dest)
+    match execute_with_conflict(
+        Lang::En,
+        paths,
+        mode,
+        None,
+        false,
+        cancel,
+        progress,
+        None,
+        core::ExtractConflictPolicy::Rename,
+        |_| Ok(core::ExtractConflictAction::Rename),
+    )? {
+        core::SmartExtractOutcome::Extracted(r) => Ok(r.dest),
+        core::SmartExtractOutcome::Skipped(p) => Err(Error::AlreadyExists {
+            path: p,
+            hint: false,
+        }),
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
-fn execute_with_password(
+fn execute_with_conflict<F>(
     lang: Lang,
     paths: &[PathBuf],
     mode: &Mode,
@@ -408,7 +594,12 @@ fn execute_with_password(
     cancel: &AtomicBool,
     progress: core::ProgressFn<'_>,
     on_nested_password: Option<core::NestedPasswordFn<'_>>,
-) -> core::Result<core::ExtractReport> {
+    conflict: core::ExtractConflictPolicy,
+    on_conflict: F,
+) -> core::Result<core::SmartExtractOutcome>
+where
+    F: FnMut(&core::SmartConflictInfo) -> core::Result<core::ExtractConflictAction>,
+{
     let first = paths
         .first()
         .ok_or_else(|| Error::other(lang.tr("No input selected")))?;
@@ -433,6 +624,8 @@ fn execute_with_password(
                 cancel,
                 progress,
                 on_nested_password,
+                conflict,
+                on_conflict,
             )
         }
         Mode::Chosen { dest, named } => {
@@ -446,6 +639,8 @@ fn execute_with_password(
                 cancel,
                 progress,
                 on_nested_password,
+                conflict,
+                on_conflict,
             )
         }
         Mode::ExtractTo { dest: Some(dest) } => dest.as_path(),
@@ -459,16 +654,25 @@ fn execute_with_password(
         ..ExtractOptions::new(target_root)
     };
     if recursive {
-        core::extract_recursive_with_cancel(
+        core::extract_recursive_with_conflict(
             first,
             &opts,
             &core::RecursiveOptions::default(),
             Some(progress),
             cancel,
             on_nested_password,
+            conflict,
+            on_conflict,
         )
     } else {
-        core::extract_smart_with_cancel(first, &opts, Some(progress), cancel)
+        core::extract_smart_with_conflict(
+            first,
+            &opts,
+            Some(progress),
+            cancel,
+            conflict,
+            on_conflict,
+        )
     }
 }
 
@@ -522,6 +726,23 @@ impl Drop for QuickPasswordState {
     }
 }
 
+struct PendingQuickConflict {
+    archive: PathBuf,
+    path: PathBuf,
+    is_dir: bool,
+    multi: bool,
+    allow_rename: bool,
+    apply_to_all: bool,
+    reply: std::sync::mpsc::Sender<crate::task::ExtractConflictReply>,
+}
+
+#[derive(Default)]
+struct QuickConflictState {
+    batch_policy: Arc<std::sync::Mutex<Option<core::ExtractConflictPolicy>>>,
+    pending: Option<PendingQuickConflict>,
+    skipped: Vec<PathBuf>,
+}
+
 struct Quick {
     title: &'static str,
     lang: Lang,
@@ -540,6 +761,7 @@ struct Quick {
     vault: PasswordVault,
     vault_worker: VaultWorker,
     pw_state: QuickPasswordState,
+    conflict_state: QuickConflictState,
 }
 
 impl Quick {
@@ -695,6 +917,11 @@ impl Quick {
             &self.options.settings,
             self.lang,
         );
+        let initial_conflict = (*self.conflict_state.batch_policy.lock().unwrap())
+            .unwrap_or_else(|| self.options.settings.extract_conflict.into());
+        let batch_conflict = Arc::clone(&self.conflict_state.batch_policy);
+        let multi = self.paths.len() > 1;
+        let decided_conflict = Arc::new(std::sync::Mutex::new(None));
         self.active = Some(task);
         let mode = self.mode.clone();
         let paths: Vec<_> = self.paths.get(self.index).cloned().into_iter().collect();
@@ -706,6 +933,20 @@ impl Quick {
                     }
                 }
                 let mut on_progress = make_progress_cb(id, &cancel, &tx, &waker);
+                let effective_conflict =
+                    (*decided_conflict.lock().unwrap()).unwrap_or(initial_conflict);
+                let archive_path = paths.first().cloned().unwrap_or_default();
+                let mut on_conflict = crate::task::make_extract_conflict_resolver(
+                    id,
+                    archive_path,
+                    multi,
+                    true,
+                    Arc::clone(&decided_conflict),
+                    Some(Arc::clone(&batch_conflict)),
+                    cancel.clone(),
+                    tx.clone(),
+                    waker.clone(),
+                );
                 if recursive {
                     let mut resolver = crate::task::make_nested_password_resolver(
                         id,
@@ -715,7 +956,7 @@ impl Quick {
                         tx.clone(),
                         waker.clone(),
                     );
-                    execute_with_password(
+                    execute_with_conflict(
                         nested_cfg.lang,
                         &paths,
                         &mode,
@@ -724,9 +965,11 @@ impl Quick {
                         &cancel,
                         &mut on_progress,
                         Some(&mut resolver),
+                        effective_conflict,
+                        &mut on_conflict,
                     )
                 } else {
-                    execute_with_password(
+                    execute_with_conflict(
                         nested_cfg.lang,
                         &paths,
                         &mode,
@@ -735,11 +978,13 @@ impl Quick {
                         &cancel,
                         &mut on_progress,
                         None,
+                        effective_conflict,
+                        &mut on_conflict,
                     )
                 }
             });
             let event = match outcome {
-                CandidateRunOutcome::Ok(report, matched) => {
+                CandidateRunOutcome::Ok(core::SmartExtractOutcome::Extracted(report), matched) => {
                     send_matched(&tx, &waker, id, matched);
                     let was_cancelling = cancel.load(Ordering::Relaxed);
                     let mut source_delete_warning = None;
@@ -770,6 +1015,11 @@ impl Quick {
                         report,
                         source_delete_warning,
                     }
+                }
+                CandidateRunOutcome::Ok(core::SmartExtractOutcome::Skipped(path), matched) => {
+                    // Safety invariant: never delete source archive or scan nested archives on Skip.
+                    send_matched(&tx, &waker, id, matched);
+                    TaskEvent::ExtractSkipped { id, path }
                 }
                 CandidateRunOutcome::PasswordExhausted {
                     bad_password,
@@ -952,6 +1202,7 @@ impl Quick {
                 self.pw_state.selected_saved_id = None;
                 self.pw_state.picker_revealed.clear();
                 self.pw_state.skipped_auto = skipped;
+                self.conflict_state.pending = None;
                 self.pw_state.prompt_msg = if tried_clip_manual {
                     if tried_count == 0 && !bad_password {
                         self.lang.s("pw_clipboard_empty").into()
@@ -1088,11 +1339,76 @@ impl Quick {
                 );
                 return;
             }
+            TaskEvent::ExtractConflict {
+                id,
+                archive,
+                path,
+                is_dir,
+                multi,
+                allow_rename,
+                reply,
+            } => {
+                if self.active.as_ref().is_some_and(|t| t.id == id) {
+                    self.conflict_state.pending = Some(PendingQuickConflict {
+                        archive,
+                        path,
+                        is_dir,
+                        multi,
+                        allow_rename,
+                        apply_to_all: false,
+                        reply,
+                    });
+                }
+                return;
+            }
+            TaskEvent::ExtractSkipped { id, path } => {
+                if self.active.as_ref().is_some_and(|t| t.id != id) {
+                    return;
+                }
+                self.conflict_state.pending = None;
+                self.pw_state.pending_nested_reply = None;
+                self.pw_state.pending_save = None;
+                let was_cancelling = self.active.as_ref().is_some_and(|t| t.cancelling);
+                self.conflict_state.skipped.push(path.clone());
+                if self.output.is_none() {
+                    self.output = Some(path);
+                }
+                if self.index + 1 >= self.paths.len() {
+                    let skip = self.conflict_state.skipped.len();
+                    let ok = self.paths.len().saturating_sub(skip + self.failures.len());
+                    self.options.success = false;
+                    self.finished = Some(if ok == 0 {
+                        if skip == 1 {
+                            self.lang
+                                .pick("已跳过（目标已存在）", "Skipped (already exists)")
+                                .into()
+                        } else if zh {
+                            format!("已跳过 {skip} 个（目标已存在）")
+                        } else {
+                            format!("{skip} skipped (already exists)")
+                        }
+                    } else if zh {
+                        format!("已完成 {ok}，跳过 {skip}")
+                    } else {
+                        format!("{ok} extracted, {skip} skipped")
+                    });
+                } else if was_cancelling {
+                    cancelled = true;
+                    self.finished = Some(
+                        self.lang
+                            .pick("已停止后续任务", "Remaining jobs cancelled")
+                            .into(),
+                    );
+                } else {
+                    self.index += 1;
+                }
+            }
             TaskEvent::QuickDone {
                 output,
                 report,
                 source_delete_warning,
             } => {
+                self.conflict_state.pending = None;
                 self.pw_state.pending_nested_reply = None;
                 self.commit_pending_password();
                 let was_cancelling = self.active.as_ref().is_some_and(|t| t.cancelling);
@@ -1112,9 +1428,18 @@ impl Quick {
                 }
                 self.output = Some(output);
                 if self.index + 1 >= self.paths.len() {
+                    let skip = self.conflict_state.skipped.len();
                     self.options.success = self.failures.is_empty() && !was_cancelling;
-                    self.finished =
-                        Some(self.lang.pick("已完成 · 100%", "Completed · 100%").into());
+                    self.finished = Some(if skip > 0 {
+                        let ok = self.paths.len().saturating_sub(skip + self.failures.len());
+                        if zh {
+                            format!("已完成 {ok}，跳过 {skip}")
+                        } else {
+                            format!("{ok} extracted, {skip} skipped")
+                        }
+                    } else {
+                        self.lang.pick("已完成 · 100%", "Completed · 100%").into()
+                    });
                 } else if was_cancelling {
                     cancelled = true;
                     self.finished = Some(
@@ -1129,6 +1454,7 @@ impl Quick {
             TaskEvent::Cancelled {
                 cleanup_warning, ..
             } => {
+                self.conflict_state.pending = None;
                 self.pw_state.pending_nested_reply = None;
                 self.pw_state.pending_save = None;
                 cancelled = true;
@@ -1153,6 +1479,7 @@ impl Quick {
                 }
             }
             TaskEvent::Failed { error, .. } => {
+                self.conflict_state.pending = None;
                 self.pw_state.pending_nested_reply = None;
                 self.pw_state.pending_save = None;
                 let name = self
@@ -1356,6 +1683,12 @@ impl App for Quick {
     }
 
     fn close_requested(&mut self, _: Window) -> bool {
+        if let Some(conflict) = self.conflict_state.pending.take() {
+            let _ = conflict.reply.send(crate::task::ExtractConflictReply {
+                action: core::ExtractConflictAction::Cancel,
+                apply_to_all: false,
+            });
+        }
         if let Some((_, _, reply)) = self.pw_state.pending_nested_reply.take() {
             let _ = reply.send(crate::task::NestedPasswordReply::Cancel);
             self.pw_state.prompting = false;
@@ -1408,6 +1741,7 @@ impl App for Quick {
         let mut cancel_all_pw = false;
         let mut skip_auto_pw = false;
         let mut unlock_vault_pw = false;
+        let mut conflict_action: Option<core::ExtractConflictAction> = None;
 
         ui.column().fill().p(22).gap(12).children(|ui| {
             ui.row().w_fill().items_center().children(|ui| {
@@ -1705,6 +2039,81 @@ impl App for Quick {
                         submit_pw = true;
                     }
                 });
+            } else if let Some(conflict) = self.conflict_state.pending.as_mut() {
+                let arc_name = conflict
+                    .archive
+                    .file_name()
+                    .unwrap_or_default()
+                    .to_string_lossy()
+                    .into_owned();
+                let target_str = conflict.path.display().to_string();
+                let is_dir = conflict.is_dir;
+                let multi = conflict.multi;
+                let allow_rename = conflict.allow_rename;
+                ui.column().w_fill().gap(8).children(|ui| {
+                    ui.text(if is_dir {
+                        self.lang.pick("目标文件夹已存在", "Destination folder already exists")
+                    } else {
+                        self.lang.pick("目标文件已存在", "Destination file already exists")
+                    })
+                    .font_medium();
+                    if !arc_name.is_empty() {
+                        ui.text(short_path(&arc_name, 48)).muted().text_sm();
+                    }
+                    ui.text(short_path(&target_str, 65)).text_sm();
+                    if is_dir {
+                        ui.text(self.lang.s("dlg_extract_conflict_dir_note"))
+                            .muted()
+                            .text_sm();
+                    }
+                    if multi {
+                        ui.checkbox(
+                            &mut conflict.apply_to_all,
+                            self.lang.s("dlg_extract_conflict_apply_all"),
+                        );
+                    }
+                });
+                ui.spacer();
+                ui.row().w_fill().gap(8).items_center().children(|ui| {
+                    if ui
+                        .button(if is_dir {
+                            self.lang.s("btn_overwrite_merge")
+                        } else {
+                            self.lang.s("conflict_overwrite")
+                        })
+                        .danger()
+                        .small()
+                        .clicked()
+                    {
+                        conflict_action = Some(core::ExtractConflictAction::Overwrite);
+                    }
+                    if ui
+                        .button(self.lang.s("btn_skip"))
+                        .outline()
+                        .small()
+                        .clicked()
+                    {
+                        conflict_action = Some(core::ExtractConflictAction::Skip);
+                    }
+                    if allow_rename
+                        && ui
+                            .button(self.lang.s("btn_rename_numbered"))
+                            .outline()
+                            .small()
+                            .clicked()
+                    {
+                        conflict_action = Some(core::ExtractConflictAction::Rename);
+                    }
+                    ui.spacer();
+                    if ui
+                        .button(self.lang.s("btn_cancel"))
+                        .outline()
+                        .small()
+                        .clicked()
+                    {
+                        conflict_action = Some(core::ExtractConflictAction::Cancel);
+                    }
+                });
             } else if let Some(t) = &mut self.active {
                 if let Some((idx, total, ref label)) = t.trying_password {
                     let clip_lbl = self.lang.s("vault_clipboard_label");
@@ -1838,6 +2247,20 @@ impl App for Quick {
             }
         });
 
+        if let Some(action) = conflict_action {
+            if let Some(conflict) = self.conflict_state.pending.take() {
+                let apply_to_all = conflict.multi && conflict.apply_to_all;
+                let _ = conflict.reply.send(crate::task::ExtractConflictReply {
+                    action,
+                    apply_to_all,
+                });
+                if action == core::ExtractConflictAction::Cancel {
+                    if let Some(t) = &mut self.active {
+                        t.request_cancel();
+                    }
+                }
+            }
+        }
         if skip_auto_pw {
             if let Some(t) = &mut self.active {
                 t.request_skip_auto_password();
@@ -2190,7 +2613,19 @@ mod tests {
         };
         build(&["a.txt", "b.txt"]);
         fs::write(temp.path().join("b.txt"), b"keep").unwrap();
-        assert!(run(Mode::Direct).is_err());
+        let direct_cancel = execute_with_conflict(
+            Lang::En,
+            std::slice::from_ref(&zip),
+            &Mode::Direct,
+            None,
+            false,
+            &cancel,
+            &mut |_| true,
+            None,
+            core::ExtractConflictPolicy::Ask,
+            |_| Ok(core::ExtractConflictAction::Cancel),
+        );
+        assert!(direct_cancel.is_err());
         assert!(!temp.path().join("a.txt").exists());
         assert_eq!(fs::read(temp.path().join("b.txt")).unwrap(), b"keep");
         let dest = temp.path().join("chosen");
@@ -2550,6 +2985,7 @@ mod tests {
                 vault: PasswordVault::new_memory_only(),
                 vault_worker: VaultWorker::new(),
                 pw_state: QuickPasswordState::default(),
+                conflict_state: QuickConflictState::default(),
             };
             q.handle_event(map_task_error(1, kind, Error::Cancelled));
             assert!(q.failures.is_empty());
@@ -2621,6 +3057,7 @@ mod tests {
                 vault: PasswordVault::new_memory_only(),
                 vault_worker: VaultWorker::new(),
                 pw_state: QuickPasswordState::default(),
+                conflict_state: QuickConflictState::default(),
             };
             q.start();
             q.active.as_mut().unwrap().request_cancel();
@@ -2667,6 +3104,7 @@ mod tests {
                 vault: PasswordVault::new_memory_only(),
                 vault_worker: VaultWorker::new(),
                 pw_state: QuickPasswordState::default(),
+                conflict_state: QuickConflictState::default(),
             }
         };
 
@@ -2933,6 +3371,7 @@ mod tests {
             vault: PasswordVault::new_memory_only(),
             vault_worker: VaultWorker::new(),
             pw_state: QuickPasswordState::default(),
+            conflict_state: QuickConflictState::default(),
         };
         q.vault.add_session("wrong-pw");
         q.start();
@@ -3007,7 +3446,7 @@ mod tests {
         let arc = dir.path().join("enc.zip");
         core::create(
             &arc,
-            &[src],
+            std::slice::from_ref(&src),
             &CreateOptions {
                 format: Format::Zip,
                 level: core::Level::Store,
@@ -3018,6 +3457,7 @@ mod tests {
             None,
         )
         .unwrap();
+        fs::remove_file(&src).unwrap();
 
         let mut vault = PasswordVault::new_memory_only();
         vault.apply_local_add_saved("WrongPw#1", Some("Wrong".into()), false);
@@ -3049,6 +3489,7 @@ mod tests {
             vault,
             vault_worker: VaultWorker::new(),
             pw_state: QuickPasswordState::default(),
+            conflict_state: QuickConflictState::default(),
         };
         q.start();
         for _ in 0..300 {
@@ -3139,7 +3580,7 @@ mod tests {
         let arc = dir.path().join("enc.zip");
         core::create(
             &arc,
-            &[src],
+            std::slice::from_ref(&src),
             &CreateOptions {
                 format: Format::Zip,
                 level: core::Level::Store,
@@ -3150,6 +3591,7 @@ mod tests {
             None,
         )
         .unwrap();
+        fs::remove_file(&src).unwrap();
 
         let q = Quick {
             title: "智能解压",
@@ -3169,6 +3611,7 @@ mod tests {
             vault: PasswordVault::new_memory_only(),
             vault_worker: VaultWorker::new(),
             pw_state: QuickPasswordState::default(),
+            conflict_state: QuickConflictState::default(),
         };
         let mut h = Harness::with(Setup::new().size(550, 400), q);
         h.app.start();
@@ -3271,6 +3714,7 @@ mod tests {
                 vault,
                 vault_worker: VaultWorker::new(),
                 pw_state,
+                conflict_state: QuickConflictState::default(),
             };
             let mut h = Harness::with(Setup::new().size(w, h_px), q);
             h.frame();
@@ -3319,6 +3763,7 @@ mod tests {
             vault: PasswordVault::new_memory_only(),
             vault_worker: VaultWorker::new(),
             pw_state: QuickPasswordState::default(),
+            conflict_state: QuickConflictState::default(),
         };
 
         // Once on multi-archive keeps batch_once_pw without touching vault.
@@ -3401,7 +3846,7 @@ mod tests {
         let _ = std::fs::remove_file(&inner_zip);
 
         let cancel = AtomicBool::new(false);
-        let rep = execute_with_password(
+        let outcome = execute_with_conflict(
             Lang::En,
             &[outer_zip],
             &Mode::Direct,
@@ -3410,8 +3855,13 @@ mod tests {
             &cancel,
             &mut |_| true,
             None,
+            core::ExtractConflictPolicy::Rename,
+            |_| Ok(core::ExtractConflictAction::Rename),
         )
         .unwrap();
+        let core::SmartExtractOutcome::Extracted(rep) = outcome else {
+            panic!("expected Extracted");
+        };
         assert_eq!(rep.nested_extracted, 1);
         assert!(existing_zip.exists(), "existing.zip must NOT be deleted");
         assert!(
@@ -3524,6 +3974,7 @@ mod tests {
                 vault: PasswordVault::new_memory_only(),
                 vault_worker: VaultWorker::new(),
                 pw_state: QuickPasswordState::default(),
+                conflict_state: QuickConflictState::default(),
             };
             q.start();
             for _ in 0..300 {
@@ -3576,6 +4027,7 @@ mod tests {
             vault: PasswordVault::new_memory_only(),
             vault_worker: VaultWorker::with_shared_key(shared),
             pw_state,
+            conflict_state: QuickConflictState::default(),
         };
         q.options.settings.auto_try_saved_passwords = true;
         let _ = q.vault.apply_event(crate::vault::VaultEvent::Initialized {
@@ -3621,5 +4073,240 @@ mod tests {
         assert!(h
             .find(cpui_test::Role::Button, "用已保存密码尝试 (1)")
             .is_some());
+    }
+
+    #[test]
+    fn quick_conflict_skip_preserves_source_and_apply_to_all_asks_once() {
+        use std::io::Write;
+        let dir = tempfile::tempdir().unwrap();
+        let make_zip = |name: &str, entries: &[(&str, &[u8])]| {
+            let p = dir.path().join(name);
+            let mut w = zip::ZipWriter::new(fs::File::create(&p).unwrap());
+            let opts = zip::write::SimpleFileOptions::default();
+            for (k, v) in entries {
+                w.start_file(*k, opts).unwrap();
+                w.write_all(v).unwrap();
+            }
+            w.finish().unwrap();
+            p
+        };
+        let z1 = make_zip("one.zip", &[("app/a.txt", b"new-1")]);
+        let z2 = make_zip("two.zip", &[("app2/b.txt", b"new-2")]);
+        fs::create_dir_all(dir.path().join("app")).unwrap();
+        fs::write(dir.path().join("app/a.txt"), b"orig-1").unwrap();
+        fs::write(dir.path().join("app/keep.txt"), b"keep-1").unwrap();
+        fs::create_dir_all(dir.path().join("app2")).unwrap();
+        fs::write(dir.path().join("app2/b.txt"), b"orig-2").unwrap();
+
+        // 1. Skip with delete_after=Permanent must NOT delete the source archive or extract bytes.
+        let mut q_skip = Quick {
+            title: "Quick",
+            lang: Lang::ZhCn,
+            mode: Mode::ExtractHere,
+            paths: vec![z1.clone()],
+            index: 0,
+            delete_after: PostExtractDelete::Permanent,
+            runner: TaskRunner::new(),
+            active: None,
+            finished: None,
+            output: None,
+            failures: Vec::new(),
+            cleanup_warnings: Vec::new(),
+            options: JobOptions::default(),
+            dialog_cancelled: false,
+            vault: PasswordVault::new_memory_only(),
+            vault_worker: VaultWorker::new(),
+            pw_state: QuickPasswordState::default(),
+            conflict_state: QuickConflictState::default(),
+        };
+        q_skip.options.settings.extract_conflict =
+            crate::preferences::ExtractConflictPreference::Ask;
+        q_skip.start();
+        for _ in 0..400 {
+            for ev in q_skip.runner.drain_events() {
+                if let TaskEvent::ExtractConflict { reply, .. } = ev {
+                    let _ = reply.send(crate::task::ExtractConflictReply {
+                        action: core::ExtractConflictAction::Skip,
+                        apply_to_all: false,
+                    });
+                } else {
+                    q_skip.handle_event(ev);
+                }
+            }
+            if q_skip.finished.is_some() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert!(z1.is_file(), "Skip must never delete source archive");
+        assert_eq!(fs::read(dir.path().join("app/a.txt")).unwrap(), b"orig-1");
+        assert!(q_skip.finished.as_deref().unwrap().contains("跳过"));
+        assert!(!q_skip.options.success);
+
+        // 2. apply_to_all asks only once across a multi-archive queue and merges dirs.
+        let mut q_batch = Quick {
+            title: "Quick",
+            lang: Lang::ZhCn,
+            mode: Mode::ExtractHere,
+            paths: vec![z1.clone(), z2.clone()],
+            index: 0,
+            delete_after: PostExtractDelete::None,
+            runner: TaskRunner::new(),
+            active: None,
+            finished: None,
+            output: None,
+            failures: Vec::new(),
+            cleanup_warnings: Vec::new(),
+            options: JobOptions::default(),
+            dialog_cancelled: false,
+            vault: PasswordVault::new_memory_only(),
+            vault_worker: VaultWorker::new(),
+            pw_state: QuickPasswordState::default(),
+            conflict_state: QuickConflictState::default(),
+        };
+        q_batch.options.settings.extract_conflict =
+            crate::preferences::ExtractConflictPreference::Ask;
+        let mut prompts = 0usize;
+        q_batch.start();
+        for _ in 0..600 {
+            for ev in q_batch.runner.drain_events() {
+                if let TaskEvent::ExtractConflict { multi, reply, .. } = ev {
+                    assert!(multi);
+                    prompts += 1;
+                    let _ = reply.send(crate::task::ExtractConflictReply {
+                        action: core::ExtractConflictAction::Overwrite,
+                        apply_to_all: true,
+                    });
+                } else {
+                    q_batch.handle_event(ev);
+                }
+            }
+            if q_batch.active.is_none() && q_batch.finished.is_none() {
+                q_batch.start();
+            }
+            if q_batch.finished.is_some() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert_eq!(prompts, 1, "apply_to_all must prompt only once");
+        assert_eq!(fs::read(dir.path().join("app/a.txt")).unwrap(), b"new-1");
+        assert_eq!(
+            fs::read(dir.path().join("app/keep.txt")).unwrap(),
+            b"keep-1"
+        );
+        assert_eq!(fs::read(dir.path().join("app2/b.txt")).unwrap(), b"new-2");
+
+        // 3. Direct mode handles collision via Overwrite/Skip instead of hard-erroring.
+        let z_direct = make_zip("direct.zip", &[("app/a.txt", b"direct-new")]);
+        let cancel = AtomicBool::new(false);
+        let skipped = execute_with_conflict(
+            Lang::En,
+            std::slice::from_ref(&z_direct),
+            &Mode::Direct,
+            None,
+            false,
+            &cancel,
+            &mut |_| true,
+            None,
+            core::ExtractConflictPolicy::Ask,
+            |_| Ok(core::ExtractConflictAction::Skip),
+        )
+        .unwrap();
+        assert!(matches!(skipped, core::SmartExtractOutcome::Skipped(_)));
+        assert_eq!(fs::read(dir.path().join("app/a.txt")).unwrap(), b"new-1");
+
+        let overwritten = execute_with_conflict(
+            Lang::En,
+            std::slice::from_ref(&z_direct),
+            &Mode::Direct,
+            None,
+            false,
+            &cancel,
+            &mut |_| true,
+            None,
+            core::ExtractConflictPolicy::Ask,
+            |_| Ok(core::ExtractConflictAction::Overwrite),
+        )
+        .unwrap();
+        assert!(matches!(
+            overwritten,
+            core::SmartExtractOutcome::Extracted(_)
+        ));
+        assert_eq!(
+            fs::read(dir.path().join("app/a.txt")).unwrap(),
+            b"direct-new"
+        );
+        assert_eq!(
+            fs::read(dir.path().join("app/keep.txt")).unwrap(),
+            b"keep-1"
+        );
+    }
+
+    #[test]
+    fn quick_batch_summary_counts_archives_not_unique_output_dirs_on_skip() {
+        let dir = tempfile::tempdir().unwrap();
+        let make_report = |dest: PathBuf| core::ExtractReport {
+            files_written: 1,
+            dirs_created: 0,
+            bytes_written: 1,
+            dest,
+            failed: Vec::new(),
+            partial: Vec::new(),
+            nested_extracted: 0,
+            nested_skipped: Vec::new(),
+        };
+
+        let mut q = Quick {
+            title: "Quick",
+            lang: Lang::ZhCn,
+            mode: Mode::Direct,
+            paths: vec![
+                dir.path().join("1.zip"),
+                dir.path().join("2.zip"),
+                dir.path().join("3.zip"),
+            ],
+            index: 0,
+            delete_after: PostExtractDelete::None,
+            runner: TaskRunner::new(),
+            active: None,
+            finished: None,
+            output: None,
+            failures: Vec::new(),
+            cleanup_warnings: Vec::new(),
+            options: JobOptions::default(),
+            dialog_cancelled: false,
+            vault: PasswordVault::new_memory_only(),
+            vault_worker: VaultWorker::new(),
+            pw_state: QuickPasswordState::default(),
+            conflict_state: QuickConflictState::default(),
+        };
+
+        // First two archives extract into the exact same directory.
+        let shared_dir = dir.path().to_path_buf();
+        q.handle_event(TaskEvent::QuickDone {
+            output: shared_dir.clone(),
+            report: make_report(shared_dir.clone()),
+            source_delete_warning: None,
+        });
+        assert_eq!(q.index, 1);
+        q.handle_event(TaskEvent::QuickDone {
+            output: shared_dir.clone(),
+            report: make_report(shared_dir.clone()),
+            source_delete_warning: None,
+        });
+        assert_eq!(q.index, 2);
+        assert_eq!(q.options.outputs.len(), 1);
+
+        // Third archive is skipped due to conflict.
+        q.handle_event(TaskEvent::ExtractSkipped {
+            id: 99,
+            path: shared_dir.join("dup.txt"),
+        });
+        let summary = q.finished.as_deref().expect("expected final summary");
+        assert!(
+            summary.contains('2') && summary.contains('1'),
+            "expected summary to count 2 extracted and 1 skipped, got: {summary}"
+        );
     }
 }

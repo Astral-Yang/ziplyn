@@ -1013,7 +1013,7 @@ fn password_dialog_pick_saved_selects_fills_and_unlocks() {
     let archive = dir.join("enc.zip");
     ziplark_core::create(
         &archive,
-        &[src],
+        std::slice::from_ref(&src),
         &ziplark_core::CreateOptions {
             format: Format::Zip,
             level: ziplark_core::Level::Store,
@@ -1024,6 +1024,7 @@ fn password_dialog_pick_saved_selects_fills_and_unlocks() {
         None,
     )
     .unwrap();
+    std::fs::remove_file(&src).unwrap();
 
     let mut vault = ziplyn_desktop::vault::PasswordVault::new_memory_only();
     vault.apply_local_add_saved("wrong-pw", Some("WrongEntry".into()), false);

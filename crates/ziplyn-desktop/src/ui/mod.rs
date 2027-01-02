@@ -622,6 +622,7 @@ pub fn render_header(app: &mut ZiplynApp, ui: &mut Ui<'_>) {
                 smart: true,
                 open_after: app.preferences.open_after_extract,
                 delete_to_trash: false,
+                conflict: app.preferences.extract_conflict,
             };
             app.need_open_extract_dialog = true;
         }
