@@ -3005,7 +3005,13 @@ mod tests {
 
             let mut runner = TaskRunner::new();
             let mut active = if is_here {
-                runner.spawn_extract_here(arc_path, None, None, false)
+                runner.spawn_extract_here(
+                    arc_path,
+                    None,
+                    None,
+                    false,
+                    ziplark_core::ExtractConflictPolicy::Rename,
+                )
             } else {
                 runner.spawn_extract(ExtractRequest {
                     archive: arc_path,
@@ -3013,6 +3019,7 @@ mod tests {
                     password: None,
                     encoding: None,
                     overwrite: true,
+                    conflict: ziplark_core::ExtractConflictPolicy::Overwrite,
                     include: Vec::new(),
                     exact: false,
                     keep_broken: false,
